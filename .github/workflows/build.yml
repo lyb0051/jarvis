@@ -21,6 +21,16 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Current runner images already ship cmdline-tools and the SDK packages.
+          # Installing the legacy "tools" package fails ("Failed to find package 'tools'").
+          packages: ''
+
+      - name: Ensure Android SDK 35 components
+        run: |
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" || true
+          echo "--- platforms ---"; ls "$ANDROID_HOME/platforms" || true
+          echo "--- build-tools ---"; ls "$ANDROID_HOME/build-tools" || true
 
       - name: Download Vosk Korean Small Model
         run: |

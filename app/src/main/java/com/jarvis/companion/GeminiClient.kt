@@ -1,0 +1,90 @@
+package com.jarvis.companion
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+
+object GeminiClient {
+
+    suspend fun ask(
+        apiKey: String,
+        model: String,
+        systemInstruction: String,
+        userText: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Gemini API 키가 비어 있습니다."))
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            val endpoint =
+                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+            val url = URL(endpoint)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 15000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+
+            val payload = JSONObject().apply {
+                put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", systemInstruction))
+                    )
+                )
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
+                    )
+                )
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+
+            if (code !in 200..299) {
+                return@withContext Result.failure(RuntimeException("HTTP $code: $body"))
+            }
+
+            val root = JSONObject(body)
+            val candidates = root.optJSONArray("candidates")
+            val text = candidates
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?.optJSONObject(0)
+                ?.optString("text")
+                ?.trim()
+                .orEmpty()
+
+            if (text.isEmpty()) {
+                Result.failure(RuntimeException("빈 응답 수신"))
+            } else {
+                Result.success(text)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+}

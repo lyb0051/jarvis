@@ -16,6 +16,12 @@ object JarvisPrefs {
     private const val KEY_REACTION_LEVEL = "ambient_reaction_level"
     private const val KEY_LAST_INTERACTION_AT = "last_interaction_at"
 
+    /** 자비스가 쓰는 기본 Gemini 모델. (gemini-2.5-flash-lite는 신규 사용자에게 닫혀 404가 난다) */
+    const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+    /** 0.3.1 이하에서 기본으로 저장되던 모델명. 저장돼 있으면 새 이름으로 자동 이관한다. */
+    private const val LEGACY_MODEL = "gemini-2.5-flash-lite"
+
     fun getApiKey(context: Context): String =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_API_KEY, "")
@@ -29,17 +35,28 @@ object JarvisPrefs {
             .apply()
     }
 
-    fun getModel(context: Context): String =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_MODEL, "gemini-2.5-flash-lite")
-            .orEmpty()
-            .trim()
-            .ifEmpty { "gemini-2.5-flash-lite" }
+    /**
+     * 저장된 모델명을 돌려준다.
+     * 0.3.1에서 덮어쓰기 업데이트한 폰에는 "gemini-2.5-flash-lite"가 저장돼 있어
+     * 그대로 쓰면 HTTP 404가 나므로, 그 값이면 [DEFAULT_MODEL]로 바꿔 저장하고 돌려준다.
+     */
+    fun getModel(context: Context): String {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val stored = sp.getString(KEY_MODEL, "").orEmpty().trim()
+        if (stored.isEmpty()) return DEFAULT_MODEL
+        if (stored == LEGACY_MODEL) {
+            sp.edit().putString(KEY_MODEL, DEFAULT_MODEL).apply()
+            return DEFAULT_MODEL
+        }
+        return stored
+    }
 
     fun setModel(context: Context, model: String) {
+        val value = model.trim()
+        val normalized = if (value.isEmpty() || value == LEGACY_MODEL) DEFAULT_MODEL else value
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_MODEL, model.trim().ifEmpty { "gemini-2.5-flash-lite" })
+            .putString(KEY_MODEL, normalized)
             .apply()
     }
 

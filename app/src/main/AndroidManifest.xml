@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 백그라운드에서 "헤이 구글"을 듣고 구글 어시스턴트 화면을 바로 띄우기 위해(사용자가 설정에서 허용 시). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- 카메라는 있으면 쓰고, 없어도 앱은 설치·실행된다(나중에 안경 스트림으로 대체 가능). -->
     <uses-feature

@@ -13,7 +13,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,7 +28,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Book
@@ -46,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,11 +61,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -66,9 +76,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         JarvisService.loadPersistedMemory(applicationContext)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    JarvisHomeScreen()
+            JarvisTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    JarvisHomeScreen(lifecycleOwner = this@MainActivity)
                 }
             }
         }
@@ -76,7 +89,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun JarvisHomeScreen() {
+fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isRunning by JarvisService.isRunning.collectAsState()
@@ -91,9 +104,7 @@ fun JarvisHomeScreen() {
     var isBatteryUnrestricted by remember {
         mutableStateOf(checkBatteryUnrestricted(context))
     }
-    var proactiveMinutes by remember {
-        mutableStateOf(JarvisPrefs.getProactiveIdleMinutes(context))
-    }
+    var reaction by remember { mutableStateOf(JarvisPrefs.getReaction(context)) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -128,9 +139,10 @@ fun JarvisHomeScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+        verticalArrangement = Arrangement.spacedBy(24.dp)
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
@@ -212,6 +224,10 @@ fun JarvisHomeScreen() {
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            CameraPreviewCard(lifecycleOwner = lifecycleOwner)
+
+            Spacer(modifier = Modifier.height(18.dp))
+
             Text(
                 text = "성격 선택",
                 style = MaterialTheme.typography.titleSmall,
@@ -237,35 +253,26 @@ fun JarvisHomeScreen() {
             Spacer(modifier = Modifier.height(18.dp))
 
             Text(
-                text = "먼저 말 걸기",
+                text = "주변 반응",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val choices = listOf(0 to "끔") +
-                    JarvisPrefs.PROACTIVE_MINUTE_CHOICES.map { it to "${it}분" }
-                choices.forEach { choice ->
-                    val minutes = choice.first
-                    val label = choice.second
+                AmbientReaction.entries.forEach { level ->
                     FilterChip(
-                        selected = proactiveMinutes == minutes,
+                        selected = reaction == level,
                         onClick = {
-                            proactiveMinutes = minutes
-                            JarvisPrefs.setProactiveIdleMinutes(context, minutes)
-                            JarvisService.refreshTiming(context)
+                            reaction = level
+                            JarvisPrefs.setReaction(context, level)
                         },
-                        label = { Text(label) }
+                        label = { Text(level.label) }
                     )
                 }
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (proactiveMinutes == 0) {
-                    "먼저 말 걸기 꺼져 있음"
-                } else {
-                    "${proactiveMinutes}분 조용하면 한마디 · 하루 최대 ${JarvisPrefs.PROACTIVE_DAILY_LIMIT}번 · 밤 11시~아침 7시는 조용히"
-                },
+                text = reaction.desc + " · 자비스가 켜져 있을 때만",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -274,7 +281,7 @@ fun JarvisHomeScreen() {
                 onClick = { JarvisService.proactiveNow(context) },
                 enabled = isRunning
             ) {
-                Text("지금 말 걸어보기")
+                Text("지금 보고 듣고 한마디")
             }
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -450,6 +457,142 @@ fun JarvisHomeScreen() {
                 }
             }
         )
+    }
+}
+
+/**
+ * 실시간 카메라 미리보기 카드.
+ *
+ * 켜 두면 자비스가 1.5초마다 화면 한 장을 조용히 봐 두고, 호출어로 말을 걸면 그 장면을 함께 본다.
+ * 나중에 안경 스트림을 붙일 때도 이 카드의 영상 소스만 바꾸면 된다([JarvisVisionSource]).
+ */
+@Composable
+fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
+    val context = LocalContext.current
+    val previewView = remember {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+    val controller = remember { PhoneCameraController(context, lifecycleOwner) }
+
+    var cameraOn by remember { mutableStateOf(false) }
+    var facing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
+    var statusText by remember { mutableStateOf("꺼짐 · 켜면 자비스가 이 화면을 같이 봐요") }
+
+    fun lensLabel(target: Int): String =
+        if (target == CameraSelector.LENS_FACING_FRONT) "켜짐 · 앞면" else "켜짐 · 뒷면"
+
+    fun openCamera(target: Int) {
+        controller.bind(previewView.surfaceProvider, target) { error ->
+            if (error == null) {
+                cameraOn = true
+                facing = target
+                statusText = lensLabel(target)
+            } else {
+                cameraOn = false
+                statusText = "카메라를 열 수 없어요: $error"
+            }
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            openCamera(facing)
+        } else {
+            statusText = "카메라 권한을 허용해야 켜져요"
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { controller.release() }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "카메라 · 자비스의 눈",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            if (cameraOn) {
+                                controller.unbind()
+                                cameraOn = false
+                                statusText = "꺼짐 · 켜면 자비스가 이 화면을 같이 봐요"
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    openCamera(facing)
+                                } else {
+                                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (cameraOn) "끄기" else "켜기")
+                    }
+                    TextButton(
+                        enabled = cameraOn,
+                        onClick = {
+                            controller.switchLens { error ->
+                                if (error == null) {
+                                    facing = if (facing == CameraSelector.LENS_FACING_BACK) {
+                                        CameraSelector.LENS_FACING_FRONT
+                                    } else {
+                                        CameraSelector.LENS_FACING_BACK
+                                    }
+                                    statusText = lensLabel(facing)
+                                } else {
+                                    statusText = "카메라를 전환할 수 없어요: $error"
+                                }
+                            }
+                        }
+                    ) {
+                        Text("전환")
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(200.dp)
+                    .clip(RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (!cameraOn) {
+                    Text(
+                        text = "카메라 꺼짐",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
     }
 }
 

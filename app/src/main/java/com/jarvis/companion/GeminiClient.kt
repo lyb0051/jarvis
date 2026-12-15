@@ -1,5 +1,6 @@
 package com.jarvis.companion
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -27,7 +28,8 @@ object GeminiClient {
         model: String,
         systemInstruction: String,
         userText: String,
-        history: List<ChatTurn> = emptyList()
+        history: List<ChatTurn> = emptyList(),
+        imageJpeg: ByteArray? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API 키가 비어 있습니다."))
@@ -50,6 +52,19 @@ object GeminiClient {
                 appendTurn(contents, if (turn.role == "model") "model" else "user", turn.text)
             }
             appendTurn(contents, "user", userText)
+
+            // 카메라가 켜져 있으면 방금 본 화면 한 장을 같이 보낸다(자비스의 눈).
+            if (imageJpeg != null && contents.length() > 0) {
+                val last = contents.optJSONObject(contents.length() - 1)
+                last?.optJSONArray("parts")?.put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "image/jpeg")
+                            .put("data", Base64.encodeToString(imageJpeg, Base64.NO_WRAP))
+                    )
+                )
+            }
 
             val payload = JSONObject().apply {
                 put(

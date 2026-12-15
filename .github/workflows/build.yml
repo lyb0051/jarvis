@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -49,8 +52,31 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug
 
+      - name: Verify Vosk model uuid inside the APK
+        run: |
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep "assets/model-ko/" || true
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q "assets/model-ko/uuid"
+          echo "OK: assets/model-ko/uuid is present in the APK"
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: jarvis-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Stage APK with a fixed asset name
+        run: cp app/build/outputs/apk/debug/app-debug.apk jarvis-debug.apk
+
+      - name: "Publish APK to GitHub Release (tag: latest)"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: false
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body: |
+            Commit: ${{ github.sha }}
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          files: jarvis-debug.apk

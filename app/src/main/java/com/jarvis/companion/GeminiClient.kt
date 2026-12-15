@@ -10,13 +10,24 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
+/** Gemini에게 넘기는 한 번의 발화. role 은 "user" 또는 "model". */
+data class ChatTurn(
+    val role: String,
+    val text: String
+)
+
 object GeminiClient {
 
+    /**
+     * systemInstruction(성격 + 기억 지시)과 지난 대화(history)를 함께 보내서
+     * 자비스가 이전 대화를 기억하는 것처럼 답하게 한다.
+     */
     suspend fun ask(
         apiKey: String,
         model: String,
         systemInstruction: String,
-        userText: String
+        userText: String,
+        history: List<ChatTurn> = emptyList()
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API 키가 비어 있습니다."))
@@ -34,6 +45,12 @@ object GeminiClient {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
 
+            val contents = JSONArray()
+            history.forEach { turn ->
+                appendTurn(contents, if (turn.role == "model") "model" else "user", turn.text)
+            }
+            appendTurn(contents, "user", userText)
+
             val payload = JSONObject().apply {
                 put(
                     "systemInstruction",
@@ -42,13 +59,12 @@ object GeminiClient {
                         JSONArray().put(JSONObject().put("text", systemInstruction))
                     )
                 )
+                put("contents", contents)
                 put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
-                    )
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.9)
+                        .put("maxOutputTokens", 256)
                 )
             }
 
@@ -86,5 +102,29 @@ object GeminiClient {
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /**
+     * Gemini는 contents가 user 발화로 시작해야 하고 같은 role이 연달아 오면 안 되므로,
+     * 맨 앞의 model 발화는 버리고 같은 role끼리는 parts로 합친다.
+     */
+    private fun appendTurn(contents: JSONArray, role: String, rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        if (contents.length() == 0 && role == "model") return
+
+        val lastIndex = contents.length() - 1
+        if (lastIndex >= 0) {
+            val last = contents.optJSONObject(lastIndex)
+            if (last != null && last.optString("role") == role) {
+                last.optJSONArray("parts")?.put(JSONObject().put("text", text))
+                return
+            }
+        }
+        contents.put(
+            JSONObject()
+                .put("role", role)
+                .put("parts", JSONArray().put(JSONObject().put("text", text)))
+        )
     }
 }

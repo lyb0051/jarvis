@@ -1,6 +1,9 @@
 package com.jarvis.companion
 
 import android.content.Context
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 object JarvisPrefs {
     private const val PREF_NAME = "jarvis_prefs"
@@ -12,6 +15,18 @@ object JarvisPrefs {
     private const val KEY_FRIEND_PROMPT = "friend_prompt"
     private const val KEY_PRANK_PROMPT = "prank_prompt"
     private const val KEY_SENIOR_PROMPT = "senior_prompt"
+
+    private const val KEY_PROACTIVE_ENABLED = "proactive_enabled"
+    private const val KEY_PROACTIVE_MINUTES = "proactive_idle_minutes"
+    private const val KEY_PROACTIVE_DAY = "proactive_day"
+    private const val KEY_PROACTIVE_COUNT = "proactive_count"
+    private const val KEY_LAST_PROACTIVE_AT = "last_proactive_at"
+    private const val KEY_LAST_INTERACTION_AT = "last_interaction_at"
+
+    /** 먼저 말 걸기: 하루에 먼저 말 거는 횟수 상한(보수적 기본값). */
+    const val PROACTIVE_DAILY_LIMIT = 3
+    const val DEFAULT_PROACTIVE_MINUTES = 20
+    val PROACTIVE_MINUTE_CHOICES = listOf(5, 20, 60)
 
     fun getApiKey(context: Context): String =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -83,4 +98,74 @@ object JarvisPrefs {
                 .orEmpty().ifBlank { RemoteBrainConfig.DEFAULT_SENIOR_PROMPT }
         )
     }
+
+    // ---------- 먼저 말 걸기 ----------
+
+    fun isProactiveEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PROACTIVE_ENABLED, true)
+
+    /** 조용한 시간이 몇 분 이어지면 먼저 말을 걸지. 0 이면 꺼짐. */
+    fun getProactiveIdleMinutes(context: Context): Int {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(KEY_PROACTIVE_ENABLED, true)) return 0
+        val saved = sp.getInt(KEY_PROACTIVE_MINUTES, DEFAULT_PROACTIVE_MINUTES)
+        return if (saved in PROACTIVE_MINUTE_CHOICES) saved else DEFAULT_PROACTIVE_MINUTES
+    }
+
+    fun setProactiveIdleMinutes(context: Context, minutes: Int) {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+        if (minutes <= 0) {
+            sp.putBoolean(KEY_PROACTIVE_ENABLED, false)
+        } else {
+            sp.putBoolean(KEY_PROACTIVE_ENABLED, true)
+            sp.putInt(KEY_PROACTIVE_MINUTES, if (minutes in PROACTIVE_MINUTE_CHOICES) minutes else DEFAULT_PROACTIVE_MINUTES)
+        }
+        sp.apply()
+    }
+
+    fun getLastInteractionAt(context: Context): Long =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_INTERACTION_AT, 0L)
+
+    fun setLastInteractionAt(context: Context, at: Long) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_INTERACTION_AT, at)
+            .apply()
+    }
+
+    fun getLastProactiveAt(context: Context): Long =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_PROACTIVE_AT, 0L)
+
+    /** 오늘 먼저 말 건 횟수. 날짜가 바뀌면 0으로 본다. */
+    fun getProactiveCountToday(context: Context): Int {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val today = todayKey()
+        return if (sp.getString(KEY_PROACTIVE_DAY, "") == today) {
+            sp.getInt(KEY_PROACTIVE_COUNT, 0)
+        } else {
+            0
+        }
+    }
+
+    /** 먼저 말 걸기 1회 기록(오늘 횟수 + 마지막 시각). */
+    fun markProactiveSpoken(context: Context) {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val today = todayKey()
+        val count = if (sp.getString(KEY_PROACTIVE_DAY, "") == today) {
+            sp.getInt(KEY_PROACTIVE_COUNT, 0)
+        } else {
+            0
+        }
+        sp.edit()
+            .putString(KEY_PROACTIVE_DAY, today)
+            .putInt(KEY_PROACTIVE_COUNT, count + 1)
+            .putLong(KEY_LAST_PROACTIVE_AT, System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun todayKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.KOREA).format(Date())
 }

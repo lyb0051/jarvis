@@ -64,6 +64,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        JarvisService.loadPersistedMemory(applicationContext)
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -89,6 +90,9 @@ fun JarvisHomeScreen() {
     var showRemoteDialog by remember { mutableStateOf(false) }
     var isBatteryUnrestricted by remember {
         mutableStateOf(checkBatteryUnrestricted(context))
+    }
+    var proactiveMinutes by remember {
+        mutableStateOf(JarvisPrefs.getProactiveIdleMinutes(context))
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -229,6 +233,49 @@ fun JarvisHomeScreen() {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Text(
+                text = "먼저 말 걸기",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val choices = listOf(0 to "끔") +
+                    JarvisPrefs.PROACTIVE_MINUTE_CHOICES.map { it to "${it}분" }
+                choices.forEach { choice ->
+                    val minutes = choice.first
+                    val label = choice.second
+                    FilterChip(
+                        selected = proactiveMinutes == minutes,
+                        onClick = {
+                            proactiveMinutes = minutes
+                            JarvisPrefs.setProactiveIdleMinutes(context, minutes)
+                            JarvisService.refreshTiming(context)
+                        },
+                        label = { Text(label) }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (proactiveMinutes == 0) {
+                    "먼저 말 걸기 꺼져 있음"
+                } else {
+                    "${proactiveMinutes}분 조용하면 한마디 · 하루 최대 ${JarvisPrefs.PROACTIVE_DAILY_LIMIT}번 · 밤 11시~아침 7시는 조용히"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = { JarvisService.proactiveNow(context) },
+                enabled = isRunning
+            ) {
+                Text("지금 말 걸어보기")
+            }
 
             Spacer(modifier = Modifier.height(18.dp))
 

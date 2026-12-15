@@ -113,6 +113,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     override fun onCreate() {
         super.onCreate()
+        // 앱을 0.3.4로 업데이트한 직후 한 번, 예전 말투로 오간 대화를 Gemini history에서 끊는다.
+        JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(this)
         _personality.value = JarvisPrefs.getPersonality(this)
         loadPersistedMemory(this)
         createNotificationChannel()
@@ -626,9 +628,16 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         return STAGE_DIRECTION_STEMS.any { inner.startsWith(it) }
     }
 
-    /** 기억에서 Gemini에 넘길 지난 대화를 만든다. */
-    private fun recentTurns(limit: Int): List<ChatTurn> =
-        MemoryStore.recentConversation(limit).mapNotNull { entry ->
+    /**
+     * 기억에서 Gemini에 넘길 지난 대화를 만든다.
+     *
+     * 성격을 바꾸면 그 이전(다른 성격이던 때)의 자비스 말투가 history로 그대로 들어가
+     * Gemini가 예전 말투를 이어서 따라 한다. 그래서 history는 **성격이 바뀐 시점 이후의 대화만**
+     * 넣는다. 일기장/기억 목록(MemoryStore)에는 전체가 그대로 남는다.
+     */
+    private fun recentTurns(limit: Int): List<ChatTurn> {
+        val since = JarvisPrefs.getPersonalityChangedAt(this)
+        return MemoryStore.recentConversation(limit, since).mapNotNull { entry ->
             val text = entry.note
                 .removePrefix("나: ")
                 .removePrefix("자비스: ")
@@ -637,6 +646,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             val role = if (entry.role == DiaryEntry.ROLE_JARVIS) "model" else "user"
             ChatTurn(role, text.take(MAX_TURN_CHARS))
         }
+    }
 
     // ---------- 주변 사건에 반응하기 ----------
 
@@ -971,6 +981,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 JarvisPersonality.SENIOR -> cfg.seniorPrompt
             }
             val sections = mutableListOf(
+                """
+                [지금 성격: ${mode.label} — 최우선]
+                너는 지금 '${mode.label}' 성격이다. 아래 이 성격의 말투를 100% 최우선으로 지켜.
+                지난 대화 기록에 다른 성격이던 때의 말투가 섞여 있어도 그건 예전 말투일 뿐이니 절대 따라 하지 말고,
+                말투·태도·농담의 강도까지 지금 이 성격 기준으로만 말해.
+                어떤 성격에서든 비난·짜증·무시·명령조로 말하는 건 금지다.
+                """.trimIndent(),
                 personaGuide.trim(),
                 """
                 [공통 말투 및 안전 규칙]
@@ -1017,6 +1034,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 JarvisPersonality.SENIOR -> cfg.seniorPrompt
             }
             val situation = buildString {
+                append("[지금 성격: ${mode.label} — 최우선]\n")
+                append("지난 대화에 다른 성격이던 때의 말투가 있어도 따라 하지 말고, 지금 성격의 말투로만 말해. 비난·짜증·명령조는 금지.\n")
                 append("[지금 상황]\n")
                 append("너는 지금 사용자 옆에서 같은 걸 보고 같은 걸 듣고 있는 진짜 친구다. 카톡이 툭 오듯이 먼저 말을 거는 중이다.\n")
                 append(

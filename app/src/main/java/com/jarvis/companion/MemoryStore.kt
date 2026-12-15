@@ -112,10 +112,16 @@ object MemoryStore {
         }
     }
 
-    /** Gemini 프롬프트에 넣을 지난 대화만 (사용자·자비스 발화) 시간순으로 최근 것부터 limit개. */
-    fun recentConversation(limit: Int): List<DiaryEntry> =
+    /**
+     * Gemini 프롬프트에 넣을 지난 대화만 (사용자·자비스 발화) 시간순으로 최근 것부터 limit개.
+     * [sinceMs]를 주면 그 시각 이후에 오간 말만 고른다(성격을 바꿨을 때 예전 말투를 끊는 용도).
+     */
+    fun recentConversation(limit: Int, sinceMs: Long = 0L): List<DiaryEntry> =
         snapshot()
-            .filter { it.role == DiaryEntry.ROLE_USER || it.role == DiaryEntry.ROLE_JARVIS }
+            .filter {
+                (it.role == DiaryEntry.ROLE_USER || it.role == DiaryEntry.ROLE_JARVIS) &&
+                    it.epochMs >= sinceMs
+            }
             .sortedBy { it.epochMs }
             .takeLast(limit.coerceAtLeast(1))
 }

@@ -7,6 +7,11 @@ object JarvisPrefs {
     private const val KEY_API_KEY = "gemini_api_key"
     private const val KEY_MODEL = "gemini_model"
     private const val KEY_PERSONALITY = "personality"
+    private const val KEY_PERSONALITY_CHANGED_AT = "personality_changed_at"
+
+    /** 내장 성격 프롬프트 세트의 버전. 프롬프트 기본값을 크게 고칠 때마다 1씩 올린다. */
+    private const val KEY_PERSONA_PROMPT_VERSION = "persona_prompt_version"
+    private const val PERSONA_PROMPT_VERSION = 2
     private const val KEY_CONFIG_URL = "remote_config_url"
     private const val KEY_COMMON_RULES = "common_rules"
     private const val KEY_FRIEND_PROMPT = "friend_prompt"
@@ -66,10 +71,38 @@ object JarvisPrefs {
         return JarvisPersonality.entries.find { it.name == raw } ?: JarvisPersonality.FRIEND
     }
 
+    /**
+     * 성격을 저장한다. 실제로 다른 성격으로 바뀐 순간이면 그 시각도 함께 남긴다.
+     * Gemini에 보내는 지난 대화(history)를 이 시각 이후로 끊어, 예전 성격의 말투가
+     * 새로 고른 성격의 대답에 묻어 나오지 않게 한다. (기억/일기 목록은 그대로 남는다.)
+     */
     fun setPersonality(context: Context, mode: JarvisPersonality) {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val prev = sp.getString(KEY_PERSONALITY, JarvisPersonality.FRIEND.name)
+        val editor = sp.edit().putString(KEY_PERSONALITY, mode.name)
+        if (prev != mode.name) {
+            editor.putLong(KEY_PERSONALITY_CHANGED_AT, System.currentTimeMillis())
+        }
+        editor.apply()
+    }
+
+    /** 성격이 마지막으로 바뀐 시각(epoch ms). 0이면 아직 바뀐 적이 없다. */
+    fun getPersonalityChangedAt(context: Context): Long =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_PERSONALITY, mode.name)
+            .getLong(KEY_PERSONALITY_CHANGED_AT, 0L)
+
+    /**
+     * 0.3.4부터: 내장 성격 프롬프트(특히 장난꾸러기 말투)를 크게 고쳤다.
+     * 업데이트 직후 한 번만 성격 전환 시각을 지금으로 옮겨, 예전 말투로 오간 대화가
+     * Gemini history에 섞여 새 말투까지 잡아먹지 않게 한다. (일기/기억 목록은 그대로 남는다.)
+     * 여러 번 불러도 처음 한 번만 동작한다.
+     */
+    fun applyPersonaPromptUpgradeIfNeeded(context: Context) {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (sp.getInt(KEY_PERSONA_PROMPT_VERSION, 1) >= PERSONA_PROMPT_VERSION) return
+        sp.edit()
+            .putInt(KEY_PERSONA_PROMPT_VERSION, PERSONA_PROMPT_VERSION)
+            .putLong(KEY_PERSONALITY_CHANGED_AT, System.currentTimeMillis())
             .apply()
     }
 

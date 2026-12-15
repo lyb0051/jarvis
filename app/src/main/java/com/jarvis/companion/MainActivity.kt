@@ -74,6 +74,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 서비스가 아직 안 떴어도 화면을 여는 순간 업데이트 직후 정리가 되도록 여기서도 한 번 확인한다.
+        JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(applicationContext)
         JarvisService.loadPersistedMemory(applicationContext)
         setContent {
             JarvisTheme {

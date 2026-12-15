@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# 릴리스(latest) 업로드가 겹치면 서로의 APK를 덮어써 꼬이므로, 빌드는 한 줄로 세운다.
+concurrency:
+  group: apk-release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -49,8 +54,39 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      # 앱을 업데이트(Obtainium)할 때 같은 서명이어야 설치가 되므로 고정 keystore로 서명한다.
+      - name: Decode fixed signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.JARVIS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.JARVIS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.JARVIS_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.JARVIS_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::JARVIS_KEYSTORE_BASE64 secret이 없어 기본 debug 서명으로 빌드합니다."
+            exit 0
+          fi
+          echo "::add-mask::${KEYSTORE_PASSWORD}"
+          echo "::add-mask::${KEY_PASSWORD}"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/app/jarvis.jks"
+          test -s "$GITHUB_WORKSPACE/app/jarvis.jks"
+          {
+            echo "JARVIS_KEYSTORE_PATH=$GITHUB_WORKSPACE/app/jarvis.jks"
+            echo "JARVIS_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "JARVIS_KEY_ALIAS=$KEY_ALIAS"
+            echo "JARVIS_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
       - name: Build Debug APK
         run: gradle assembleDebug
+
+      - name: Verify APK is signed with the fixed key
+        if: env.JARVIS_KEYSTORE_PATH != ''
+        run: |
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          echo "apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | tee apk-certs.txt
+          grep -q "CN=Jarvis" apk-certs.txt || { echo "::error::고정 서명 인증서(CN=Jarvis)가 아닙니다."; exit 1; }
 
       - name: Verify Vosk model uuid inside the APK
         run: |

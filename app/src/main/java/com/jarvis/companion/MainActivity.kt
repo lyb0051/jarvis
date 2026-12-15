@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -45,10 +46,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -118,6 +121,10 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
         mutableStateOf(checkBatteryUnrestricted(context))
     }
     var reaction by remember { mutableStateOf(JarvisPrefs.getReaction(context)) }
+    var speechSpeed by remember { mutableStateOf(JarvisPrefs.getSpeechSpeed(context)) }
+    var sensitivity by remember { mutableStateOf(JarvisPrefs.getSensitivity(context)) }
+    var wakeWordRequired by remember { mutableStateOf(JarvisPrefs.isWakeWordRequired(context)) }
+    val micLevel by JarvisService.inputLevel.collectAsState()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -167,6 +174,12 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             Text(
                 text = if (isRunning) phase.label else "대기 중 (꺼짐)",
                 style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "'자비스'라고 부를 때만 대답해요",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(10.dp))
@@ -251,7 +264,10 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                 JarvisPersonality.entries.forEach { mode ->
                     FilterChip(
                         selected = personality == mode,
-                        onClick = { JarvisService.setPersonality(context, mode) },
+                        onClick = {
+                            JarvisService.setPersonality(context, mode)
+                            Toast.makeText(context, "지금부터 ${mode.label} 말투로 말할게", Toast.LENGTH_SHORT).show()
+                        },
                         label = { Text(mode.label) }
                     )
                 }
@@ -259,6 +275,33 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = personality.desc,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Text(
+                text = "말 속도",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SpeechSpeed.entries.forEach { speed ->
+                    FilterChip(
+                        selected = speechSpeed == speed,
+                        onClick = {
+                            speechSpeed = speed
+                            JarvisService.setSpeechSpeed(context, speed)
+                        },
+                        label = { Text(speed.label) }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "기본은 '빠르게'(1.28배)예요 · 바꾸면 바로 적용됩니다",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -285,7 +328,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = reaction.desc + " · 자비스가 켜져 있을 때만",
+                text = reaction.desc + " · 기본은 '끄기'이고, 여러 사람이 대화하는 것처럼 들리면 말을 걸지 않아요",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -296,6 +339,120 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             ) {
                 Text("지금 보고 듣고 한마디")
             }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Text(
+                text = "마이크 민감도",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MicSensitivity.entries.forEach { level ->
+                    FilterChip(
+                        selected = sensitivity == level,
+                        onClick = {
+                            sensitivity = level
+                            JarvisService.setSensitivity(context, level)
+                        },
+                        label = { Text(level.label) }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = sensitivity.desc + " · 멀리서 말해도 잡히게 하려면 '멀리'",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "지금 들어오는 소리",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { micLevel },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "이 막대가 거의 안 움직이면 '멀리'로 바꾸고 다시 말해 보세요",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "호출어 없이 대답",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "기본은 꺼짐 · '자비스'라고 불러야만 대답해요. 켜면 부르지 않아도 말을 받아요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = !wakeWordRequired,
+                    onCheckedChange = { answerWithoutWakeWord ->
+                        wakeWordRequired = !answerWithoutWakeWord
+                        JarvisPrefs.setWakeWordRequired(context, !answerWithoutWakeWord)
+                    }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "· 다른 앱(피클 통화·전화·녹음)이 마이크를 쓰면 자동으로 양보하고, 끝나면 다시 들어요",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "· '헤이 구글'·'오케이 구글'이라고 하면 구글 어시스턴트를 바로 띄우고 2분 뒤 다시 들어와요",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (!Settings.canDrawOverlays(context)) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "· 화면이 꺼졌을 때도 어시스턴트가 바로 뜨려면 '다른 앱 위에 표시'를 허용해 주세요(안 해도 앱은 동작해요)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                ) {
+                    Text("다른 앱 위에 표시 허용")
+                }
+            }
+            Text(
+                text = "· 목소리가 기계적으로 들리면 폰 설정 > 일반 > 언어 및 입력 > TTS에서 Google 음성(한국어) 데이터를 설치해 주세요",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             Spacer(modifier = Modifier.height(18.dp))
 

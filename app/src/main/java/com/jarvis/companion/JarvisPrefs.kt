@@ -21,6 +21,10 @@ object JarvisPrefs {
     private const val KEY_REACTION_LEVEL = "ambient_reaction_level"
     private const val KEY_LAST_INTERACTION_AT = "last_interaction_at"
 
+    private const val KEY_SPEECH_SPEED = "speech_speed"
+    private const val KEY_MIC_SENSITIVITY = "mic_sensitivity"
+    private const val KEY_WAKE_WORD_REQUIRED = "wake_word_required"
+
     /** 자비스가 쓰는 기본 Gemini 모델. (gemini-2.5-flash-lite는 신규 사용자에게 닫혀 404가 난다) */
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
@@ -143,17 +147,57 @@ object JarvisPrefs {
 
     // ---------- 주변 반응 ----------
 
-    /** 주변(소리·화면)에 얼마나 민감하게 반응할지. 기본은 '적당히'. */
+    /** 주변(소리·화면)에 얼마나 민감하게 반응할지. **0.3.5부터 기본은 '끄기'** — 부를 때만 대답한다. */
     fun getReaction(context: Context): AmbientReaction {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_REACTION_LEVEL, null)
-        return AmbientReaction.entries.find { it.name == raw } ?: AmbientReaction.NORMAL
+        return AmbientReaction.entries.find { it.name == raw } ?: AmbientReaction.OFF
     }
 
     fun setReaction(context: Context, level: AmbientReaction) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_REACTION_LEVEL, level.name)
+            .apply()
+    }
+
+    /** 말 속도. 기본은 '빠르게'(1.28배). */
+    fun getSpeechSpeed(context: Context): SpeechSpeed {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SPEECH_SPEED, null)
+        return SpeechSpeed.entries.find { it.name == raw } ?: SpeechSpeed.FAST
+    }
+
+    fun setSpeechSpeed(context: Context, speed: SpeechSpeed) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SPEECH_SPEED, speed.name)
+            .apply()
+    }
+
+    /** 마이크 민감도. 기본은 '보통'. */
+    fun getSensitivity(context: Context): MicSensitivity {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MIC_SENSITIVITY, null)
+        return MicSensitivity.entries.find { it.name == raw } ?: MicSensitivity.NORMAL
+    }
+
+    fun setSensitivity(context: Context, level: MicSensitivity) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_MIC_SENSITIVITY, level.name)
+            .apply()
+    }
+
+    /** 호출어가 없으면 아무 것도 하지 않는 게 기본. '호출어 없이 대답'을 직접 켜야 바뀐다. */
+    fun isWakeWordRequired(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WAKE_WORD_REQUIRED, true)
+
+    fun setWakeWordRequired(context: Context, required: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_WAKE_WORD_REQUIRED, required)
             .apply()
     }
 

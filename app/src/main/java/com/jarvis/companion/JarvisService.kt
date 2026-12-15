@@ -5,10 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -20,8 +27,10 @@ import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,8 +44,6 @@ import org.vosk.LibVosk
 import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener as VoskListener
-import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -59,9 +66,26 @@ enum class AmbientReaction(val label: String, val desc: String, val cooldownMs: 
     ACTIVE("활발하게", "조금만 바뀌어도 말 걸어요 (30초 쿨다운)", 30_000L)
 }
 
+/** 말 속도. 기본은 '빠르게'(1.28배) — 너무 빠르면 알아듣기 어려워 1.3을 넘기지 않는다. */
+enum class SpeechSpeed(val label: String, val rate: Float) {
+    SLOW("느리게", 1.05f),
+    NORMAL("보통", 1.16f),
+    FAST("빠르게", 1.28f)
+}
+
+/**
+ * 마이크 민감도. 멀리서 말해도 잡히도록 프리게인(소리 키우기)과 노이즈 게이트를 조절한다.
+ * gain은 16-bit PCM에 곱하는 배율, gateRms는 이보다 조용한 구간을 무시하는 기준값이다.
+ */
+enum class MicSensitivity(val label: String, val desc: String, val gain: Float, val gateRms: Double) {
+    NEAR("가까이", "입을 폰 가까이 대고 말해요", 1.0f, 260.0),
+    NORMAL("보통", "1m 정도 거리", 2.0f, 130.0),
+    FAR("멀리", "스피커폰처럼 2m 밖에서", 3.6f, 0.0)
+}
+
 enum class JarvisState(val label: String) {
     IDLE("대기 중"),
-    WAKE_LISTENING("듣는 중 · 주변도 듣고 있어요"),
+    WAKE_LISTENING("듣는 중 · '자비스' 부르면 대답해요"),
     COMMAND_LISTENING("말씀하세요 (듣는 중...)"),
     THINKING("생각 중..."),
     SPEAKING("말하는 중...")
@@ -91,9 +115,30 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var voskModel: Model? = null
-    private var voskSpeechService: SpeechService? = null
+
+    /** 우리가 직접 연 마이크와 Vosk 인식기. 원거리용 프리게인·음량 측정을 위해 직접 다룬다. */
+    private var audioRecord: AudioRecord? = null
+    private var captureThread: Thread? = null
+    @Volatile
+    private var captureFlag: java.util.concurrent.atomic.AtomicBoolean? = null
+
+    /** 호출어 '자비스'가 확인된 턴인지. 확인 없이는 어떤 발화도 명령으로 실행하지 않는다. */
+    private var wakeWordConfirmed = false
+
+    /** 다른 앱이 마이크를 쓰는 동안 잠시 물러나 있는 상태. */
+    @Volatile
+    private var micYielded = false
+
+    /** "헤이 구글"로 어시스턴트에 넘긴 뒤 돌아올 시각(epoch ms). */
+    @Volatile
+    private var googleHandoffUntil = 0L
+    private var micYieldWatcherRegistered = false
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    /** 처음에는 Google TTS를 시도하고, 없으면 기기 기본 엔진으로 떨어진다. */
+    private var tryingGoogleTts = true
     private var isCommandCapturing = false
     private var lastInteractionAt = 0L
 
@@ -119,22 +164,55 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         loadPersistedMemory(this)
         createNotificationChannel()
         LibVosk.setLogLevel(LogLevel.WARNINGS)
-        tts = TextToSpeech(this, this)
+        initTts()
+        registerMicYieldWatcher()
         // 카메라가 화면이 바뀌었다고 알려 오면(=시각 사건), 그때 한 번 반응을 판단한다.
         VisionFrameStore.sceneChangeListener = {
             mainHandler.post { onAmbientEvent(TRIGGER_SCENE) }
         }
     }
 
+    /** 음성 엔진을 연다. 기계적으로 들리는 기기 기본 TTS 대신 Google TTS를 먼저 쓴다. */
+    private fun initTts() {
+        tts = try {
+            TextToSpeech(this, this, GOOGLE_TTS_ENGINE)
+        } catch (e: Exception) {
+            tryingGoogleTts = false
+            appendDiary("Google TTS를 열지 못해 기기 기본 음성으로 시작합니다")
+            TextToSpeech(this, this)
+        }
+    }
+
+    /** 저장된 말 속도를 엔진에 적용한다(기본 1.28배). */
+    private fun applySpeechSettings(engine: TextToSpeech) {
+        engine.setSpeechRate(JarvisPrefs.getSpeechSpeed(this).rate)
+        engine.setPitch(NATURAL_PITCH)
+    }
+
     override fun onInit(status: Int) {
-        val engine = tts
-        if (status == TextToSpeech.SUCCESS && engine != null) {
+        if (status != TextToSpeech.SUCCESS) {
+            if (tryingGoogleTts) {
+                // Google TTS가 없는 기기: 기기 기본 엔진으로 한 번만 다시 시도한다.
+                tryingGoogleTts = false
+                try {
+                    tts?.shutdown()
+                } catch (_: Exception) {
+                }
+                appendDiary("Google TTS를 열지 못해 기기 기본 음성으로 말합니다")
+                tts = TextToSpeech(this, this)
+                return
+            }
+            ttsReady = false
+            appendDiary("음성 엔진을 열지 못했습니다 — 화면과 알림으로만 알려드릴게요")
+            return
+        }
+        val engine = tts ?: return
+        run {
             val res = engine.setLanguage(Locale.KOREAN)
             ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
-            // 기본 기계음 대신, 기기에 있는 한국어 음성 중 가장 사람 말에 가까운 걸 고른다.
+            // 기기에 있는 한국어 음성 중 가장 사람 말에 가까운 걸 고른다.
             applyNaturalKoreanVoice(engine)
-            engine.setSpeechRate(NATURAL_SPEECH_RATE)
-            engine.setPitch(NATURAL_PITCH)
+            applySpeechSettings(engine)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post { _phase.value = JarvisState.SPEAKING }
@@ -235,16 +313,29 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_SET_PERSONALITY -> {
                 val name = intent.getStringExtra(EXTRA_PERSONALITY)
-                JarvisPersonality.entries.find { it.name == name }?.let {
-                    _personality.value = it
-                    JarvisPrefs.setPersonality(this, it)
+                JarvisPersonality.entries.find { it.name == name }?.let { mode ->
+                    val changed = _personality.value != mode
+                    _personality.value = mode
+                    JarvisPrefs.setPersonality(this, mode)
+                    if (changed) {
+                        // 바뀐 게 화면에서도 보이게 일기에 남긴다(일기장 화면에 그대로 뜬다).
+                        appendDiary("성격 변경 → ${mode.label}: 지금부터 ${mode.label} 말투로 말합니다")
+                    }
                 }
                 if (_isRunning.value) {
                     updateNotification()
                 }
                 return START_STICKY
             }
+            ACTION_SET_SPEECH_SPEED -> {
+                tts?.let { applySpeechSettings(it) }
+                return START_STICKY
+            }
             ACTION_REFRESH_TIMING -> {
+                // 민감도/설정이 바뀌었을 때 마이크를 새 설정으로 다시 연다.
+                if (_isRunning.value && !isCommandCapturing && !micYielded) {
+                    startAmbientListening()
+                }
                 return START_STICKY
             }
             ACTION_PROACTIVE_NOW -> {
@@ -316,37 +407,242 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * 호출어만 기다리는 대신, 주변 말소리를 오프라인으로 계속 받아 적는다.
-     * (Android SpeechRecognizer와 달리 삐 소리가 나지 않고, 인터넷도 필요 없다.)
-     * 받아 적은 말에 "자비스"가 들어오면 그 순간 명령 모드로 넘어간다.
+     * 마이크를 열어 듣기 시작한다. 받아 적은 말에 "자비스"가 들어오면 그 순간 명령 모드로 넘어간다.
+     * Vosk 기본 리스너 대신 AudioRecord를 직접 다루는 이유는
+     * (1) AGC가 붙은 VOICE_RECOGNITION 입력을 쓰고, (2) 인식기에 넣기 전에 소리를 키우고(프리게인),
+     * (3) 지금 들어오는 음량을 화면에 보여 주기 위해서다.
      */
     private fun startAmbientListening() {
         val model = voskModel ?: return
-        if (!_isRunning.value || isCommandCapturing) return
+        if (!_isRunning.value || isCommandCapturing || micYielded || isGoogleHandoffActive()) return
 
         stopWakeWordService()
-        try {
-            val recognizer = Recognizer(model, 16000.0f)
-            val service = SpeechService(recognizer, 16000.0f)
-            voskSpeechService = service
-            _phase.value = JarvisState.WAKE_LISTENING
-            service.startListening(wakeWordListener)
+        if (!hasMicPermission()) {
+            appendDiary("마이크 권한이 없어 듣지 못합니다")
+            return
+        }
+        val sensitivity = JarvisPrefs.getSensitivity(this)
+        val record = createAudioRecord()
+        if (record == null) {
+            appendDiary("마이크를 열지 못했습니다 — 다른 앱이 쓰고 있으면 끝난 뒤 다시 시도합니다")
+            return
+        }
+        val recognition = try {
+            Recognizer(model, SAMPLE_RATE.toFloat())
         } catch (e: Exception) {
-            appendDiary("주변 소리 리스너 오류: ${e.message}")
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            appendDiary("음성 인식기를 열지 못했습니다: ${e.message}")
+            return
+        }
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            try {
+                recognition.close()
+            } catch (_: Exception) {
+            }
+            appendDiary("마이크를 시작하지 못했습니다: ${e.message}")
+            return
+        }
+        val agcEffect = createAgc(record)
+        val nsEffect = createNoiseSuppressor(record)
+        val flag = java.util.concurrent.atomic.AtomicBoolean(true)
+        audioRecord = record
+        captureFlag = flag
+        _phase.value = JarvisState.WAKE_LISTENING
+        captureThread = Thread(
+            { captureLoop(recognition, record, sensitivity, agcEffect, nsEffect, flag) },
+            "jarvis-mic"
+        ).apply {
+            priority = Thread.NORM_PRIORITY + 2
+            start()
         }
     }
 
-    private fun stopWakeWordService() {
-        try {
-            voskSpeechService?.stop()
-            voskSpeechService?.shutdown()
-        } catch (_: Exception) {
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * VOICE_RECOGNITION(AGC가 붙어 있어 원거리 발화에 유리)을 먼저 쓰고, 안 되면 MIC로 떨어진다.
+     */
+    private fun createAudioRecord(): AudioRecord? {
+        if (!hasMicPermission()) return null
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return null
+        val bufBytes = maxOf(minBuf * 2, CAPTURE_SAMPLES * 2 * 4)
+        val sources = intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        for (source in sources) {
+            try {
+                val record = AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufBytes
+                )
+                if (record.state == AudioRecord.STATE_INITIALIZED) return record
+                try {
+                    record.release()
+                } catch (_: Exception) {
+                }
+            } catch (_: Exception) {
+            }
         }
-        voskSpeechService = null
+        return null
+    }
+
+    /** AGC는 켜고(멀리서 말한 작은 소리를 끌어올림), 노이즈 억제는 끈다(원거리 음성까지 깎아 먹는다). */
+    private fun createAgc(record: AudioRecord): AutomaticGainControl? = try {
+        AutomaticGainControl.create(record.audioSessionId)?.also { it.enabled = true }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun createNoiseSuppressor(record: AudioRecord): NoiseSuppressor? = try {
+        NoiseSuppressor.create(record.audioSessionId)?.also { it.enabled = false }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 마이크에서 100ms씩 읽어 프리게인(민감도별 배율)을 곱하고 Vosk에 넣는다.
+     * 음량(RMS)이 너무 작으면 민감도별 게이트로 걸러 낸다 — '멀리'는 게이트 없이 전부 넣는다.
+     */
+    private fun captureLoop(
+        recognition: Recognizer,
+        record: AudioRecord,
+        sensitivity: MicSensitivity,
+        agcEffect: AutomaticGainControl?,
+        nsEffect: NoiseSuppressor?,
+        running: java.util.concurrent.atomic.AtomicBoolean
+    ) {
+        val samples = ShortArray(CAPTURE_SAMPLES)
+        val bytes = ByteArray(CAPTURE_SAMPLES * 2)
+        val gain = sensitivity.gain
+        val gate = sensitivity.gateRms
+        var lastLevelAt = 0L
+        try {
+            while (running.get()) {
+                val read = record.read(samples, 0, samples.size)
+                if (read <= 0) {
+                    if (read < 0) break
+                    continue
+                }
+                var sumSquares = 0.0
+                var maxAbs = 0
+                for (i in 0 until read) {
+                    var v = samples[i].toInt()
+                    if (gain != 1.0f) v = (v * gain).toInt().coerceIn(-32768, 32767)
+                    samples[i] = v.toShort()
+                    sumSquares += (v * v).toDouble()
+                    val abs = if (v < 0) -v else v
+                    if (abs > maxAbs) maxAbs = abs
+                }
+                val levelNow = System.currentTimeMillis()
+                if (levelNow - lastLevelAt >= 100L) {
+                    lastLevelAt = levelNow
+                    val normalized = (maxAbs / 32768f).coerceIn(0f, 1f)
+                    mainHandler.post { _inputLevel.value = normalized }
+                }
+                val rms = Math.sqrt(sumSquares / read)
+                if (rms < gate) continue
+                for (i in 0 until read) {
+                    val v = samples[i].toInt()
+                    bytes[i * 2] = (v and 0xFF).toByte()
+                    bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                }
+                val finished = recognition.acceptWaveForm(bytes, read * 2)
+                handleCaptureJson(if (finished) recognition.result else recognition.partialResult, finished)
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                mainHandler.post { appendDiary("마이크 입력 오류: ${e.message}") }
+            }
+        } finally {
+            val unexpectedStop = running.get()
+            running.set(false)
+            try {
+                agcEffect?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                nsEffect?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                recognition.close()
+            } catch (_: Exception) {
+            }
+            try {
+                record.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            if (audioRecord === record) {
+                audioRecord = null
+                captureFlag = null
+            }
+            mainHandler.post { _inputLevel.value = 0f }
+            // 누가 멈추라고 하지 않았는데 끝났으면(오류 등) 1초 뒤 스스로 다시 살아난다.
+            if (unexpectedStop && _isRunning.value && !micYielded && !isGoogleHandoffActive()) {
+                mainHandler.postDelayed({
+                    if (_isRunning.value && !isCommandCapturing && !micYielded && !isGoogleHandoffActive()) {
+                        startAmbientListening()
+                    }
+                }, 1000L)
+            }
+        }
+    }
+
+    /** Vosk 결과를 기존 호출어·주변인식 로직으로 넘긴다(예전 리스너와 동일한 순서). */
+    private fun handleCaptureJson(json: String?, isFinal: Boolean) {
+        if (!isFinal) {
+            checkWakeWord(json, isFinal = false)
+            return
+        }
+        val heard = heardText(json, isFinal = true)
+        if (!isCommandCapturing) {
+            rememberAmbient(heard)
+            if (!containsWakeWord(heard) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
+                onAmbientEvent(TRIGGER_SOUND)
+            }
+        }
+        checkWakeWord(json, isFinal = true)
+    }
+
+    private fun stopWakeWordService() {
+        captureFlag?.set(false)
+        captureFlag = null
+        val record = audioRecord
+        audioRecord = null
+        if (record != null) {
+            try {
+                record.stop()
+            } catch (_: Exception) {
+            }
+        }
+        captureThread?.interrupt()
+        captureThread = null
     }
 
     private fun resumeWakeWordListening() {
         isCommandCapturing = false
+        wakeWordConfirmed = false
         clearPendingPartialCommand()
         commandSubmittedThisTurn = false
         if (_isRunning.value) {
@@ -376,45 +672,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         ambientLines.joinToString("\n") { "- ${it.text}" }
     }
 
-    private val wakeWordListener = object : VoskListener {
-        override fun onPartialResult(hypothesis: String?) {
-            checkWakeWord(hypothesis, isFinal = false)
-        }
-
-        override fun onResult(hypothesis: String?) {
-            val heard = heardText(hypothesis, isFinal = true)
-            if (!isCommandCapturing) {
-                rememberAmbient(heard)
-                if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
-                    onAmbientEvent(TRIGGER_SOUND)
-                }
-            }
-            checkWakeWord(hypothesis, isFinal = true)
-        }
-
-        override fun onFinalResult(hypothesis: String?) {
-            val heard = heardText(hypothesis, isFinal = true)
-            if (!isCommandCapturing) {
-                rememberAmbient(heard)
-                if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
-                    onAmbientEvent(TRIGGER_SOUND)
-                }
-            }
-            checkWakeWord(hypothesis, isFinal = true)
-        }
-
-        override fun onError(exception: Exception?) {
-            if (_isRunning.value && !isCommandCapturing) {
-                mainHandler.postDelayed({ startAmbientListening() }, 1000L)
-            }
-        }
-
-        override fun onTimeout() {
-            if (_isRunning.value && !isCommandCapturing) {
-                startAmbientListening()
-            }
-        }
-    }
+    // (예전: org.vosk.android.SpeechService가 마이크를 직접 열고 리스너로 알려 주었지만,
+    //  프리게인·입력 음량·오디오 소스 제어를 위해 위 captureLoop로 대체했다.)
 
     /** Vosk 결과 JSON에서 텍스트만 꺼낸다. */
     private fun heardText(jsonStr: String?, isFinal: Boolean): String {
@@ -437,10 +696,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val text = heardText(jsonStr, isFinal)
         if (text.isEmpty()) return
 
+        if (!isCommandCapturing && containsGoogleHotword(text)) {
+            // "헤이 구글" · "오케이 구글"이면 자비스는 2분간 마이크를 비켜준다.
+            pauseForGoogleAssistant()
+            return
+        }
+
         if (isCommandCapturing) {
             // 명령을 기다리는 중: 이어서 들린 말을 명령으로 쓴다.
             // 확정 결과(isFinal)는 Vosk가 말이 끝난 뒤 1.5~2초나 늦게 준다.
             // 그래서 확정 전 조각(partial)이 700ms 동안 안 바뀌면 그것으로 바로 실행한다.
+            if (!wakeWordConfirmed) return
             val command = stripWakeWord(text)
             if (isFinal) {
                 submitCommand(command)
@@ -450,10 +716,16 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return
         }
 
-        val wakeIndex = text.indexOf(WAKE_WORD)
-        if (wakeIndex < 0) return
+        val wakeIndex = findWakeWord(text)
+        if (wakeIndex < 0) {
+            // 호출어가 없는 발화는 여기서 끝난다(응답·TTS·주변 반응 모두 하지 않음).
+            // '호출어 없이 대답'을 직접 켠 경우에만 말 전체를 명령으로 본다.
+            if (JarvisPrefs.isWakeWordRequired(this) || !isFinal) return
+            submitCommand(text, viaWakeWord = false)
+            return
+        }
 
-        val rest = text.substring(wakeIndex + WAKE_WORD.length).trim()
+        val rest = stripWakeWord(text)
         beginCommandCapture()
         // "자비스 오늘 날씨 어때"처럼 한 번에 말한 경우는 남은 말을 바로 명령으로 쓴다.
         if (rest.length >= 2) {
@@ -462,20 +734,34 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * 명령 문장에 남아 있는 호출어("자비스")를 떼어 낸다.
+     * 명령 문장에 남아 있는 호출어("자비스" 등)를 떼어 낸다.
      * Vosk는 같은 발화를 통째로 돌려주므로, 그대로 보내면 명령에 호출어가 섞인다.
      */
     private fun stripWakeWord(text: String): String {
-        val idx = text.indexOf(WAKE_WORD)
-        if (idx < 0) return text.trim()
-        val merged = text.substring(0, idx) + " " + text.substring(idx + WAKE_WORD.length)
-        return merged.replace(WHITESPACE_REGEX, " ").trim()
+        var out = text
+        for (variant in WAKE_WORD_VARIANTS) {
+            out = out.replace(variant, " ")
+        }
+        return out.replace(WHITESPACE_REGEX, " ").trim()
     }
+
+    /** 발화 안에서 호출어 위치를 찾는다. 없으면 -1. Vosk 소형 모델의 오인식을 몇 가지 허용한다. */
+    private fun findWakeWord(text: String): Int {
+        var best = -1
+        for (variant in WAKE_WORD_VARIANTS) {
+            val idx = text.indexOf(variant)
+            if (idx >= 0 && (best < 0 || idx < best)) best = idx
+        }
+        return best
+    }
+
+    private fun containsWakeWord(text: String): Boolean = findWakeWord(text) >= 0
 
     /** 호출어만 듣고 명령을 기다리기 시작한다. [COMMAND_TIMEOUT_MS] 동안 말이 없으면 조용히 복귀. */
     private fun beginCommandCapture() {
         if (isCommandCapturing) return
         isCommandCapturing = true
+        wakeWordConfirmed = true
         pendingPartialCommand = ""
         commandSubmittedThisTurn = false
         _phase.value = JarvisState.COMMAND_LISTENING
@@ -504,7 +790,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     private val commandPartialRunnable = Runnable {
-        if (_isRunning.value && isCommandCapturing && !commandSubmittedThisTurn) {
+        // 호출어가 확인된 턴에서만 조기 전송한다(안 불렀는데 대답하는 경로를 막는다).
+        if (_isRunning.value && isCommandCapturing && wakeWordConfirmed && !commandSubmittedThisTurn) {
             val pending = pendingPartialCommand
             if (pending.length >= 2) {
                 // 확정 결과를 기다리지 않고 바로 실행 — Vosk의 1.5~2초 꼬리를 없앤다.
@@ -514,9 +801,11 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     /** 들린 명령을 처리한다. 처리가 끝나면 TTS 완료 시점에 다시 듣기로 돌아온다. */
-    private fun submitCommand(text: String) {
+    private fun submitCommand(text: String, viaWakeWord: Boolean = true) {
         val command = text.trim()
         if (command.isEmpty()) return
+        // 호출어 없이 들어온 명령은 '호출어 없이 대답'을 직접 켠 경우에만 실행한다.
+        if (viaWakeWord && !wakeWordConfirmed) return
         // 700ms 무음으로 먼저 실행한 뒤 Vosk가 늦게 보내 오는 확정 결과는 무시한다(같은 말 두 번 방지).
         if (commandSubmittedThisTurn) return
         commandSubmittedThisTurn = true
@@ -530,6 +819,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private val commandTimeoutRunnable = Runnable {
         if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING) {
             isCommandCapturing = false
+            wakeWordConfirmed = false
             clearPendingPartialCommand()
             commandSubmittedThisTurn = false
             _phase.value = JarvisState.WAKE_LISTENING
@@ -677,6 +967,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (!force) {
             val level = JarvisPrefs.getReaction(this)
             if (level == AmbientReaction.OFF) return
+            // 여러 사람이 주고받는 것처럼 들리면 절대 끼어들지 않는다(옆에 사람이 있을 때 쓰기 위해).
+            if (looksLikeGroupConversation()) return
             // 사용자가 폰으로 뭐 하고 있으면(유튜브·음악 재생, 화면 켜고 다른 앱 사용) 끼어들지 않는다.
             if (isMediaPlaying()) return
             if (isPhoneInUse()) return
@@ -684,6 +976,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             if (System.currentTimeMillis() < readyAt) return
         }
         reactToAmbient(kind)
+    }
+
+    /**
+     * 최근 몇 초 안에 여러 마디가 들렸는지. 두 사람이 대화하는 것처럼 보이면 먼저 말을 걸지 않는다.
+     * (화자 구분은 못 하므로 횟수·간격으로 거친 판단을 한다.)
+     */
+    private fun looksLikeGroupConversation(): Boolean = synchronized(ambientLines) {
+        val now = System.currentTimeMillis()
+        ambientLines.count { now - it.at <= GROUP_TALK_WINDOW_MS } >= 2
     }
 
     /** 유튜브·음악 등 미디어가 재생 중인지. */
@@ -699,6 +1000,123 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val screenOn = power?.isInteractive ?: false
         return screenOn && !isUiVisible
+    }
+
+    // ---------- 다른 앱이 마이크를 쓰면 잠시 양보 ----------
+
+    /**
+     * 녹음/통화 중인 다른 앱을 감시한다. 활성이면 마이크를 완전히 놓아 주고,
+     * 끝나면 자동으로 다시 듣는다. (자비스가 OFF면 절대 다시 켜지 않는다.)
+     */
+    private fun registerMicYieldWatcher() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null && !micYieldWatcherRegistered) {
+                am.registerAudioRecordingCallback(micRecordingCallback, mainHandler)
+                micYieldWatcherRegistered = true
+            }
+        } catch (e: Exception) {
+            appendDiary("마이크 사용 감시를 걸지 못했습니다: ${e.message}")
+        }
+        // 콜백이 잘 안 오는 기기가 있어 몇 초마다 한 번 더 확인한다.
+        mainHandler.removeCallbacks(micYieldPollRunnable)
+        mainHandler.postDelayed(micYieldPollRunnable, MIC_YIELD_POLL_MS)
+    }
+
+    private fun unregisterMicYieldWatcher() {
+        mainHandler.removeCallbacks(micYieldPollRunnable)
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (micYieldWatcherRegistered) {
+                am?.unregisterAudioRecordingCallback(micRecordingCallback)
+                micYieldWatcherRegistered = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private val micRecordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioManager.AudioRecordingConfiguration>) {
+            updateMicYieldState()
+        }
+    }
+
+    private val micYieldPollRunnable = object : Runnable {
+        override fun run() {
+            updateMicYieldState()
+            if (_isRunning.value) mainHandler.postDelayed(this, MIC_YIELD_POLL_MS)
+        }
+    }
+
+    private fun updateMicYieldState() {
+        if (!_isRunning.value) return
+        val busy = isOtherAppUsingMic() || isInPhoneCall() || isGoogleHandoffActive()
+        if (busy && !micYielded) {
+            micYielded = true
+            appendDiary("다른 앱이 마이크를 쓰는 중 — 잠시 양보합니다")
+            stopWakeWordService()
+        } else if (!busy && micYielded) {
+            micYielded = false
+            appendDiary("마이크가 비어서 다시 듣습니다")
+            if (_isRunning.value && !isCommandCapturing) startAmbientListening()
+        }
+    }
+
+    /** 우리 앱/시스템을 뺀 다른 앱이 지금 녹음 중인지. */
+    private fun isOtherAppUsingMic(): Boolean = try {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val configs = am.activeRecordingConfigurations ?: return false
+        configs.any { config ->
+            val pkg = config.clientPackageName
+            pkg != null && pkg != packageName && pkg != "android" &&
+                pkg != "com.android.systemui" && !HOTWORD_PACKAGES.contains(pkg)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** 전화 통화 중인지(통화 중엔 마이크를 놓아 준다). */
+    private fun isInPhoneCall(): Boolean = try {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val mode = am?.mode ?: AudioManager.MODE_NORMAL
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+        ) {
+            true
+        } else {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
+                PackageManager.PERMISSION_GRANTED
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            granted && tm != null && tm.callState != TelephonyManager.CALL_STATE_IDLE
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    // ---------- "헤이 구글" → 구글 어시스턴트 ----------
+
+    private fun containsGoogleHotword(text: String): Boolean =
+        GOOGLE_HOTWORDS.any { text.contains(it) }
+
+    private fun isGoogleHandoffActive(): Boolean =
+        System.currentTimeMillis() < googleHandoffUntil
+
+    /**
+     * "헤이 구글" · "오케이 구글"이 들리면 구글 어시스턴트/제미나이를 바로 띄우고
+     * 자비스는 2분간 마이크를 완전히 놓는다. 2분이 지나고 마이크가 비면 조용히 돌아온다.
+     */
+    private fun pauseForGoogleAssistant() {
+        googleHandoffUntil = System.currentTimeMillis() + GOOGLE_HANDOFF_MS
+        micYielded = true
+        appendDiary("헤이 구글 감지 — 2분간 마이크 양보")
+        stopWakeWordService()
+        try {
+            val intent = Intent(Intent.ACTION_VOICE_COMMAND)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            // 어시스턴트를 여는 화면이 없는 기기면 창이 뜨지 않을 뿐, 마이크 양보는 그대로 한다.
+        }
     }
 
     /**
@@ -881,6 +1299,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         _isRunning.value = false
         VisionFrameStore.sceneChangeListener = null
+        unregisterMicYieldWatcher()
         mainHandler.removeCallbacksAndMessages(null)
         stopWakeWordService()
         voskModel?.close()
@@ -901,6 +1320,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_START = "com.jarvis.companion.action.START"
         const val ACTION_STOP = "com.jarvis.companion.action.STOP"
         const val ACTION_SET_PERSONALITY = "com.jarvis.companion.action.SET_PERSONALITY"
+        const val ACTION_SET_SPEECH_SPEED = "com.jarvis.companion.action.SET_SPEECH_SPEED"
         const val ACTION_REFRESH_TIMING = "com.jarvis.companion.action.REFRESH_TIMING"
         const val ACTION_PROACTIVE_NOW = "com.jarvis.companion.action.PROACTIVE_NOW"
         const val EXTRA_PERSONALITY = "extra_personality"
@@ -908,10 +1328,38 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         /** Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려). 많을수록 응답이 느려진다. */
         const val MEMORY_TURNS_FOR_PROMPT = 8
         const val MAX_TURN_CHARS = 300
-
         /** 살짝 빠르고 살짝 높게. 기본 1.0/1.0은 느리고 납작하게 들린다. */
-        const val NATURAL_SPEECH_RATE = 1.06f
         const val NATURAL_PITCH = 1.02f
+
+        /** 마이크 샘플레이트(Hz)와 한 번에 읽는 샘플 수(100ms). */
+        const val SAMPLE_RATE = 16000
+        const val CAPTURE_SAMPLES = 1600
+
+        /** 기기 기본 TTS 대신 Google TTS를 먼저 쓴다(한국어 neural 음성). */
+        const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
+
+        /** 다른 앱의 마이크 사용을 다시 확인하는 간격. */
+        const val MIC_YIELD_POLL_MS = 5_000L
+
+        /** 이 시간 안에 여러 마디가 들리면 여러 사람 대화로 본다. */
+        const val GROUP_TALK_WINDOW_MS = 15_000L
+
+        /** "헤이 구글"을 듣고 구글 어시스턴트에 마이크를 빌려 주는 시간. */
+        const val GOOGLE_HANDOFF_MS = 120_000L
+
+        /** 구글 어시스턴트 호출어(Vosk 오인식 허용). */
+        private val GOOGLE_HOTWORDS = listOf("헤이 구글", "해이 구글", "오케이 구글", "에이 구글")
+
+        /** 늘 켜 두는 핫워드 앱(구글·빅스비)은 마이크 경합으로 보지 않는다. */
+        private val HOTWORD_PACKAGES = setOf(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.apps.googleassistant",
+            "com.samsung.android.bixby.agent",
+            "com.samsung.android.bixby.wakeup"
+        )
+
+        /** 호출어로 인정하는 표현(0.3.5). Vosk 소형 모델이 '자비스'를 자주 비슷하게 받아적는다. */
+        private val WAKE_WORD_VARIANTS = listOf("자비스", "쟈비스", "차비스", "자비쓰")
 
         private val MARKDOWN_LINK_REGEX = Regex("\\[([^\\]]+)\\]\\([^)]*\\)")
         private val PARENTHESIS_REGEX = Regex("[\\(\\[\\{]([^)\\]\\}]{1,20})[)\\]\\}]")
@@ -1056,6 +1504,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 append("위트 있는 농담, 가벼운 놀림, 격려, 현실적인 조언이나 해결책 중 뭐든 좋다. 옆에 있는 사람이 말 걸듯이.\n")
                 append("지난 대화에서 이어 갈 게 있으면 자연스럽게 이어가도 된다.\n")
                 append("반대로 아무 일도 없고 굳이 끼어들 타이밍이 아니면 정확히 [SKIP]만 출력해.\n")
+                append("지금 들리는 말이 나에게 한 말이 아니거나, 여러 사람이 주고받는 대화 같으면 정확히 [SKIP]만 출력해.\n")
                 append("한 문장, 길어도 두 문장. 질문은 하나까지만, 없어도 된다. 목록, 번호, 이모지, 마크다운은 쓰지 마.\n")
                 append("아까 한 말은 반복하지 마.")
             }
@@ -1077,6 +1526,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         private val _personality = MutableStateFlow(JarvisPersonality.FRIEND)
         val personality: StateFlow<JarvisPersonality> = _personality.asStateFlow()
+
+        /** 지금 들어오는 마이크 음량(0~1). 화면의 음량 막대가 쓴다. */
+        private val _inputLevel = MutableStateFlow(0f)
+        val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
 
         /** 자비스 앱 화면이 보이는 중인지. MainActivity가 onStart/onStop에서 갱신한다. */
         @Volatile
@@ -1156,6 +1609,28 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 putExtra(EXTRA_PERSONALITY, mode.name)
             }
             if (_isRunning.value) {
+                context.startService(intent)
+            }
+        }
+
+        /** 말 속도를 바꾸고, 켜져 있으면 바로 적용한다. */
+        fun setSpeechSpeed(context: Context, speed: SpeechSpeed) {
+            JarvisPrefs.setSpeechSpeed(context, speed)
+            if (_isRunning.value) {
+                val intent = Intent(context, JarvisService::class.java).apply {
+                    action = ACTION_SET_SPEECH_SPEED
+                }
+                context.startService(intent)
+            }
+        }
+
+        /** 마이크 민감도를 바꾸고, 켜져 있으면 마이크를 새 설정으로 다시 연다. */
+        fun setSensitivity(context: Context, level: MicSensitivity) {
+            JarvisPrefs.setSensitivity(context, level)
+            if (_isRunning.value) {
+                val intent = Intent(context, JarvisService::class.java).apply {
+                    action = ACTION_REFRESH_TIMING
+                }
                 context.startService(intent)
             }
         }

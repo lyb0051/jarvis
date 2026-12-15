@@ -132,7 +132,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** "헤이 구글"로 어시스턴트에 넘긴 뒤 돌아올 시각(epoch ms). */
     @Volatile
     private var googleHandoffUntil = 0L
-    private var micYieldWatcherRegistered = false
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -1009,36 +1008,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * 끝나면 자동으로 다시 듣는다. (자비스가 OFF면 절대 다시 켜지 않는다.)
      */
     private fun registerMicYieldWatcher() {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (am != null && !micYieldWatcherRegistered) {
-                am.registerAudioRecordingCallback(micRecordingCallback, mainHandler)
-                micYieldWatcherRegistered = true
-            }
-        } catch (e: Exception) {
-            appendDiary("마이크 사용 감시를 걸지 못했습니다: ${e.message}")
-        }
-        // 콜백이 잘 안 오는 기기가 있어 몇 초마다 한 번 더 확인한다.
+        // AudioRecordingCallback 대신 2초 폴링을 쓴다(기기별 API 차이와 상관없이 동작).
         mainHandler.removeCallbacks(micYieldPollRunnable)
         mainHandler.postDelayed(micYieldPollRunnable, MIC_YIELD_POLL_MS)
     }
 
     private fun unregisterMicYieldWatcher() {
         mainHandler.removeCallbacks(micYieldPollRunnable)
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (micYieldWatcherRegistered) {
-                am?.unregisterAudioRecordingCallback(micRecordingCallback)
-                micYieldWatcherRegistered = false
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private val micRecordingCallback = object : AudioManager.AudioRecordingCallback() {
-        override fun onRecordingConfigChanged(configs: MutableList<AudioManager.AudioRecordingConfiguration>) {
-            updateMicYieldState()
-        }
     }
 
     private val micYieldPollRunnable = object : Runnable {
@@ -1062,12 +1038,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    /** 우리 앱/시스템을 뺀 다른 앱이 지금 녹음 중인지. */
+    /** 우리 앱/시스템을 뺀 다른 앱이 지금 녹음 중인지(반사 호출로 API 차이를 피한다). */
     private fun isOtherAppUsingMic(): Boolean = try {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-        val configs = am.activeRecordingConfigurations ?: return false
+        val configs = am.javaClass.getMethod("getActiveRecordingConfigurations").invoke(am) as? List<*> ?: return false
         configs.any { config ->
-            val pkg = config.clientPackageName
+            val pkg = config?.javaClass?.getMethod("getClientPackageName")?.invoke(config) as? String
             pkg != null && pkg != packageName && pkg != "android" &&
                 pkg != "com.android.systemui" && !HOTWORD_PACKAGES.contains(pkg)
         }
@@ -1338,8 +1314,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         /** 기기 기본 TTS 대신 Google TTS를 먼저 쓴다(한국어 neural 음성). */
         const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
 
-        /** 다른 앱의 마이크 사용을 다시 확인하는 간격. */
-        const val MIC_YIELD_POLL_MS = 5_000L
+        /** 다른 앱의 마이크 사용을 다시 확인하는 간격(콜백 대신 폴링). */
+        const val MIC_YIELD_POLL_MS = 2_000L
 
         /** 이 시간 안에 여러 마디가 들리면 여러 사람 대화로 본다. */
         const val GROUP_TALK_WINDOW_MS = 15_000L

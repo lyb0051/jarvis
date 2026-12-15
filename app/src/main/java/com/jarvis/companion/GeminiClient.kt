@@ -79,7 +79,9 @@ object GeminiClient {
                     "generationConfig",
                     JSONObject()
                         .put("temperature", 0.9)
-                        .put("maxOutputTokens", 256)
+                        // 친구 말투는 1~2문장이면 충분하다. 토큰을 줄이면 첫 마디가 빨리 나온다.
+                        // (gemini-3.5-flash-lite는 기본 thinking이 minimal이라 생각 설정은 보내지 않는다)
+                        .put("maxOutputTokens", 140)
                 )
             }
 

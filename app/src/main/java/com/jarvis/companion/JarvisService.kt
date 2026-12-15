@@ -97,6 +97,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private var isCommandCapturing = false
     private var lastInteractionAt = 0L
 
+    /** 확정 전에 들린 명령 조각. [COMMAND_PARTIAL_SILENCE_MS] 동안 안 바뀌면 이걸로 바로 실행한다. */
+    private var pendingPartialCommand = ""
+
+    /** 이번 턴에 이미 명령을 실행했는지. 700ms 조용해져 먼저 실행한 뒤 늦게 오는 onResult를 무시한다. */
+    private var commandSubmittedThisTurn = false
+
     /** 주변 사건으로 한 번 판단하는 중인지(중복 요청 방지)와 마지막 판단 시각(쿨다운). */
     @Volatile
     private var reactionInFlight = false
@@ -273,6 +279,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         _isRunning.value = false
         _phase.value = JarvisState.IDLE
         isCommandCapturing = false
+        pendingPartialCommand = ""
+        commandSubmittedThisTurn = false
         mainHandler.removeCallbacksAndMessages(null)
         reactionInFlight = false
         stopWakeWordService()
@@ -337,6 +345,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun resumeWakeWordListening() {
         isCommandCapturing = false
+        clearPendingPartialCommand()
+        commandSubmittedThisTurn = false
         if (_isRunning.value) {
             startAmbientListening()
         }
@@ -427,7 +437,14 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         if (isCommandCapturing) {
             // 명령을 기다리는 중: 이어서 들린 말을 명령으로 쓴다.
-            if (isFinal) submitCommand(text)
+            // 확정 결과(isFinal)는 Vosk가 말이 끝난 뒤 1.5~2초나 늦게 준다.
+            // 그래서 확정 전 조각(partial)이 700ms 동안 안 바뀌면 그것으로 바로 실행한다.
+            val command = stripWakeWord(text)
+            if (isFinal) {
+                submitCommand(command)
+            } else {
+                noteCommandPartial(command)
+            }
             return
         }
 
@@ -437,26 +454,72 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val rest = text.substring(wakeIndex + WAKE_WORD.length).trim()
         beginCommandCapture()
         // "자비스 오늘 날씨 어때"처럼 한 번에 말한 경우는 남은 말을 바로 명령으로 쓴다.
-        if (isFinal && rest.length >= 2) {
-            submitCommand(rest)
+        if (rest.length >= 2) {
+            if (isFinal) submitCommand(rest) else noteCommandPartial(rest)
         }
+    }
+
+    /**
+     * 명령 문장에 남아 있는 호출어("자비스")를 떼어 낸다.
+     * Vosk는 같은 발화를 통째로 돌려주므로, 그대로 보내면 명령에 호출어가 섞인다.
+     */
+    private fun stripWakeWord(text: String): String {
+        val idx = text.indexOf(WAKE_WORD)
+        if (idx < 0) return text.trim()
+        val merged = text.substring(0, idx) + " " + text.substring(idx + WAKE_WORD.length)
+        return merged.replace(WHITESPACE_REGEX, " ").trim()
     }
 
     /** 호출어만 듣고 명령을 기다리기 시작한다. [COMMAND_TIMEOUT_MS] 동안 말이 없으면 조용히 복귀. */
     private fun beginCommandCapture() {
         if (isCommandCapturing) return
         isCommandCapturing = true
+        pendingPartialCommand = ""
+        commandSubmittedThisTurn = false
         _phase.value = JarvisState.COMMAND_LISTENING
         appendDiary("호출어 '자비스' 감지")
         mainHandler.removeCallbacks(commandTimeoutRunnable)
         mainHandler.postDelayed(commandTimeoutRunnable, COMMAND_TIMEOUT_MS)
     }
 
+    /**
+     * 확정 전에 들린 명령 조각을 기억해 두고, 700ms 무음 타이머를 다시 건다.
+     * 말이 더 붙으면 타이머가 계속 밀리고, 조용해지면 그 조각으로 명령을 실행한다.
+     */
+    private fun noteCommandPartial(text: String) {
+        if (commandSubmittedThisTurn) return
+        val clean = text.trim()
+        if (clean.length < 2) return
+        pendingPartialCommand = clean
+        mainHandler.removeCallbacks(commandPartialRunnable)
+        mainHandler.postDelayed(commandPartialRunnable, COMMAND_PARTIAL_SILENCE_MS)
+    }
+
+    /** 명령 조각과 타이머를 지운다(다시 듣기로 돌아갈 때, 다른 명령을 실행할 때). */
+    private fun clearPendingPartialCommand() {
+        pendingPartialCommand = ""
+        mainHandler.removeCallbacks(commandPartialRunnable)
+    }
+
+    private val commandPartialRunnable = Runnable {
+        if (_isRunning.value && isCommandCapturing && !commandSubmittedThisTurn) {
+            val pending = pendingPartialCommand
+            if (pending.length >= 2) {
+                // 확정 결과를 기다리지 않고 바로 실행 — Vosk의 1.5~2초 꼬리를 없앤다.
+                submitCommand(pending)
+            }
+        }
+    }
+
     /** 들린 명령을 처리한다. 처리가 끝나면 TTS 완료 시점에 다시 듣기로 돌아온다. */
     private fun submitCommand(text: String) {
         val command = text.trim()
         if (command.isEmpty()) return
+        // 700ms 무음으로 먼저 실행한 뒤 Vosk가 늦게 보내 오는 확정 결과는 무시한다(같은 말 두 번 방지).
+        if (commandSubmittedThisTurn) return
+        commandSubmittedThisTurn = true
         mainHandler.removeCallbacks(commandTimeoutRunnable)
+        clearPendingPartialCommand()
         isCommandCapturing = true
         _phase.value = JarvisState.THINKING
         handleUserUtterance(command)
@@ -465,6 +528,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private val commandTimeoutRunnable = Runnable {
         if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING) {
             isCommandCapturing = false
+            clearPendingPartialCommand()
+            commandSubmittedThisTurn = false
             _phase.value = JarvisState.WAKE_LISTENING
         }
     }
@@ -830,8 +895,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_PROACTIVE_NOW = "com.jarvis.companion.action.PROACTIVE_NOW"
         const val EXTRA_PERSONALITY = "extra_personality"
 
-        /** Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려). */
-        const val MEMORY_TURNS_FOR_PROMPT = 15
+        /** Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려). 많을수록 응답이 느려진다. */
+        const val MEMORY_TURNS_FOR_PROMPT = 8
         const val MAX_TURN_CHARS = 300
 
         /** 살짝 빠르고 살짝 높게. 기본 1.0/1.0은 느리고 납작하게 들린다. */
@@ -872,6 +937,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         /** 호출어만 부르고 말이 없을 때 명령 대기를 끝내는 시간. */
         const val COMMAND_TIMEOUT_MS = 6_000L
+
+        /**
+         * 확정 결과(isFinal)를 기다리지 않고 명령을 실행하는 무음 시간.
+         * Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 주므로, 0.7초만 조용해지면 그 조각으로 바로 답한다.
+         */
+        const val COMMAND_PARTIAL_SILENCE_MS = 700L
 
         /** 호출어. */
         const val WAKE_WORD = "자비스"

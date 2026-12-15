@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -15,9 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -93,7 +92,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private var voskModel: Model? = null
     private var voskSpeechService: SpeechService? = null
-    private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isCommandCapturing = false
@@ -278,7 +276,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacksAndMessages(null)
         reactionInFlight = false
         stopWakeWordService()
-        destroyCommandRecognizer()
         tts?.stop()
         appendDiary("자비스 OFF")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -374,18 +371,22 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         override fun onResult(hypothesis: String?) {
             val heard = heardText(hypothesis, isFinal = true)
-            rememberAmbient(heard)
-            if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
-                onAmbientEvent(TRIGGER_SOUND)
+            if (!isCommandCapturing) {
+                rememberAmbient(heard)
+                if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
+                    onAmbientEvent(TRIGGER_SOUND)
+                }
             }
             checkWakeWord(hypothesis, isFinal = true)
         }
 
         override fun onFinalResult(hypothesis: String?) {
             val heard = heardText(hypothesis, isFinal = true)
-            rememberAmbient(heard)
-            if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
-                onAmbientEvent(TRIGGER_SOUND)
+            if (!isCommandCapturing) {
+                rememberAmbient(heard)
+                if (!heard.contains(WAKE_WORD) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
+                    onAmbientEvent(TRIGGER_SOUND)
+                }
             }
             checkWakeWord(hypothesis, isFinal = true)
         }
@@ -414,82 +415,58 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * 호출어와 명령을 모두 Vosk 하나로 처리한다.
+     * (Android SpeechRecognizer를 쓰면 시스템 마이크 효과음이 나고 오디오 포커스를 뺏어 유튜브가 멈춤다.)
+     * "자비스"가 들리면 [isCommandCapturing]을 켜고, 이어서 들리는 발화를 그대로 명령으로 쓴다.
+     */
     private fun checkWakeWord(jsonStr: String?, isFinal: Boolean) {
-        if (jsonStr.isNullOrBlank() || !_isRunning.value || isCommandCapturing) return
-        try {
-            val obj = JSONObject(jsonStr)
-            val text = obj.optString(if (isFinal) "text" else "partial", "").trim()
-            if (text.contains("자비스")) {
-                isCommandCapturing = true
-                stopWakeWordService()
-                mainHandler.post {
-                    appendDiary("호출어 '자비스' 감지")
-                    startCommandRecognition()
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
+        if (jsonStr.isNullOrBlank() || !_isRunning.value) return
+        val text = heardText(jsonStr, isFinal)
+        if (text.isEmpty()) return
 
-    private fun startCommandRecognition() {
-        if (!_isRunning.value) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            appendDiary("폰 음성인식 엔진 사용 불가 — 호출어 대기로 복귀")
-            resumeWakeWordListening()
+        if (isCommandCapturing) {
+            // 명령을 기다리는 중: 이어서 들린 말을 명령으로 쓴다.
+            if (isFinal) submitCommand(text)
             return
         }
 
-        destroyCommandRecognizer()
-        _phase.value = JarvisState.COMMAND_LISTENING
+        val wakeIndex = text.indexOf(WAKE_WORD)
+        if (wakeIndex < 0) return
 
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        speechRecognizer = recognizer
-
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                _phase.value = JarvisState.THINKING
-            }
-
-            override fun onError(error: Int) {
-                appendDiary("음성 인식 종료(코드 $error) — 호출어 대기로 복귀")
-                destroyCommandRecognizer()
-                resumeWakeWordListening()
-            }
-
-            override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                destroyCommandRecognizer()
-                if (spoken.isEmpty()) {
-                    resumeWakeWordListening()
-                } else {
-                    handleUserUtterance(spoken)
-                }
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        val rest = text.substring(wakeIndex + WAKE_WORD.length).trim()
+        beginCommandCapture()
+        // "자비스 오늘 날씨 어때"처럼 한 번에 말한 경우는 남은 말을 바로 명령으로 쓴다.
+        if (isFinal && rest.length >= 2) {
+            submitCommand(rest)
         }
-        recognizer.startListening(intent)
     }
 
-    private fun destroyCommandRecognizer() {
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
+    /** 호출어만 듣고 명령을 기다리기 시작한다. [COMMAND_TIMEOUT_MS] 동안 말이 없으면 조용히 복귀. */
+    private fun beginCommandCapture() {
+        if (isCommandCapturing) return
+        isCommandCapturing = true
+        _phase.value = JarvisState.COMMAND_LISTENING
+        appendDiary("호출어 '자비스' 감지")
+        mainHandler.removeCallbacks(commandTimeoutRunnable)
+        mainHandler.postDelayed(commandTimeoutRunnable, COMMAND_TIMEOUT_MS)
+    }
+
+    /** 들린 명령을 처리한다. 처리가 끝나면 TTS 완료 시점에 다시 듣기로 돌아온다. */
+    private fun submitCommand(text: String) {
+        val command = text.trim()
+        if (command.isEmpty()) return
+        mainHandler.removeCallbacks(commandTimeoutRunnable)
+        isCommandCapturing = true
+        _phase.value = JarvisState.THINKING
+        handleUserUtterance(command)
+    }
+
+    private val commandTimeoutRunnable = Runnable {
+        if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING) {
+            isCommandCapturing = false
+            _phase.value = JarvisState.WAKE_LISTENING
         }
-        speechRecognizer = null
     }
 
     private fun isCrisisUtterance(text: String): Boolean {
@@ -625,10 +602,28 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (!force) {
             val level = JarvisPrefs.getReaction(this)
             if (level == AmbientReaction.OFF) return
+            // 사용자가 폰으로 뭐 하고 있으면(유튜브·음악 재생, 화면 켜고 다른 앱 사용) 끼어들지 않는다.
+            if (isMediaPlaying()) return
+            if (isPhoneInUse()) return
             val readyAt = maxOf(lastInteractionMs(), lastReactionAt) + level.cooldownMs
             if (System.currentTimeMillis() < readyAt) return
         }
         reactToAmbient(kind)
+    }
+
+    /** 유튜브·음악 등 미디어가 재생 중인지. */
+    private fun isMediaPlaying(): Boolean = try {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        am?.isMusicActive == true
+    } catch (_: Exception) {
+        false
+    }
+
+    /** 폰 화면을 켜서 뭐 하고 있는지(자비스 화면을 보고 있지 않은지). */
+    private fun isPhoneInUse(): Boolean {
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenOn = power?.isInteractive ?: false
+        return screenOn && !isUiVisible
     }
 
     /**
@@ -760,6 +755,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             resumeWakeWordListening()
             return
         }
+        // 자비스 목소리를 다시 주워듣지 않도록, 말하는 동안은 마이크 듣기를 끈다(TTS가 끝나면 다시 켜진다).
+        mainHandler.removeCallbacks(commandTimeoutRunnable)
+        stopWakeWordService()
         _phase.value = JarvisState.SPEAKING
         val utteranceId = "jarvis_${System.currentTimeMillis()}"
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
@@ -810,7 +808,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         VisionFrameStore.sceneChangeListener = null
         mainHandler.removeCallbacksAndMessages(null)
         stopWakeWordService()
-        destroyCommandRecognizer()
         voskModel?.close()
         voskModel = null
         tts?.stop()
@@ -872,6 +869,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         /** 이 정도 글자수가 되면 "주변에서 말소리가 들렸다"는 사건으로 본다. */
         const val AMBIENT_MIN_EVENT_CHARS = 5
+
+        /** 호출어만 부르고 말이 없을 때 명령 대기를 끝내는 시간. */
+        const val COMMAND_TIMEOUT_MS = 6_000L
 
         /** 호출어. */
         const val WAKE_WORD = "자비스"
@@ -987,6 +987,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         private val _personality = MutableStateFlow(JarvisPersonality.FRIEND)
         val personality: StateFlow<JarvisPersonality> = _personality.asStateFlow()
+
+        /** 자비스 앱 화면이 보이는 중인지. MainActivity가 onStart/onStop에서 갱신한다. */
+        @Volatile
+        var isUiVisible = false
+            private set
+
+        fun setUiVisible(visible: Boolean) {
+            isUiVisible = visible
+        }
 
         private val _diaryList = MutableStateFlow<List<DiaryEntry>>(emptyList())
         val diaryList: StateFlow<List<DiaryEntry>> = _diaryList.asStateFlow()

@@ -86,6 +86,17 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /** 자비스 화면을 보고 있는 동안에는 폰 사용 중으로 보지 않아 주변 반응이 동작한다. */
+    override fun onStart() {
+        super.onStart()
+        JarvisService.setUiVisible(true)
+    }
+
+    override fun onStop() {
+        JarvisService.setUiVisible(false)
+        super.onStop()
+    }
 }
 
 @Composable

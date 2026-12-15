@@ -38,6 +38,7 @@ jobs:
           curl -L -o vosk-ko.zip https://alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip
           unzip -q vosk-ko.zip -d tmp_vosk
           mv tmp_vosk/vosk-model-small-ko-* app/src/main/assets/model-ko
+          cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-ko/uuid
           rm -rf vosk-ko.zip tmp_vosk
 
       - name: Setup Gradle

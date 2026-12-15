@@ -98,9 +98,12 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
 
       - name: Stage APK with a fixed asset name
+        if: env.JARVIS_KEYSTORE_PATH != ''
         run: cp app/build/outputs/apk/debug/app-debug.apk jarvis-debug.apk
 
       - name: "Publish APK to GitHub Release (tag: latest)"
+        # 고정 서명키로 서명된 APK만 올린다. 서명이 바뀐 APK가 latest에 올라가면 자동 업데이트가 깨진다.
+        if: env.JARVIS_KEYSTORE_PATH != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest

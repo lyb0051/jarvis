@@ -218,22 +218,16 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    mainHandler.post {
-                        if (_isRunning.value) {
-                            resumeWakeWordListening()
-                            noteInteraction()
-                        }
-                    }
+                    mainHandler.post { onSpeechFinished(utteranceId) }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    mainHandler.post {
-                        if (_isRunning.value) {
-                            resumeWakeWordListening()
-                            noteInteraction()
-                        }
-                    }
+                    mainHandler.post { onSpeechFinished(utteranceId) }
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    mainHandler.post { onSpeechFinished(utteranceId) }
                 }
             })
         }
@@ -644,6 +638,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         wakeWordConfirmed = false
         clearPendingPartialCommand()
         commandSubmittedThisTurn = false
+        replyStreamActive = false
+        replySentenceBuffer.setLength(0)
+        dropSpeechQueue()
         if (_isRunning.value) {
             startAmbientListening()
         }
@@ -859,24 +856,225 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         )
 
         serviceScope.launch {
-            val result = GeminiClient.ask(
+            beginStreamingReply()
+            // 문장이 완성되는 즉시 말한다 — 다 받을 때까지 기다리지 않는 것이 0.3.6의 핵심.
+            val result = GeminiClient.askStream(
                 apiKey = apiKey,
                 model = model,
                 systemInstruction = sysPrompt,
                 userText = userText,
                 history = memory,
                 imageJpeg = visionFrame?.jpeg
-            )
-            result.onSuccess { reply ->
-                val cleanReply = cleanReplyText(reply)
-                appendDiary("자비스: $cleanReply", DiaryEntry.ROLE_JARVIS)
-                speakReply(cleanReply)
+            ) { delta ->
+                // 청크는 IO 스레드에서 온다. 문장 자르기·TTS는 메인이 다룬다.
+                mainHandler.post { appendReplyChunk(delta) }
+            }
+            result.onSuccess { fullReply ->
+                mainHandler.post { finishStreamingReply(fullReply) }
             }.onFailure { err ->
-                val msg = "응답 오류: ${err.message}"
-                appendDiary(msg)
-                speakReply("지금 연결이 좀 안 좋아. 잠깐 뒤에 다시 불러 줘.")
+                mainHandler.post { failStreamingReply(err) }
             }
         }
+    }
+
+    // ---------- 스트리밍 답을 문장 단위로 바로 말하기 ----------
+
+    /** 스트리밍으로 받은 이번 답 전체(일기/기억에 한 번만 저장한다). */
+    private val replyFullText = StringBuilder()
+
+    /** 아직 문장 경계가 오지 않아 말하지 못한 자투리. */
+    private val replySentenceBuffer = StringBuilder()
+
+    /** Gemini가 아직 답을 흘려 주는 중인지. true인 동안은 듣기로 돌아가지 않는다. */
+    private var replyStreamActive = false
+
+    /** 이번 답에서 첫 문장을 이미 큐에 넣었는지(첫 문장만 QUEUE_FLUSH로 큐를 비우고 시작). */
+    private var replySpeechStarted = false
+
+    /** TTS 큐에 들어가 아직 끝나지 않은 발화 수. */
+    private var pendingSpeech = 0
+
+    /** 큐에 남은 말이 모두 끝날 것으로 보는 데 걸리는 시간(안전장치용 누적 추정). */
+    private var speechEtaMs = 0L
+
+    /** 마지막으로 큐에 넣은 발화 ID. 이 발화가 끝났을 때만 듣기로 돌아간다. */
+    @Volatile
+    private var lastUtteranceId = ""
+
+    private var utteranceSeq = 0L
+
+    private fun newUtteranceId(prefix: String): String {
+        utteranceSeq++
+        return "$prefix${System.currentTimeMillis()}_$utteranceSeq"
+    }
+
+    private fun beginStreamingReply() {
+        replyStreamActive = true
+        replyFullText.setLength(0)
+        replySentenceBuffer.setLength(0)
+        replySpeechStarted = false
+        _phase.value = JarvisState.THINKING
+    }
+
+    private fun appendReplyChunk(delta: String) {
+        if (!_isRunning.value || !replyStreamActive) return
+        replyFullText.append(delta)
+        replySentenceBuffer.append(delta)
+        flushReadySentences(force = false)
+    }
+
+    /** 쌓인 글에서 끝난 문장만 골라 바로 재생한다(남은 자투리는 다음 청크를 기다린다). */
+    private fun flushReadySentences(force: Boolean) {
+        while (true) {
+            val sentence = takeReadySentence(force) ?: return
+            speakSentence(sentence)
+        }
+    }
+
+    /**
+     * 버퍼 맨 앞에서 문장 하나를 잘라 낸다.
+     * 문장 경계가 와도 3자 미만이면 다음 문장과 합쳐서 말한다(토막 소리 방지).
+     */
+    private fun takeReadySentence(force: Boolean): String? {
+        val buffer = replySentenceBuffer
+        if (buffer.isEmpty()) return null
+        var from = 0
+        while (from < buffer.length) {
+            var cutAt = -1
+            for (separator in SENTENCE_SEPARATORS) {
+                val idx = buffer.indexOf(separator, from)
+                if (idx < 0) continue
+                val cut = idx + separator.length
+                if (cutAt < 0 || cut < cutAt) cutAt = cut
+            }
+            if (cutAt < 0) break
+            val candidate = buffer.substring(0, cutAt).trim()
+            if (candidate.length >= MIN_SENTENCE_CHARS) {
+                buffer.delete(0, cutAt)
+                return candidate
+            }
+            from = cutAt
+        }
+        if (!force) return null
+        val rest = buffer.toString().trim()
+        buffer.setLength(0)
+        return rest.ifEmpty { null }
+    }
+
+    /** 문장 하나를 TTS 큐에 넣는다. 첫 문장은 큐를 비우고 바로, 이후 문장은 뒤에 이어 붙인다. */
+    private fun speakSentence(rawSentence: String) {
+        if (!_isRunning.value) return
+        val clean = cleanReplyText(rawSentence)
+        if (clean.isBlank()) return
+        val engine = tts
+        if (!ttsReady || engine == null) return
+        val mode = if (replySpeechStarted) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
+        if (!replySpeechStarted) {
+            // 첫 문장: 자비스 목소리를 다시 주워듣지 않도록 마이크를 끄고 곧바로 말한다.
+            replySpeechStarted = true
+            mainHandler.removeCallbacks(commandTimeoutRunnable)
+            stopWakeWordService()
+            isCommandCapturing = true
+            _phase.value = JarvisState.SPEAKING
+        }
+        val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
+        lastUtteranceId = utteranceId
+        val spoken = engine.speak(clean, mode, null, utteranceId)
+        if (spoken == TextToSpeech.SUCCESS) {
+            noteSpeechQueued(clean)
+        }
+    }
+
+    /** 큐에 말이 남아 있는 동안은 듣기로 돌아가지 않도록 세고, 안전장치 시각을 다시 잡는다. */
+    private fun noteSpeechQueued(text: String) {
+        pendingSpeech++
+        speechEtaMs += 1_200L + text.length * 130L
+        mainHandler.removeCallbacks(speechWatchdogRunnable)
+        mainHandler.postDelayed(speechWatchdogRunnable, speechEtaMs + 3_000L)
+    }
+
+    /** 큐 상태를 비운다(다시 듣기로 돌아갈 때, 새 답을 시작할 때). */
+    private fun dropSpeechQueue() {
+        pendingSpeech = 0
+        speechEtaMs = 0L
+        lastUtteranceId = ""
+        mainHandler.removeCallbacks(speechWatchdogRunnable)
+    }
+
+    /**
+     * TTS가 onDone을 끝내 보내지 않는 기기에서도 자비스가 영영 SPEAKING에 갇히지 않도록 두는 안전장치.
+     * 큐가 끝났을 것으로 보이는 시각이 지나면 조용히 다시 듣는다.
+     */
+    private val speechWatchdogRunnable = Runnable {
+        if (_isRunning.value && !replyStreamActive && pendingSpeech > 0) {
+            dropSpeechQueue()
+            resumeWakeWordListening()
+            noteInteraction()
+        }
+    }
+
+    /** TTS 발화 하나가 끝났다(정상·오류·중단 모두). 큐가 다 비었고 스트리밍도 끝났을 때만 듣기로 돌아간다. */
+    private fun onSpeechFinished(utteranceId: String?) {
+        if (pendingSpeech > 0) pendingSpeech--
+        if (!_isRunning.value) return
+        // 아직 답이 오는 중이거나 다음 문장이 큐에 남아 있으면 복귀하지 않는다.
+        if (replyStreamActive) return
+        if (pendingSpeech > 0) return
+        // 마지막으로 넣은 발화가 아니면(중간 문장) 여기서 끝내지 않는다.
+        if (utteranceId != lastUtteranceId) return
+        dropSpeechQueue()
+        resumeWakeWordListening()
+        noteInteraction()
+    }
+
+    /** 스트리밍이 끝났을 때: 남은 마지막 문장을 이어 말하고, 전체 답은 일기에 한 번만 남긴다. */
+    private fun finishStreamingReply(fullReply: String) {
+        if (!_isRunning.value) return
+        replyStreamActive = false
+        flushReadySentences(force = true)
+        val complete = replyFullText.toString().ifBlank { fullReply }
+        val clean = cleanReplyText(complete)
+        if (clean.isBlank()) {
+            failStreamingReply(IllegalStateException("빈 응답 수신"))
+            return
+        }
+        appendDiary("자비스: $clean", DiaryEntry.ROLE_JARVIS)
+        if (!ttsReady) {
+            dropSpeechQueue()
+            resumeWakeWordListening()
+            noteInteraction()
+            return
+        }
+        resumeIfSpeechDone()
+    }
+
+    /**
+     * 스트리밍 도중 오류. 이미 말한 문장은 살리고 남은 조각만 마저 말한다.
+     * 아직 한 마디도 못 했으면 지금 연결이 안 좋다는 말로 대신한다.
+     */
+    private fun failStreamingReply(error: Throwable) {
+        if (!_isRunning.value) return
+        replyStreamActive = false
+        appendDiary("응답 오류: ${error.message}")
+        val partial = cleanReplyText(replyFullText.toString())
+        if (partial.isBlank()) {
+            replySentenceBuffer.setLength(0)
+            speakReply(CONNECTION_FALLBACK_LINE)
+            return
+        }
+        flushReadySentences(force = true)
+        appendDiary("자비스: $partial", DiaryEntry.ROLE_JARVIS)
+        resumeIfSpeechDone()
+    }
+
+    /** 스트리밍도 끝났고 큐도 비었으면 듣기로 돌아간다. 남은 말이 있으면 그 발화가 끝날 때까지 기다린다. */
+    private fun resumeIfSpeechDone() {
+        if (!_isRunning.value) return
+        if (replyStreamActive) return
+        if (pendingSpeech > 0) return
+        dropSpeechQueue()
+        resumeWakeWordListening()
+        noteInteraction()
     }
 
     /**
@@ -1176,8 +1374,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             isCommandCapturing = true
             stopWakeWordService()
             _phase.value = JarvisState.SPEAKING
-            val utteranceId = "jarvis_proactive_${System.currentTimeMillis()}"
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            dropSpeechQueue()
+            val utteranceId = newUtteranceId(UTTERANCE_PROACTIVE_PREFIX)
+            lastUtteranceId = utteranceId
+            val spoken = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (spoken == TextToSpeech.SUCCESS) {
+                noteSpeechQueued(text)
+            } else {
+                resumeWakeWordListening()
+            }
         } else {
             postProactiveNotification(text)
             _phase.value = JarvisState.WAKE_LISTENING
@@ -1228,8 +1433,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacks(commandTimeoutRunnable)
         stopWakeWordService()
         _phase.value = JarvisState.SPEAKING
-        val utteranceId = "jarvis_${System.currentTimeMillis()}"
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        dropSpeechQueue()
+        val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
+        lastUtteranceId = utteranceId
+        val spoken = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (spoken == TextToSpeech.SUCCESS) {
+            noteSpeechQueued(text)
+        } else {
+            resumeWakeWordListening()
+        }
     }
 
     private fun updateNotification() {
@@ -1374,9 +1586,25 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         /**
          * 확정 결과(isFinal)를 기다리지 않고 명령을 실행하는 무음 시간.
-         * Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 주므로, 0.7초만 조용해지면 그 조각으로 바로 답한다.
+         * Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 주므로, 이만큼만 조용해지면 그 조각으로 바로 답한다.
+         * 0.3.6에서 700ms → 450ms로 줄여 첫 마디가 더 빨리 나간다.
          */
-        const val COMMAND_PARTIAL_SILENCE_MS = 700L
+        const val COMMAND_PARTIAL_SILENCE_MS = 450L
+
+        /** 스트리밍 답에서 문장이 끝났다고 보는 경계. 여기서 잘라 곧바로 말한다. */
+        private val SENTENCE_SEPARATORS = listOf(
+            ". ", "! ", "? ", ".\n", "!\n", "?\n", "\n", "。", "！", "？", "…"
+        )
+
+        /** 이보다 짧은 조각(3자 미만)은 문장으로 치지 않고 다음 문장과 합쳐서 말한다. */
+        const val MIN_SENTENCE_CHARS = 3
+
+        /** TTS 발화 ID 앞부분(마지막 발화인지 구분하는 데 쓴다). */
+        private const val UTTERANCE_REPLY_PREFIX = "jarvis_reply_"
+        private const val UTTERANCE_PROACTIVE_PREFIX = "jarvis_proactive_"
+
+        /** 연결이 안 좋아 아무 답도 못 받았을 때 대신 건네는 한마디. */
+        const val CONNECTION_FALLBACK_LINE = "지금 연결이 좀 안 좋아. 잠깐 뒤에 다시 불러 줘."
 
         /** 호출어. */
         const val WAKE_WORD = "자비스"

@@ -1,4 +1,4 @@
-package com.[secret].companion
+package com.jarvis.companion
 
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers

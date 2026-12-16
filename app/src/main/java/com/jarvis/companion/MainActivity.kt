@@ -252,6 +252,37 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
         ) {
             CameraPreviewCard(lifecycleOwner = lifecycleOwner)
 
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "🕶️ 안경 탐색기",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "스마트 안경의 BLE GATT·패킷·Wi-Fi 경로를 확인해요",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.size(8.dp))
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(context, GlassesExplorerActivity::class.java))
+                    }) {
+                        Text("열기")
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(18.dp))
 
             Text(

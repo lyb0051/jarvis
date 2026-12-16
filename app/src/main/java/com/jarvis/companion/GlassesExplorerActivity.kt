@@ -308,13 +308,13 @@ fun GlassesExplorerScreen(onClose: () -> Unit) {
                     TextButton(onClick = {
                         showShareDialog = false
                         scope.launch {
-                            saveAndShare(context, state, exportRange, exportCompress, ExportFormat.CSV, toast)
+                            saveAndShare(context, state, exportRange, exportCompress, ExportFormat.CSV) { msg -> toast(msg) }
                         }
                     }) { Text("CSV") }
                     TextButton(onClick = {
                         showShareDialog = false
                         scope.launch {
-                            saveAndShare(context, state, exportRange, exportCompress, ExportFormat.TXT, toast)
+                            saveAndShare(context, state, exportRange, exportCompress, ExportFormat.TXT) { msg -> toast(msg) }
                         }
                     }) { Text("TXT") }
                 }

@@ -74,6 +74,16 @@ enum class SpeechSpeed(val label: String, val rate: Float) {
 }
 
 /**
+ * 말 끝 대기 — 말이 끝난 뒤 이만큼 조용하면 더 말이 안 오는 것으로 보고 명령을 실행한다.
+ * 짧으면 말이 끝나기 전에 대답해 버리고, 길면 대답이 느려진다. 기본은 '보통'(0.8초).
+ */
+enum class EndSilence(val label: String, val desc: String, val ms: Long) {
+    SHORT("짧게", "말 끝나고 0.45초만 조용해도 대답해요", 450L),
+    NORMAL("보통", "말 끝나고 0.8초 조용하면 대답해요 · 기본", JarvisService.COMMAND_PARTIAL_SILENCE_MS),
+    LONG("길게", "말 끝나고 1.2초 조용하면 대답해요 — 말이 길 때 덜 끊겨요", 1200L)
+}
+
+/**
  * 마이크 민감도. 멀리서 말해도 잡히도록 프리게인(소리 키우기)과 노이즈 게이트를 조절한다.
  * gain은 16-bit PCM에 곱하는 배율, gateRms는 이보다 조용한 구간을 무시하는 기준값이다.
  */
@@ -141,10 +151,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private var isCommandCapturing = false
     private var lastInteractionAt = 0L
 
-    /** 확정 전에 들린 명령 조각. [COMMAND_PARTIAL_SILENCE_MS] 동안 안 바뀌면 이걸로 바로 실행한다. */
+    /** 확정 전에 들린 명령 조각. 말 끝 대기([EndSilence], 기본 [COMMAND_PARTIAL_SILENCE_MS]) 동안 안 바뀌면 이걸로 바로 실행한다. */
     private var pendingPartialCommand = ""
 
-    /** 이번 턴에 이미 명령을 실행했는지. 700ms 조용해져 먼저 실행한 뒤 늦게 오는 onResult를 무시한다. */
+    /** 이번 턴에 이미 명령을 실행했는지. 말 끝 대기만큼 조용해져 먼저 실행한 뒤 늦게 오는 onResult를 무시한다. */
     private var commandSubmittedThisTurn = false
 
     /** 주변 사건으로 한 번 판단하는 중인지(중복 요청 방지)와 마지막 판단 시각(쿨다운). */
@@ -701,7 +711,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (isCommandCapturing) {
             // 명령을 기다리는 중: 이어서 들린 말을 명령으로 쓴다.
             // 확정 결과(isFinal)는 Vosk가 말이 끝난 뒤 1.5~2초나 늦게 준다.
-            // 그래서 확정 전 조각(partial)이 700ms 동안 안 바뀌면 그것으로 바로 실행한다.
+            // 그래서 확정 전 조각(partial)이 말 끝 대기(기본 0.8초) 동안 안 바뀌면 그것으로 바로 실행한다.
             if (!wakeWordConfirmed) return
             val command = stripWakeWord(text)
             if (isFinal) {
@@ -767,7 +777,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * 확정 전에 들린 명령 조각을 기억해 두고, 700ms 무음 타이머를 다시 건다.
+     * 확정 전에 들린 명령 조각을 기억해 두고, 말 끝 대기(기본 0.8초) 무음 타이머를 다시 건다.
      * 말이 더 붙으면 타이머가 계속 밀리고, 조용해지면 그 조각으로 명령을 실행한다.
      */
     private fun noteCommandPartial(text: String) {
@@ -776,7 +786,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (clean.length < 2) return
         pendingPartialCommand = clean
         mainHandler.removeCallbacks(commandPartialRunnable)
-        mainHandler.postDelayed(commandPartialRunnable, COMMAND_PARTIAL_SILENCE_MS)
+        mainHandler.postDelayed(commandPartialRunnable, JarvisPrefs.getEndSilence(this).ms)
     }
 
     /** 명령 조각과 타이머를 지운다(다시 듣기로 돌아갈 때, 다른 명령을 실행할 때). */
@@ -802,7 +812,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (command.isEmpty()) return
         // 호출어 없이 들어온 명령은 '호출어 없이 대답'을 직접 켠 경우에만 실행한다.
         if (viaWakeWord && !wakeWordConfirmed) return
-        // 700ms 무음으로 먼저 실행한 뒤 Vosk가 늦게 보내 오는 확정 결과는 무시한다(같은 말 두 번 방지).
+        // 말 끝 대기만큼 조용해져 먼저 실행한 뒤 Vosk가 늦게 보내 오는 확정 결과는 무시한다(같은 말 두 번 방지).
         if (commandSubmittedThisTurn) return
         commandSubmittedThisTurn = true
         mainHandler.removeCallbacks(commandTimeoutRunnable)
@@ -1513,8 +1523,11 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_PROACTIVE_NOW = "com.jarvis.companion.action.PROACTIVE_NOW"
         const val EXTRA_PERSONALITY = "extra_personality"
 
-        /** Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려). 많을수록 응답이 느려진다. */
-        const val MEMORY_TURNS_FOR_PROMPT = 8
+        /**
+         * Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려).
+         * 0.3.7: 8 → 30. 한 마디만 떼어 놓고 답하지 않고 앞선 대화의 맥락·분위기를 읽도록 여유를 둔다.
+         */
+        const val MEMORY_TURNS_FOR_PROMPT = 30
         const val MAX_TURN_CHARS = 300
         /** 살짝 빠르고 살짝 높게. 기본 1.0/1.0은 느리고 납작하게 들린다. */
         const val NATURAL_PITCH = 1.02f
@@ -1585,11 +1598,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val COMMAND_TIMEOUT_MS = 6_000L
 
         /**
-         * 확정 결과(isFinal)를 기다리지 않고 명령을 실행하는 무음 시간.
-         * Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 주므로, 이만큼만 조용해지면 그 조각으로 바로 답한다.
-         * 0.3.6에서 700ms → 450ms로 줄여 첫 마디가 더 빨리 나간다.
+         * 말 끝 대기 기본값(ms) — 말이 끝난 뒤 이만큼 조용하면 확정 결과(isFinal)를 기다리지 않고
+         * 그 조각으로 바로 답한다. Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 준다.
+         * 0.3.7에서 450ms → 800ms로 올렸다(450ms는 말이 끝나기 전에 끊겨 조기 전송됐다).
+         * 앱 설정 화면의 '말 끝 대기'([EndSilence], JarvisPrefs)로 바꿀 수 있다.
          */
-        const val COMMAND_PARTIAL_SILENCE_MS = 450L
+        const val COMMAND_PARTIAL_SILENCE_MS = 800L
 
         /** 스트리밍 답에서 문장이 끝났다고 보는 경계. 여기서 잘라 곧바로 말한다. */
         private val SENTENCE_SEPARATORS = listOf(
@@ -1644,6 +1658,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 """
                 [공통 말투 및 안전 규칙]
                 ${cfg.commonRules.trim()}
+                """.trimIndent(),
+                """
+                [대화 맥락]
+                지금 들린 한 마디만 떼어 놓고 답하지 마. 앞선 대화 전체의 맥락과 분위기 — 무슨 이야기를 나누던 중이었는지, 사용자가 어떤 기분이고 어떤 톤인지 — 를 먼저 파악하고, 그 흐름에 이어서 답해.
                 """.trimIndent()
             )
             if (canSee) {

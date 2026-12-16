@@ -52,7 +52,7 @@ import java.util.Locale
 
 enum class JarvisPersonality(val label: String, val desc: String) {
     FRIEND("다정한 친구", "따뜻하고 차분하게 공감해 주는 곁의 친구"),
-    PRANK("장난꾸러기", "리액션 크고 툭툭 놀리다 진지할 땐 진지한 모드"),
+    PRANK("장난꾸러기", "부산 사투리 · 상황 맞춤 유머로 같이 웃다가 진지할 땐 진지한 모드"),
     SENIOR("든든한 선배", "말수 적고 핵심과 현실적인 다음 한 걸음을 짚어주는 모드")
 }
 
@@ -133,6 +133,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     @Volatile
     private var googleHandoffUntil = 0L
 
+    /** 마지막으로 목소리를 맞추고 "지금부터 ○○ 말투로 말할게"를 읽어 준 성격. */
+    private var lastPersonaTtsMode: JarvisPersonality? = null
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -182,10 +185,95 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    /** 저장된 말 속도를 엔진에 적용한다(기본 1.28배). */
-    private fun applySpeechSettings(engine: TextToSpeech) {
-        engine.setSpeechRate(JarvisPrefs.getSpeechSpeed(this).rate)
-        engine.setPitch(NATURAL_PITCH)
+    /** 성격별 목소리 프로필: 피치·말 속도 배율·선호 보이스·전환 안내 한 마디. */
+    private data class PersonaTtsProfile(
+        val pitch: Float,
+        val rateFactor: Float,
+        val preferredVoices: List<String>,
+        val intro: String
+    )
+
+    /**
+     * 0.3.8: 성격마다 목소리 높낮이·빠르기·음색을 다르게 준다.
+     * 다정한 친구는 살짝 낮고 포근하게(0.97 · ×0.92 · 여성 보이스),
+     * 장난꾸러기는 밝고 경쾌하게(1.12 · ×1.02 · 다른 여성 보이스),
+     * 든든한 선배는 낮고 묵직하게(0.87 · ×0.97 · 남성 보이스).
+     */
+    private fun personaTtsProfile(mode: JarvisPersonality): PersonaTtsProfile = when (mode) {
+        JarvisPersonality.FRIEND -> PersonaTtsProfile(
+            0.97f,
+            0.92f,
+            listOf("ko-kr-x-kob", "ko-kr-x-ism"),
+            "지금부터 다정한 친구 말투로 말할게."
+        )
+        JarvisPersonality.PRANK -> PersonaTtsProfile(
+            1.12f,
+            1.02f,
+            listOf("ko-kr-x-ism", "ko-kr-x-kob"),
+            "지금부터 부산 사투리로 말해 볼게예."
+        )
+        JarvisPersonality.SENIOR -> PersonaTtsProfile(
+            0.87f,
+            0.97f,
+            listOf("ko-kr-x-kod", "ko-kr-x-koc"),
+            "지금부터 선배 말투로 말할게."
+        )
+    }
+
+    /** 성격별 실효 말 속도. 사용자 설정(기본 1.28배)에 성격 배율을 곱하되 0.90~1.30 안에서만. */
+    private fun personaSpeechRate(mode: JarvisPersonality): Float {
+        val profile = personaTtsProfile(mode)
+        return (JarvisPrefs.getSpeechSpeed(this).rate * profile.rateFactor)
+            .coerceIn(MIN_PERSONA_RATE, MAX_PERSONA_RATE)
+    }
+
+    /** 저장된 말 속도에 성격별 배율·피치를 얹어 적용한다. */
+    private fun applySpeechSettings(engine: TextToSpeech, mode: JarvisPersonality = _personality.value) {
+        engine.setSpeechRate(personaSpeechRate(mode))
+        // 보이스를 바꾸면 엔진이 피치를 되돌리는 기기가 있어, 늘 voice 설정 뒤에 부른다.
+        engine.setPitch(personaTtsProfile(mode).pitch)
+    }
+
+    /**
+     * 성격에 맞는 보이스·말속도·피치를 한 번에 적용하고, 실제로 적용된 값을 돌려준다(일기 기록용).
+     * 기기에 선호 보이스가 없으면 원래 보이스를 그대로 두고 피치·속도만 바꾼다.
+     */
+    private fun applyPersonaTts(engine: TextToSpeech, mode: JarvisPersonality): String {
+        val profile = personaTtsProfile(mode)
+        val voice = pickPersonaVoice(engine, profile.preferredVoices)
+        if (voice != null) engine.setVoice(voice)
+        applySpeechSettings(engine, mode)
+        val rate = String.format(Locale.US, "%.2f", personaSpeechRate(mode))
+        return "pitch ${profile.pitch} · rate $rate · voice ${voice?.name ?: "기본 한국어 보이스"}"
+    }
+
+    /** 선호 보이스 중 지금 쓸 수 있는 첫 보이스. 오프라인이면 네트워크 보이스는 건너뛴다. */
+    private fun pickPersonaVoice(engine: TextToSpeech, preferred: List<String>): Voice? {
+        return try {
+            val korean = engine.voices?.filter { it.locale.language == Locale.KOREAN.language } ?: return null
+            val online = hasNetworkConnection()
+            preferred.forEach { prefix ->
+                val found = korean.firstOrNull { voice ->
+                    voice.name.lowercase(Locale.ROOT).contains(prefix) &&
+                        (!voice.isNetworkConnectionRequired || online)
+                }
+                if (found != null) return found
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 성격을 바꾼 직후, 바뀐 목소리로 "지금부터 ○○ 말투로 말할게"를 짧게 읽어 준다.
+     * 서비스가 켜져 있고, 다른 앱이 마이크나 음악을 쓰고 있지 않고, 지금 말하는 중이 아닐 때만.
+     */
+    private fun announcePersonaChange(mode: JarvisPersonality) {
+        if (!_isRunning.value || !ttsReady || tts == null) return
+        if (micYielded || isCommandCapturing || isInPhoneCall() || isOtherAppUsingMic() || isMediaPlaying()) return
+        if (replyStreamActive || pendingSpeech > 0) return
+        speakReply(personaTtsProfile(mode).intro)
     }
 
     override fun onInit(status: Int) {
@@ -211,7 +299,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
             // 기기에 있는 한국어 음성 중 가장 사람 말에 가까운 걸 고른다.
             applyNaturalKoreanVoice(engine)
-            applySpeechSettings(engine)
+            // 성격마다 다른 피치·속도·보이스도 함께 맞춘다.
+            val applied = applyPersonaTts(engine, _personality.value)
+            lastPersonaTtsMode = _personality.value
+            appendDiary("TTS 성격 프로필: ${_personality.value.label} — $applied")
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post { _phase.value = JarvisState.SPEAKING }
@@ -307,12 +398,21 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             ACTION_SET_PERSONALITY -> {
                 val name = intent.getStringExtra(EXTRA_PERSONALITY)
                 JarvisPersonality.entries.find { it.name == name }?.let { mode ->
-                    val changed = _personality.value != mode
+                    val changed = _personality.value != mode || lastPersonaTtsMode != mode
                     _personality.value = mode
                     JarvisPrefs.setPersonality(this, mode)
+                    // 성격이 바뀌면 그 자리에서 목소리(피치·속도·보이스)부터 바꾼다.
+                    val applied = tts?.let { applyPersonaTts(it, mode) }
+                    val announcedFirst = lastPersonaTtsMode == null
+                    lastPersonaTtsMode = mode
                     if (changed) {
                         // 바뀐 게 화면에서도 보이게 일기에 남긴다(일기장 화면에 그대로 뜬다).
-                        appendDiary("성격 변경 → ${mode.label}: 지금부터 ${mode.label} 말투로 말합니다")
+                        appendDiary(
+                            "성격 변경 → ${mode.label}: 지금부터 ${mode.label} 말투로 말합니다" +
+                                (applied?.let { " ($it)" } ?: "")
+                        )
+                        // 방금 바뀐 목소리로 그대로 한 마디 읽어 준다(서비스가 켜져 있을 때만).
+                        if (!announcedFirst) announcePersonaChange(mode)
                     }
                 }
                 if (_isRunning.value) {
@@ -1558,8 +1658,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
          */
         const val MEMORY_TURNS_FOR_PROMPT = 30
         const val MAX_TURN_CHARS = 300
-        /** 살짝 빠르고 살짝 높게. 기본 1.0/1.0은 느리고 납작하게 들린다. */
+        /** 살짝 빠르고 살짝 높게. 기본 1.0/1.0은 느리고 납작하게 들린다. (0.3.8부터는 성격별 피치를 쓴다) */
         const val NATURAL_PITCH = 1.02f
+
+        /** 성격별 실효 말 속도의 안전 범위. 1.30을 넘기면 알아듣기 어렵다. */
+        const val MIN_PERSONA_RATE = 0.90f
+        const val MAX_PERSONA_RATE = 1.30f
 
         /** 마이크 샘플레이트(Hz)와 한 번에 읽는 샘플 수(100ms). */
         const val SAMPLE_RATE = 16000

@@ -11,7 +11,7 @@ object JarvisPrefs {
 
     /** 내장 성격 프롬프트 세트의 버전. 프롬프트 기본값을 크게 고칠 때마다 1씩 올린다. */
     private const val KEY_PERSONA_PROMPT_VERSION = "persona_prompt_version"
-    private const val PERSONA_PROMPT_VERSION = 2
+    private const val PERSONA_PROMPT_VERSION = 3
     private const val KEY_CONFIG_URL = "remote_config_url"
     private const val KEY_COMMON_RULES = "common_rules"
     private const val KEY_FRIEND_PROMPT = "friend_prompt"
@@ -107,6 +107,11 @@ object JarvisPrefs {
         sp.edit()
             .putInt(KEY_PERSONA_PROMPT_VERSION, PERSONA_PROMPT_VERSION)
             .putLong(KEY_PERSONALITY_CHANGED_AT, System.currentTimeMillis())
+            // 0.3.8: 저장돼 있던 옛 성격 프롬프트를 지운다. 그래야 새 내장 프롬프트(부산 사투리 포함)가 바로 적용된다.
+            .remove(KEY_COMMON_RULES)
+            .remove(KEY_FRIEND_PROMPT)
+            .remove(KEY_PRANK_PROMPT)
+            .remove(KEY_SENIOR_PROMPT)
             .apply()
     }
 

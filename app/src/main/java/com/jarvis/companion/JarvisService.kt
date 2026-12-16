@@ -74,16 +74,6 @@ enum class SpeechSpeed(val label: String, val rate: Float) {
 }
 
 /**
- * 말 끝 대기 — 말이 끝난 뒤 이만큼 조용하면 더 말이 안 오는 것으로 보고 명령을 실행한다.
- * 짧으면 말이 끝나기 전에 대답해 버리고, 길면 대답이 느려진다. 기본은 '보통'(0.8초).
- */
-enum class EndSilence(val label: String, val desc: String, val ms: Long) {
-    SHORT("짧게", "말 끝나고 0.45초만 조용해도 대답해요", 450L),
-    NORMAL("보통", "말 끝나고 0.8초 조용하면 대답해요 · 기본", JarvisService.COMMAND_PARTIAL_SILENCE_MS),
-    LONG("길게", "말 끝나고 1.2초 조용하면 대답해요 — 말이 길 때 덜 끊겨요", 1200L)
-}
-
-/**
  * 마이크 민감도. 멀리서 말해도 잡히도록 프리게인(소리 키우기)과 노이즈 게이트를 조절한다.
  * gain은 16-bit PCM에 곱하는 배율, gateRms는 이보다 조용한 구간을 무시하는 기준값이다.
  */
@@ -151,7 +141,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private var isCommandCapturing = false
     private var lastInteractionAt = 0L
 
-    /** 확정 전에 들린 명령 조각. 말 끝 대기([EndSilence], 기본 [COMMAND_PARTIAL_SILENCE_MS]) 동안 안 바뀌면 이걸로 바로 실행한다. */
+    /** 확정 전에 들린 명령 조각. 적응형 말 끝 대기([decideEndSilence]) 동안 안 바뀌면 이걸로 바로 실행한다. */
     private var pendingPartialCommand = ""
 
     /** 이번 턴에 이미 명령을 실행했는지. 말 끝 대기만큼 조용해져 먼저 실행한 뒤 늦게 오는 onResult를 무시한다. */
@@ -711,7 +701,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (isCommandCapturing) {
             // 명령을 기다리는 중: 이어서 들린 말을 명령으로 쓴다.
             // 확정 결과(isFinal)는 Vosk가 말이 끝난 뒤 1.5~2초나 늦게 준다.
-            // 그래서 확정 전 조각(partial)이 말 끝 대기(기본 0.8초) 동안 안 바뀌면 그것으로 바로 실행한다.
+            // 그래서 확정 전 조각(partial)이 말 끝 대기(적응형, 기본 0.9초) 동안 안 바뀌면 그것으로 바로 실행한다.
             if (!wakeWordConfirmed) return
             val command = stripWakeWord(text)
             if (isFinal) {
@@ -734,7 +724,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val rest = stripWakeWord(text)
         beginCommandCapture()
         // "자비스 오늘 날씨 어때"처럼 한 번에 말한 경우는 남은 말을 바로 명령으로 쓴다.
-        if (rest.length >= 2) {
+        if (rest.length >= 2 || END_SILENCE_CLEAR_COMMAND_WORDS.contains(rest)) {
             if (isFinal) submitCommand(rest) else noteCommandPartial(rest)
         }
     }
@@ -777,16 +767,55 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * 확정 전에 들린 명령 조각을 기억해 두고, 말 끝 대기(기본 0.8초) 무음 타이머를 다시 건다.
-     * 말이 더 붙으면 타이머가 계속 밀리고, 조용해지면 그 조각으로 명령을 실행한다.
+     * 확정 전에 들린 명령 조각을 기억해 두고, 적응형 말 끝 대기 타이머를 다시 건다.
+     * 말이 더 붙어 조각이 바뀌면 타이머를 다시 잡고, 조용해지면 그 조각으로 명령을 실행한다.
+     * 같은 조각이 반복돼 들어올 때는 타이머를 늦추지 않는다(말이 실제로 이어질 때만 리셋).
      */
     private fun noteCommandPartial(text: String) {
         if (commandSubmittedThisTurn) return
         val clean = text.trim()
-        if (clean.length < 2) return
+        // 한 글자 메아리는 거르되, "켜"·"꺼" 같은 짧은 명령은 바로 대기 타이머를 건다.
+        if (clean.length < 2 && !END_SILENCE_CLEAR_COMMAND_WORDS.contains(clean)) return
+        if (clean == pendingPartialCommand) return
         pendingPartialCommand = clean
+        val (waitMs, reason) = decideEndSilence(clean)
         mainHandler.removeCallbacks(commandPartialRunnable)
-        mainHandler.postDelayed(commandPartialRunnable, JarvisPrefs.getEndSilence(this).ms)
+        mainHandler.postDelayed(commandPartialRunnable, waitMs)
+        appendDiary("말 끝 대기 ${waitMs}ms (이유: $reason — \"$clean\")")
+    }
+
+    /**
+     * 0.3.7 적응형 말 끝 대기 — 마지막으로 들린 명령 조각을 보고 자비스가 스스로 대기 시간을 정한다.
+     * 목표는 이 피클 앱(음성 통화)에서 쟈비스가 대답하는 리듬과 같은 느낌이다.
+     * - 연결어·추임새·미완결 어미로 끝나면 말이 이어질 것 같아 길게(1800ms)
+     * - "자비스 켜"처럼 짧고 명확히 끝난 명령이면 짧게(650ms)
+     * - 그 외에는 기본 900ms. 안전장치로 대기 시간은 최대 2500ms를 넘지 않는다.
+     */
+    private fun decideEndSilence(text: String): Pair<Long, String> {
+        val normalized = text.trim().trimEnd('.', ',', '!', '?', '~', '…', ' ')
+        val (rawMs, reason) = when {
+            endsWithUnfinishedWord(normalized) -> COMMAND_PARTIAL_SILENCE_CONTINUE_MS to "연결어"
+            isClearShortCommand(normalized) -> COMMAND_PARTIAL_SILENCE_SHORT_MS to "완결"
+            else -> COMMAND_PARTIAL_SILENCE_MS to "기본"
+        }
+        val ms = rawMs.coerceAtMost(COMMAND_PARTIAL_SILENCE_MAX_MS)
+        return ms to reason
+    }
+
+    /** 말이 이어질 것 같은 끝 — 마지막 단어가 연결어·추임새이거나 어미가 미완결("~는데", "~고" 등)일 때. */
+    private fun endsWithUnfinishedWord(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val lastWord = text.substringAfterLast(' ')
+        if (END_SILENCE_CONTINUATION_WORDS.contains(lastWord)) return true
+        return END_SILENCE_UNFINISHED_ENDINGS.any { text.endsWith(it) }
+    }
+
+    /** "자비스 켜", "자비스 꺼", "알려줘", "뭐야"처럼 짧고 명확히 끝난 명령인지. */
+    private fun isClearShortCommand(text: String): Boolean {
+        if (text.isEmpty() || text.length > CLEAR_COMMAND_MAX_CHARS) return false
+        val lastWord = text.substringAfterLast(' ')
+        return END_SILENCE_CLEAR_COMMAND_WORDS.contains(text) ||
+            END_SILENCE_CLEAR_COMMAND_WORDS.contains(lastWord)
     }
 
     /** 명령 조각과 타이머를 지운다(다시 듣기로 돌아갈 때, 다른 명령을 실행할 때). */
@@ -799,7 +828,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         // 호출어가 확인된 턴에서만 조기 전송한다(안 불렀는데 대답하는 경로를 막는다).
         if (_isRunning.value && isCommandCapturing && wakeWordConfirmed && !commandSubmittedThisTurn) {
             val pending = pendingPartialCommand
-            if (pending.length >= 2) {
+            if (pending.isNotEmpty()) {
                 // 확정 결과를 기다리지 않고 바로 실행 — Vosk의 1.5~2초 꼬리를 없앤다.
                 submitCommand(pending)
             }
@@ -1600,10 +1629,38 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         /**
          * 말 끝 대기 기본값(ms) — 말이 끝난 뒤 이만큼 조용하면 확정 결과(isFinal)를 기다리지 않고
          * 그 조각으로 바로 답한다. Vosk는 말이 끝난 뒤 1.5~2초 뒤에야 확정 결과를 준다.
-         * 0.3.7에서 450ms → 800ms로 올렸다(450ms는 말이 끝나기 전에 끊겨 조기 전송됐다).
-         * 앱 설정 화면의 '말 끝 대기'([EndSilence], JarvisPrefs)로 바꿀 수 있다.
+         * 0.3.7: 450ms → 900ms. 목표는 이 피클 앱(음성 통화)에서 쟈비스가 대답하는 리듬과 같은 느낌이다.
+         * 실제 대기 시간은 마지막 조각을 보고 [decideEndSilence]가 스스로 정한다
+         * (연결어 1800ms / 완결 650ms / 기본 900ms).
          */
-        const val COMMAND_PARTIAL_SILENCE_MS = 800L
+        const val COMMAND_PARTIAL_SILENCE_MS = 900L
+
+        /** 말이 이어질 것 같을 때(연결어·추임새·미완결 어미) 더 기다리는 시간(ms). */
+        const val COMMAND_PARTIAL_SILENCE_CONTINUE_MS = 1_800L
+
+        /** 짧고 명확히 끝난 명령일 때 기다리는 시간(ms). */
+        const val COMMAND_PARTIAL_SILENCE_SHORT_MS = 650L
+
+        /** 적응형 말 끝 대기의 안전장치 — 대기 시간은 아무리 길어도 이 값을 넘지 않는다(ms). */
+        const val COMMAND_PARTIAL_SILENCE_MAX_MS = 2_500L
+
+        /** 적응형 말 끝 대기에서 "말이 이어질 것 같다"고 보는 마지막 단어들(연결어·추임새). */
+        private val END_SILENCE_CONTINUATION_WORDS = setOf(
+            "그리고", "근데", "그런데", "그래서", "음", "어", "저기", "약간", "뭐", "그", "아니", "그러니까"
+        )
+
+        /** "말이 이어질 것 같다"고 보는 미완결 어미. */
+        private val END_SILENCE_UNFINISHED_ENDINGS = listOf(
+            "는데", "고", "서", "면", "니까", "라서"
+        )
+
+        /** "자비스 켜"처럼 짧고 명확히 끝난 명령으로 보는 낱말들. 이 중 하나로 끝나면 짧게 기다린다. */
+        private val END_SILENCE_CLEAR_COMMAND_WORDS = setOf(
+            "켜", "꺼", "켜줘", "꺼줘", "알려줘", "알려", "뭐야", "멈춰", "그만", "중지"
+        )
+
+        /** 이보다 긴 말은 "짧은 명령"으로 보지 않는다(글자 수). */
+        private const val CLEAR_COMMAND_MAX_CHARS = 12
 
         /** 스트리밍 답에서 문장이 끝났다고 보는 경계. 여기서 잘라 곧바로 말한다. */
         private val SENTENCE_SEPARATORS = listOf(

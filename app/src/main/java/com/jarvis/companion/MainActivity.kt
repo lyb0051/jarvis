@@ -122,7 +122,6 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     }
     var reaction by remember { mutableStateOf(JarvisPrefs.getReaction(context)) }
     var speechSpeed by remember { mutableStateOf(JarvisPrefs.getSpeechSpeed(context)) }
-    var endSilence by remember { mutableStateOf(JarvisPrefs.getEndSilence(context)) }
     var sensitivity by remember { mutableStateOf(JarvisPrefs.getSensitivity(context)) }
     var wakeWordRequired by remember { mutableStateOf(JarvisPrefs.isWakeWordRequired(context)) }
     val micLevel by JarvisService.inputLevel.collectAsState()
@@ -303,33 +302,6 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = "기본은 '빠르게'(1.28배)예요 · 바꾸면 바로 적용됩니다",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "말 끝 대기",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EndSilence.entries.forEach { level ->
-                    FilterChip(
-                        selected = endSilence == level,
-                        onClick = {
-                            endSilence = level
-                            JarvisPrefs.setEndSilence(context, level)
-                        },
-                        label = { Text(level.label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = endSilence.desc + " · 말이 끝나기도 전에 대답하는 것 같으면 '길게'로",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

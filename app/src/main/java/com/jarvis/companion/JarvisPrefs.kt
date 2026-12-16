@@ -22,7 +22,6 @@ object JarvisPrefs {
     private const val KEY_LAST_INTERACTION_AT = "last_interaction_at"
 
     private const val KEY_SPEECH_SPEED = "speech_speed"
-    private const val KEY_END_SILENCE = "end_silence"
     private const val KEY_MIC_SENSITIVITY = "mic_sensitivity"
     private const val KEY_WAKE_WORD_REQUIRED = "wake_word_required"
 
@@ -173,20 +172,6 @@ object JarvisPrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_SPEECH_SPEED, speed.name)
-            .apply()
-    }
-
-    /** 말 끝 대기(무음 시간). 기본은 '보통'(800ms). */
-    fun getEndSilence(context: Context): EndSilence {
-        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_END_SILENCE, null)
-        return EndSilence.entries.find { it.name == raw } ?: EndSilence.NORMAL
-    }
-
-    fun setEndSilence(context: Context, level: EndSilence) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_END_SILENCE, level.name)
             .apply()
     }
 

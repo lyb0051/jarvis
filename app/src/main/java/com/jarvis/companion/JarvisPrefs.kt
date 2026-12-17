@@ -11,7 +11,7 @@ object JarvisPrefs {
 
     /** 내장 성격 프롬프트 세트의 버전. 프롬프트 기본값을 크게 고칠 때마다 1씩 올린다. */
     private const val KEY_PERSONA_PROMPT_VERSION = "persona_prompt_version"
-    private const val PERSONA_PROMPT_VERSION = 3
+    private const val PERSONA_PROMPT_VERSION = 4
     private const val KEY_CONFIG_URL = "remote_config_url"
     private const val KEY_COMMON_RULES = "common_rules"
     private const val KEY_FRIEND_PROMPT = "friend_prompt"
@@ -152,11 +152,12 @@ object JarvisPrefs {
 
     // ---------- 주변 반응 ----------
 
-    /** 주변(소리·화면)에 얼마나 민감하게 반응할지. **0.3.5부터 기본은 '끄기'** — 부를 때만 대답한다. */
+    /** 주변(소리·화면)에 얼마나 민감하게 반응할지. 0.4.0부터 기본은 '적당히'. */
     fun getReaction(context: Context): AmbientReaction {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_REACTION_LEVEL, null)
-        return AmbientReaction.entries.find { it.name == raw } ?: AmbientReaction.OFF
+        // 0.4.0: 한 번도 고른 적이 없으면 '적당히' — 상황(사건)이 생겼을 때만 가끔 먼저 말을 건다.
+        return AmbientReaction.entries.find { it.name == raw } ?: AmbientReaction.NORMAL
     }
 
     fun setReaction(context: Context, level: AmbientReaction) {

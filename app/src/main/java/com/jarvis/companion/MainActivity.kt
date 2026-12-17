@@ -16,6 +16,18 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -35,10 +48,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,7 +58,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -65,14 +76,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.launch
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,6 +102,7 @@ class MainActivity : ComponentActivity() {
         // 서비스가 아직 안 떴어도 화면을 여는 순간 업데이트 직후 정리가 되도록 여기서도 한 번 확인한다.
         JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(applicationContext)
         JarvisService.loadPersistedMemory(applicationContext)
+        LongTermMemory.init(applicationContext)
         setContent {
             JarvisTheme {
                 Surface(
@@ -104,6 +127,251 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** HUD 패널: 어두운 유리판 + 얇은 하늘색 테두리. 화면의 모든 구역이 이 모양을 쓴다. */
+@Composable
+fun HudPanel(
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                Brush.verticalGradient(listOf(Stark.PanelHigh.copy(alpha = 0.85f), Stark.Panel.copy(alpha = 0.85f)))
+            )
+            .border(BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.22f)), RoundedCornerShape(18.dp))
+            .padding(16.dp)
+    ) {
+        if (title != null) {
+            Text(
+                text = title,
+                color = Stark.Arc,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 2.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+        content()
+    }
+}
+
+/**
+ * 아크 리액터 ON/OFF 버튼.
+ * 켜져 있으면 바깥 고리가 천천히 돌고, 가운데 코어가 목소리 크기에 맞춰 숨 쉬듯 빛난다.
+ * 말하는 중·생각 중에는 고리가 더 빨리 돈다.
+ */
+@Composable
+fun ArcReactorButton(
+    isRunning: Boolean,
+    phase: JarvisState,
+    micLevel: Float,
+    onClick: () -> Unit
+) {
+    val transition = rememberInfiniteTransition(label = "arc")
+    val spin by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Restart),
+        label = "spin"
+    )
+    val spinFast by transition.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "spinFast"
+    )
+    val breathe by transition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1800), RepeatMode.Reverse),
+        label = "breathe"
+    )
+    val level by animateFloatAsState(targetValue = if (isRunning) micLevel else 0f, label = "level")
+    val active = isRunning && (phase == JarvisState.THINKING || phase == JarvisState.SPEAKING ||
+        phase == JarvisState.COMMAND_LISTENING)
+    val glow = if (isRunning) Stark.Arc else Stark.Off
+    val accent = if (active) Stark.Gold else glow
+
+    Box(
+        modifier = Modifier
+            .size(250.dp)
+            .clip(CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val c = center
+            val r = size.minDimension / 2f
+            // 바깥 은은한 빛
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(glow.copy(alpha = if (isRunning) 0.28f * breathe else 0.08f), Color.Transparent),
+                    center = c,
+                    radius = r
+                ),
+                radius = r,
+                center = c
+            )
+            // 바깥 고리: 끊어진 12조각, 천천히 회전
+            rotate(if (isRunning) spin else 0f, c) {
+                val ringR = r * 0.86f
+                for (i in 0 until 12) {
+                    drawArc(
+                        color = glow.copy(alpha = if (isRunning) 0.9f else 0.45f),
+                        startAngle = i * 30f + 4f,
+                        sweepAngle = 20f,
+                        useCenter = false,
+                        topLeft = Offset(c.x - ringR, c.y - ringR),
+                        size = androidx.compose.ui.geometry.Size(ringR * 2, ringR * 2),
+                        style = Stroke(width = r * 0.05f, cap = StrokeCap.Butt)
+                    )
+                }
+            }
+            // 가운데 고리: 눈금 + 반대로 도는 금색 호
+            val tickR = r * 0.70f
+            for (i in 0 until 60) {
+                val a = Math.toRadians((i * 6).toDouble())
+                val inner = if (i % 5 == 0) tickR * 0.90f else tickR * 0.95f
+                drawLine(
+                    color = glow.copy(alpha = if (i % 5 == 0) 0.8f else 0.35f),
+                    start = Offset(c.x + inner * cos(a).toFloat(), c.y + inner * sin(a).toFloat()),
+                    end = Offset(c.x + tickR * cos(a).toFloat(), c.y + tickR * sin(a).toFloat()),
+                    strokeWidth = 2f
+                )
+            }
+            rotate(if (isRunning) spinFast else 0f, c) {
+                val arcR = r * 0.60f
+                drawArc(
+                    color = accent.copy(alpha = if (isRunning) 0.95f else 0.3f),
+                    startAngle = 0f,
+                    sweepAngle = if (active) 110f else 60f,
+                    useCenter = false,
+                    topLeft = Offset(c.x - arcR, c.y - arcR),
+                    size = androidx.compose.ui.geometry.Size(arcR * 2, arcR * 2),
+                    style = Stroke(width = r * 0.025f, cap = StrokeCap.Round)
+                )
+                drawArc(
+                    color = accent.copy(alpha = if (isRunning) 0.6f else 0.2f),
+                    startAngle = 180f,
+                    sweepAngle = if (active) 110f else 60f,
+                    useCenter = false,
+                    topLeft = Offset(c.x - arcR, c.y - arcR),
+                    size = androidx.compose.ui.geometry.Size(arcR * 2, arcR * 2),
+                    style = Stroke(width = r * 0.025f, cap = StrokeCap.Round)
+                )
+            }
+            // 코어: 목소리 크기에 맞춰 커지고 밝아진다
+            val coreR = r * (0.36f + 0.10f * level.coerceIn(0f, 1f)) * (if (isRunning) breathe else 0.95f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = if (isRunning) {
+                        listOf(Stark.ArcCore, Stark.Arc, Stark.ArcSoft.copy(alpha = 0.25f))
+                    } else {
+                        listOf(Color(0xFF2B3A50), Color(0xFF1A2638), Color(0xFF0F1828))
+                    },
+                    center = c,
+                    radius = coreR
+                ),
+                radius = coreR,
+                center = c
+            )
+            drawCircle(
+                color = glow.copy(alpha = if (isRunning) 0.9f else 0.4f),
+                radius = coreR,
+                center = c,
+                style = Stroke(width = 3f)
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = if (isRunning) "ONLINE" else "OFFLINE",
+                color = if (isRunning) Stark.Night else Stark.TextDim,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                letterSpacing = 3.sp
+            )
+            Text(
+                text = if (isRunning) "탭해서 끄기" else "탭해서 켜기",
+                color = if (isRunning) Stark.Night.copy(alpha = 0.75f) else Stark.TextDim.copy(alpha = 0.8f),
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+/** 최근 대화 한 줄씩(내 말 · 자비스 말)을 영화 자막처럼. */
+@Composable
+fun SubtitlePanel(diaryList: List<DiaryEntry>) {
+    val lastJarvis = diaryList.firstOrNull { it.role == DiaryEntry.ROLE_JARVIS }
+    val lastMe = diaryList.firstOrNull { it.role == DiaryEntry.ROLE_USER }
+    HudPanel(title = "LAST EXCHANGE") {
+        if (lastJarvis == null && lastMe == null) {
+            Text(
+                text = "아직 나눈 얘기가 없어요. 켜고 \"자비스\"라고 불러 보세요.",
+                color = Stark.TextDim,
+                fontSize = 14.sp
+            )
+        } else {
+            if (lastMe != null) {
+                Text(
+                    text = lastMe.note.removePrefix("나: "),
+                    color = Stark.TextDim,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+            if (lastJarvis != null) {
+                Text(
+                    text = lastJarvis.note.removePrefix("자비스: "),
+                    color = Stark.Text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+/** 성격 고르기: 카드 3장. 고른 카드는 금색 테두리. */
+@Composable
+fun PersonaSelector(selected: JarvisPersonality, onSelect: (JarvisPersonality) -> Unit) {
+    HudPanel(title = "PERSONALITY") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            JarvisPersonality.entries.forEach { mode ->
+                val isOn = mode == selected
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isOn) Stark.Gold.copy(alpha = 0.14f) else Stark.Deep)
+                        .border(
+                            BorderStroke(if (isOn) 1.5.dp else 1.dp, if (isOn) Stark.Gold else Stark.Line),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable { onSelect(mode) }
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = mode.label,
+                        color = if (isOn) Stark.Gold else Stark.Text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(text = selected.desc, color = Stark.TextDim, fontSize = 13.sp)
+    }
+}
+
 @Composable
 fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
@@ -117,6 +385,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     var showKeyDialog by remember { mutableStateOf(false) }
     var showBatteryGuide by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     var isBatteryUnrestricted by remember {
         mutableStateOf(checkBatteryUnrestricted(context))
     }
@@ -125,6 +394,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     var sensitivity by remember { mutableStateOf(JarvisPrefs.getSensitivity(context)) }
     var wakeWordRequired by remember { mutableStateOf(JarvisPrefs.isWakeWordRequired(context)) }
     val micLevel by JarvisService.inputLevel.collectAsState()
+    val hasApiKey = JarvisPrefs.getApiKey(context).isNotBlank()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -156,345 +426,152 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0xFF0B2236), Stark.Night),
+                    center = Offset(540f, 520f),
+                    radius = 1400f
+                )
+            )
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "자비스",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = if (isRunning) phase.label else "대기 중 (꺼짐)",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "'자비스'라고 부를 때만 대답해요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { showBatteryGuide = true }) {
-                    Icon(
-                        imageVector = Icons.Default.BatteryChargingFull,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.size(4.dp))
-                    Text("배터리")
-                }
-                OutlinedButton(onClick = { showKeyDialog = true }) {
-                    Icon(
-                        imageVector = Icons.Default.Key,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.size(4.dp))
-                    Text("API 키")
-                }
-                OutlinedButton(onClick = { showRemoteDialog = true }) {
-                    Icon(
-                        imageVector = Icons.Default.Sync,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.size(4.dp))
-                    Text("두뇌JSON")
-                }
-            }
-        }
-
-        Button(
-            onClick = { toggleJarvis() },
-            shape = CircleShape,
-            modifier = Modifier.size(190.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (isRunning) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer
-                },
-                contentColor = if (isRunning) {
-                    MaterialTheme.colorScheme.onPrimary
-                } else {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                }
-            )
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = if (isRunning) Icons.Default.Mic else Icons.Default.MicOff,
-                    contentDescription = null,
-                    modifier = Modifier.size(48.dp)
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = if (isRunning) "ON" else "OFF",
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            CameraPreviewCard(lifecycleOwner = lifecycleOwner)
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "🕶️ 안경 탐색기",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "스마트 안경의 BLE GATT·패킷·Wi-Fi 경로를 확인해요",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Spacer(modifier = Modifier.size(8.dp))
-                    OutlinedButton(onClick = {
-                        context.startActivity(Intent(context, GlassesExplorerActivity::class.java))
-                    }) {
-                        Text("열기")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "성격 선택",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                JarvisPersonality.entries.forEach { mode ->
-                    FilterChip(
-                        selected = personality == mode,
-                        onClick = {
-                            JarvisService.setPersonality(context, mode)
-                            Toast.makeText(context, "지금부터 ${mode.label} 말투로 말할게", Toast.LENGTH_SHORT).show()
-                        },
-                        label = { Text(mode.label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = personality.desc,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "말 속도",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SpeechSpeed.entries.forEach { speed ->
-                    FilterChip(
-                        selected = speechSpeed == speed,
-                        onClick = {
-                            speechSpeed = speed
-                            JarvisService.setSpeechSpeed(context, speed)
-                        },
-                        label = { Text(speed.label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "기본은 '빠르게'(1.28배)예요 · 바꾸면 바로 적용됩니다",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "주변 반응",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AmbientReaction.entries.forEach { level ->
-                    FilterChip(
-                        selected = reaction == level,
-                        onClick = {
-                            reaction = level
-                            JarvisPrefs.setReaction(context, level)
-                        },
-                        label = { Text(level.label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = reaction.desc + " · 기본은 '끄기'이고, 여러 사람이 대화하는 것처럼 들리면 말을 걸지 않아요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            OutlinedButton(
-                onClick = { JarvisService.proactiveNow(context) },
-                enabled = isRunning
-            ) {
-                Text("지금 보고 듣고 한마디")
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "마이크 민감도",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MicSensitivity.entries.forEach { level ->
-                    FilterChip(
-                        selected = sensitivity == level,
-                        onClick = {
-                            sensitivity = level
-                            JarvisService.setSensitivity(context, level)
-                        },
-                        label = { Text(level.label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = sensitivity.desc + " · 멀리서 말해도 잡히게 하려면 '멀리'",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "지금 들어오는 소리",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            LinearProgressIndicator(
-                progress = { micLevel },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "이 막대가 거의 안 움직이면 '멀리'로 바꾸고 다시 말해 보세요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
+            // 머리말
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "호출어 없이 대답",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+                        text = "J.A.R.V.I.S.",
+                        color = Stark.Text,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 24.sp,
+                        letterSpacing = 4.sp
                     )
                     Text(
-                        text = "기본은 꺼짐 · '자비스'라고 불러야만 대답해요. 켜면 부르지 않아도 말을 받아요.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "${personality.label} · ${if (isRunning) phase.label else "꺼져 있어요"}",
+                        color = if (isRunning) Stark.Arc else Stark.TextDim,
+                        fontSize = 13.sp
                     )
                 }
-                Switch(
-                    checked = !wakeWordRequired,
-                    onCheckedChange = { answerWithoutWakeWord ->
-                        wakeWordRequired = !answerWithoutWakeWord
-                        JarvisPrefs.setWakeWordRequired(context, !answerWithoutWakeWord)
-                    }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = "· 다른 앱(피클 통화·전화·녹음)이 마이크를 쓰면 자동으로 양보하고, 끝나면 다시 들어요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "· '헤이 구글'·'오케이 구글'이라고 하면 구글 어시스턴트를 바로 띄우고 2분 뒤 다시 들어와요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (!Settings.canDrawOverlays(context)) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "· 화면이 꺼졌을 때도 어시스턴트가 바로 뜨려면 '다른 앱 위에 표시'를 허용해 주세요(안 해도 앱은 동작해요)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedButton(
-                    onClick = {
-                        try {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                            )
-                        } catch (_: Exception) {
-                        }
-                    }
-                ) {
-                    Text("다른 앱 위에 표시 허용")
+                TextButton(onClick = { showSettings = !showSettings }) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "설정",
+                        tint = Stark.TextDim
+                    )
                 }
             }
+
+            if (!hasApiKey) {
+                HudPanel {
+                    Text(
+                        text = "먼저 Gemini API 키를 넣어 주세요. 키가 없으면 불러도 대답을 못 해요.",
+                        color = Stark.Gold,
+                        fontSize = 14.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { showKeyDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Stark.Gold, contentColor = Stark.Night)
+                    ) {
+                        Text("API 키 넣기")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            ArcReactorButton(
+                isRunning = isRunning,
+                phase = phase,
+                micLevel = micLevel,
+                onClick = { toggleJarvis() }
+            )
             Text(
-                text = "· 목소리가 기계적으로 들리면 폰 설정 > 일반 > 언어 및 입력 > TTS에서 Google 음성(한국어) 데이터를 설치해 주세요",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = if (isRunning) "\"자비스\"라고 부르면 '띵' 하고 들어요" else "켜 두면 화면이 꺼져도 곁에 있어요",
+                color = Stark.TextDim,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            SubtitlePanel(diaryList)
 
-            OutlinedButton(
-                onClick = { showDiaryDialog = true },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(imageVector = Icons.Default.Book, contentDescription = null)
-                Spacer(modifier = Modifier.size(8.dp))
-                Text("기억 / 일기 보기 (${diaryList.size})")
+            PersonaSelector(selected = personality) { mode ->
+                JarvisService.setPersonality(context, mode)
+                Toast.makeText(context, "지금부터 ${mode.label} 말투로 말할게", Toast.LENGTH_SHORT).show()
             }
+
+            CameraPreviewCard(lifecycleOwner = lifecycleOwner)
+
+            HudPanel(title = "MEMORY") {
+                val facts = LongTermMemory.facts()
+                Text(
+                    text = if (facts.isEmpty()) {
+                        "대화를 몇 번 나누면 자비스가 영빈에 대해 기억할 것들을 여기 정리해요."
+                    } else {
+                        "기억하고 있는 것 ${facts.size}가지 · 대화 ${diaryList.count { it.role != DiaryEntry.ROLE_SYSTEM }}줄"
+                    },
+                    color = Stark.TextDim,
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { showDiaryDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+                ) {
+                    Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = Stark.Arc)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("기억 · 대화 기록 보기", color = Stark.Arc)
+                }
+            }
+
+            if (showSettings) {
+                SettingsPanel(
+                    isRunning = isRunning,
+                    speechSpeed = speechSpeed,
+                    onSpeechSpeed = {
+                        speechSpeed = it
+                        JarvisService.setSpeechSpeed(context, it)
+                    },
+                    reaction = reaction,
+                    onReaction = {
+                        reaction = it
+                        JarvisPrefs.setReaction(context, it)
+                    },
+                    sensitivity = sensitivity,
+                    onSensitivity = {
+                        sensitivity = it
+                        JarvisService.setSensitivity(context, it)
+                    },
+                    micLevel = micLevel,
+                    wakeWordRequired = wakeWordRequired,
+                    onWakeWordRequired = {
+                        wakeWordRequired = it
+                        JarvisPrefs.setWakeWordRequired(context, it)
+                    },
+                    onBattery = { showBatteryGuide = true },
+                    onApiKey = { showKeyDialog = true },
+                    onRemote = { showRemoteDialog = true }
+                )
+            } else {
+                TextButton(onClick = { showSettings = true }) {
+                    Text("설정 열기 (말 속도 · 먼저 말 걸기 · 마이크 · API 키)", color = Stark.TextDim, fontSize = 13.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 
@@ -551,6 +628,11 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                         label = { Text("모델 ID") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "모델이 없어지면 자동으로 ${GeminiClient.FALLBACK_MODEL}로 바꿔 시도해요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Stark.TextDim
                     )
                 }
             },
@@ -622,19 +704,62 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showDiaryDialog) {
+        var showSystem by remember { mutableStateOf(false) }
+        val facts = LongTermMemory.facts()
+        val shown = if (showSystem) diaryList else diaryList.filter { it.role != DiaryEntry.ROLE_SYSTEM }
         AlertDialog(
             onDismissRequest = { showDiaryDialog = false },
-            title = { Text("자비스 기억 / 일기") },
+            title = { Text("자비스의 기억") },
             text = {
-                if (diaryList.isEmpty()) {
-                    Text("아직 기록된 내용이 없습니다.")
-                } else {
-                    LazyColumn(
-                        contentPadding = PaddingValues(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.height(280.dp)
-                    ) {
-                        items(diaryList) { item ->
+                LazyColumn(
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.height(420.dp)
+                ) {
+                    item {
+                        Text(
+                            "기억하고 있는 것",
+                            color = Stark.Gold,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    if (facts.isEmpty()) {
+                        item {
+                            Text(
+                                "아직 정리된 기억이 없어요. 대화가 몇 번 쌓이거나 \"이거 기억해\"라고 하면 정리해요.",
+                                color = Stark.TextDim,
+                                fontSize = 13.sp
+                            )
+                        }
+                    } else {
+                        items(facts) { fact ->
+                            Text("· $fact", color = Stark.Text, fontSize = 14.sp)
+                        }
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "대화 기록",
+                                color = Stark.Gold,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = showSystem,
+                                onClick = { showSystem = !showSystem },
+                                label = { Text("시스템 기록", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    if (shown.isEmpty()) {
+                        item { Text("아직 기록된 내용이 없습니다.", color = Stark.TextDim) }
+                    } else {
+                        items(shown) { item ->
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
@@ -644,7 +769,12 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                                     )
                                     Text(
                                         text = item.note,
-                                        style = MaterialTheme.typography.bodyMedium
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = when (item.role) {
+                                            DiaryEntry.ROLE_JARVIS -> Stark.Arc
+                                            DiaryEntry.ROLE_USER -> Stark.Text
+                                            else -> Stark.TextDim
+                                        }
                                     )
                                 }
                             }
@@ -659,6 +789,160 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             }
         )
     }
+}
+
+/** 설정 묶음. 평소엔 접혀 있고, 톱니바퀴나 '설정 열기'로 연다. */
+@Composable
+fun SettingsPanel(
+    isRunning: Boolean,
+    speechSpeed: SpeechSpeed,
+    onSpeechSpeed: (SpeechSpeed) -> Unit,
+    reaction: AmbientReaction,
+    onReaction: (AmbientReaction) -> Unit,
+    sensitivity: MicSensitivity,
+    onSensitivity: (MicSensitivity) -> Unit,
+    micLevel: Float,
+    wakeWordRequired: Boolean,
+    onWakeWordRequired: (Boolean) -> Unit,
+    onBattery: () -> Unit,
+    onApiKey: () -> Unit,
+    onRemote: () -> Unit
+) {
+    val context = LocalContext.current
+    HudPanel(title = "SETTINGS") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onBattery) {
+                Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.size(4.dp))
+                Text("배터리", fontSize = 13.sp)
+            }
+            OutlinedButton(onClick = onApiKey) {
+                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.size(4.dp))
+                Text("API 키", fontSize = 13.sp)
+            }
+            OutlinedButton(onClick = onRemote) {
+                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.size(4.dp))
+                Text("두뇌", fontSize = 13.sp)
+            }
+        }
+
+        SettingTitle("말 속도")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SpeechSpeed.entries.forEach { speed ->
+                FilterChip(
+                    selected = speechSpeed == speed,
+                    onClick = { onSpeechSpeed(speed) },
+                    label = { Text(speed.label) }
+                )
+            }
+        }
+
+        SettingTitle("먼저 말 걸기")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AmbientReaction.entries.forEach { level ->
+                FilterChip(
+                    selected = reaction == level,
+                    onClick = { onReaction(level) },
+                    label = { Text(level.label) }
+                )
+            }
+        }
+        SettingHint(reaction.desc + " · 통화 중, 영상·음악 재생 중, 여러 사람이 대화 중이면 끼어들지 않아요")
+        Spacer(modifier = Modifier.height(6.dp))
+        OutlinedButton(
+            onClick = { JarvisService.proactiveNow(context) },
+            enabled = isRunning
+        ) {
+            Text("지금 보고 듣고 한마디 해 보기")
+        }
+
+        SettingTitle("마이크 민감도")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MicSensitivity.entries.forEach { level ->
+                FilterChip(
+                    selected = sensitivity == level,
+                    onClick = { onSensitivity(level) },
+                    label = { Text(level.label) }
+                )
+            }
+        }
+        SettingHint(sensitivity.desc + " · 불러도 대답이 없으면 '멀리'로 바꿔 보세요")
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Stark.Line)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(micLevel.coerceIn(0f, 1f))
+                    .height(6.dp)
+                    .background(Stark.Arc)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("호출어 없이 대답", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("기본은 꺼짐 · '자비스'라고 불러야만 대답해요")
+            }
+            Switch(
+                checked = !wakeWordRequired,
+                onCheckedChange = { answerWithoutWakeWord -> onWakeWordRequired(!answerWithoutWakeWord) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        SettingHint("· 전화나 다른 앱이 마이크를 쓰면 자동으로 양보하고, 끝나면 다시 들어요")
+        SettingHint("· '헤이 구글'이라고 하면 구글 어시스턴트에 2분간 마이크를 넘겨요")
+        SettingHint("· 목소리가 기계 같으면 폰 설정 > 일반 > 언어 및 입력 > TTS에서 Google 음성(한국어)을 설치해 주세요")
+        if (!Settings.canDrawOverlays(context)) {
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = {
+                    try {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            ) {
+                Text("다른 앱 위에 표시 허용 (어시스턴트 바로 띄우기)")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = { context.startActivity(Intent(context, GlassesExplorerActivity::class.java)) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("안경 탐색기 열기 (BLE · Wi-Fi 신호 확인)")
+        }
+    }
+}
+
+@Composable
+private fun SettingTitle(text: String) {
+    Spacer(modifier = Modifier.height(14.dp))
+    Text(text, color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    Spacer(modifier = Modifier.height(6.dp))
+}
+
+@Composable
+private fun SettingHint(text: String) {
+    Text(text, color = Stark.TextDim, fontSize = 12.sp)
 }
 
 /**
@@ -711,8 +995,8 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
         onDispose { controller.release() }
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp)) {
+    HudPanel(title = "VISION") {
+        Column {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

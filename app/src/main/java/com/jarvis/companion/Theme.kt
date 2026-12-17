@@ -1,88 +1,69 @@
 package com.jarvis.companion
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * 자비스 색감.
- * 차가운 회색·보라 대신 따뜻한 크림과 코랄·테라코타·앰버, 그리고 진한 커피색 글씨로.
+ * 0.4.0 자비스 색감 — 아이언맨 HUD.
+ * 깊은 밤하늘 남색 바탕 위에 아크 리액터 하늘색 빛, 포인트는 스타크 골드와 아이언맨 레드.
+ * 폰이 라이트 모드여도 늘 이 어두운 HUD로 보인다(자비스다운 고급스러움).
  */
-private val WarmCream = Color(0xFFFFF8F0)
-private val WarmIvory = Color(0xFFFDF4E7)
-private val WarmSand = Color(0xFFF6E7D2)
-private val WarmPeach = Color(0xFFFBE3D0)
-private val WarmHoney = Color(0xFFFBE7C6)
-private val Terracotta = Color(0xFFE07A5F)
-private val Amber = Color(0xFFF4A261)
-private val AmberDeep = Color(0xFFD97706)
-private val CoffeeText = Color(0xFF2C221E)
-private val CoffeeSoft = Color(0xFF6B5850)
-private val WarmOutline = Color(0xFFD8BFA5)
+object Stark {
+    val Night = Color(0xFF04070D)
+    val Deep = Color(0xFF0A111D)
+    val Panel = Color(0xFF0F1A2B)
+    val PanelHigh = Color(0xFF15243A)
+    val Line = Color(0xFF1F3550)
+    val Arc = Color(0xFF5CE1FF)
+    val ArcSoft = Color(0xFF2A9CC4)
+    val ArcCore = Color(0xFFE8FBFF)
+    val Gold = Color(0xFFE8B95A)
+    val Red = Color(0xFFD8383A)
+    val Text = Color(0xFFE7F3FF)
+    val TextDim = Color(0xFF8DA6C0)
+    val Off = Color(0xFF3A4A60)
+}
 
-private val WarmLightColors = lightColorScheme(
-    primary = Terracotta,
-    onPrimary = Color.White,
-    primaryContainer = WarmPeach,
-    onPrimaryContainer = CoffeeText,
-    secondary = Amber,
-    onSecondary = CoffeeText,
-    secondaryContainer = WarmSand,
-    onSecondaryContainer = CoffeeText,
-    tertiary = AmberDeep,
+private val StarkColors = darkColorScheme(
+    primary = Stark.Arc,
+    onPrimary = Stark.Night,
+    primaryContainer = Color(0xFF0E3B52),
+    onPrimaryContainer = Stark.ArcCore,
+    secondary = Stark.Gold,
+    onSecondary = Stark.Night,
+    secondaryContainer = Color(0xFF3A2C10),
+    onSecondaryContainer = Color(0xFFFBE7BE),
+    tertiary = Stark.Red,
     onTertiary = Color.White,
-    tertiaryContainer = WarmHoney,
-    onTertiaryContainer = CoffeeText,
-    background = WarmCream,
-    onBackground = CoffeeText,
-    surface = WarmIvory,
-    onSurface = CoffeeText,
-    surfaceVariant = WarmSand,
-    onSurfaceVariant = CoffeeSoft,
-    surfaceContainer = WarmIvory,
-    surfaceContainerHigh = WarmSand,
-    surfaceContainerLow = WarmCream,
-    outline = WarmOutline,
-    outlineVariant = Color(0xFFE9D6C0),
-    error = Color(0xFFB3261E),
-    onError = Color.White
-)
-
-private val WarmDarkColors = darkColorScheme(
-    primary = Amber,
-    onPrimary = CoffeeText,
-    primaryContainer = Color(0xFF5A3A2E),
-    onPrimaryContainer = Color(0xFFF6DCC8),
-    secondary = Terracotta,
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFF4A322A),
-    onSecondaryContainer = Color(0xFFF7DCCF),
-    tertiary = AmberDeep,
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFF4A3A18),
-    onTertiaryContainer = Color(0xFFFCE8BE),
-    background = Color(0xFF1E1714),
-    onBackground = Color(0xFFF3E3D6),
-    surface = Color(0xFF241B17),
-    onSurface = Color(0xFFF3E3D6),
-    surfaceVariant = Color(0xFF3A2C25),
-    onSurfaceVariant = Color(0xFFD9C3B3),
-    outline = Color(0xFF8A6F5E),
-    error = Color(0xFFF2B8B5),
-    onError = Color(0xFF601410)
+    tertiaryContainer = Color(0xFF4A1416),
+    onTertiaryContainer = Color(0xFFFFDAD6),
+    background = Stark.Night,
+    onBackground = Stark.Text,
+    surface = Stark.Deep,
+    onSurface = Stark.Text,
+    surfaceVariant = Stark.Panel,
+    onSurfaceVariant = Stark.TextDim,
+    surfaceContainerLowest = Stark.Night,
+    surfaceContainerLow = Stark.Deep,
+    surfaceContainer = Stark.Panel,
+    surfaceContainerHigh = Stark.PanelHigh,
+    surfaceContainerHighest = Color(0xFF1B2D47),
+    outline = Stark.Line,
+    outlineVariant = Color(0xFF172A42),
+    error = Color(0xFFFF8A80),
+    onError = Stark.Night
 )
 
 @Composable
 fun JarvisTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    @Suppress("UNUSED_PARAMETER") darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     MaterialTheme(
-        colorScheme = if (darkTheme) WarmDarkColors else WarmLightColors,
+        colorScheme = StarkColors,
         typography = Typography(),
         content = content
     )

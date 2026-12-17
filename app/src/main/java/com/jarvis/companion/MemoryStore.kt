@@ -15,7 +15,10 @@ import java.util.concurrent.Executors
  */
 object MemoryStore {
 
-    const val MAX_ENTRIES = 200
+    /** 0.4.0: 대화와 시스템 기록을 합쳐 최대 1200개. 대화는 최대 1000개, 시스템 기록은 최대 150개만 남긴다. */
+    const val MAX_ENTRIES = 1200
+    const val MAX_CONVERSATION_ENTRIES = 1000
+    const val MAX_SYSTEM_ENTRIES = 150
 
     private const val FILE_NAME = "jarvis_memory.json"
     private const val VERSION = 1

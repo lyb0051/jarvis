@@ -19,6 +19,13 @@ data class ChatTurn(
 
 object GeminiClient {
 
+    /** 대화용 기본값. 0.9는 말이 너무 튀어서(가끔 까칠하게) 0.8로 낮췄다. */
+    const val DEFAULT_TEMPERATURE = 0.8
+    const val DEFAULT_MAX_TOKENS = 300
+
+    /** 저장된 모델이 404를 내면 대신 쓰는 별칭 모델(구글이 늘 최신 flash-lite로 연결해 준다). */
+    const val FALLBACK_MODEL = "gemini-flash-lite-latest"
+
     /**
      * systemInstruction(성격 + 기억 지시)과 지난 대화(history)를 함께 보내서
      * 자비스가 이전 대화를 기억하는 것처럼 답하게 한다.
@@ -29,7 +36,9 @@ object GeminiClient {
         systemInstruction: String,
         userText: String,
         history: List<ChatTurn> = emptyList(),
-        imageJpeg: ByteArray? = null
+        imageJpeg: ByteArray? = null,
+        temperature: Double = DEFAULT_TEMPERATURE,
+        maxOutputTokens: Int = DEFAULT_MAX_TOKENS
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API 키가 비어 있습니다."))
@@ -47,7 +56,7 @@ object GeminiClient {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
 
-            val payload = buildPayload(systemInstruction, history, userText, imageJpeg)
+            val payload = buildPayload(systemInstruction, history, userText, imageJpeg, temperature, maxOutputTokens)
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload.toString())
@@ -59,6 +68,14 @@ object GeminiClient {
             val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
 
             if (code !in 200..299) {
+                if (code == 404 && model != FALLBACK_MODEL) {
+                    // 모델 이름이 바뀌었거나 닫힌 경우: 항상 살아 있는 별칭 모델로 한 번 더 시도한다.
+                    conn.disconnect()
+                    return@withContext ask(
+                        apiKey, FALLBACK_MODEL, systemInstruction, userText, history, imageJpeg,
+                        temperature, maxOutputTokens
+                    )
+                }
                 return@withContext Result.failure(RuntimeException("HTTP $code: $body"))
             }
 
@@ -95,6 +112,8 @@ object GeminiClient {
         userText: String,
         history: List<ChatTurn> = emptyList(),
         imageJpeg: ByteArray? = null,
+        temperature: Double = DEFAULT_TEMPERATURE,
+        maxOutputTokens: Int = DEFAULT_MAX_TOKENS,
         onChunk: (String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
@@ -114,7 +133,7 @@ object GeminiClient {
                 setRequestProperty("Accept", "text/event-stream")
             }
 
-            val payload = buildPayload(systemInstruction, history, userText, imageJpeg)
+            val payload = buildPayload(systemInstruction, history, userText, imageJpeg, temperature, maxOutputTokens)
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload.toString())
@@ -129,6 +148,13 @@ object GeminiClient {
                     }.orEmpty()
                 } catch (_: Exception) {
                     ""
+                }
+                if (code == 404 && model != FALLBACK_MODEL) {
+                    conn.disconnect()
+                    return@withContext askStream(
+                        apiKey, FALLBACK_MODEL, systemInstruction, userText, history, imageJpeg,
+                        temperature, maxOutputTokens, onChunk
+                    )
                 }
                 return@withContext Result.failure(RuntimeException("HTTP $code: $body"))
             }
@@ -172,7 +198,9 @@ object GeminiClient {
         systemInstruction: String,
         history: List<ChatTurn>,
         userText: String,
-        imageJpeg: ByteArray?
+        imageJpeg: ByteArray?,
+        temperature: Double,
+        maxOutputTokens: Int
     ): JSONObject {
         val contents = JSONArray()
         history.forEach { turn ->
@@ -205,11 +233,10 @@ object GeminiClient {
             put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.9)
-                    // 0.3.7: 앞선 대화 맥락·분위기를 읽고 답할 여유를 준다(140 → 300).
-                    // (말 길이는 토큰 한도가 아니라 프롬프트의 말투 규칙이 잡는다)
-                    // (gemini-3.5-flash-lite는 기본 thinking이 minimal이라 생각 설정은 보내지 않는다)
-                    .put("maxOutputTokens", 300)
+                    .put("temperature", temperature)
+                    // 말 길이는 토큰 한도가 아니라 프롬프트의 말투 규칙이 잡는다.
+                    // (flash-lite 계열은 기본 thinking이 최소라 생각 설정은 보내지 않는다)
+                    .put("maxOutputTokens", maxOutputTokens)
             )
         }
     }

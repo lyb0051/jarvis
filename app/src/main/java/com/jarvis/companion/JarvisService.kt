@@ -64,8 +64,10 @@ enum class JarvisPersonality(val label: String, val desc: String) {
  */
 enum class AmbientReaction(val label: String, val desc: String, val cooldownMs: Long) {
     OFF("끄기", "주변에 반응하지 않아요", Long.MAX_VALUE / 4),
-    NORMAL("적당히", "혼잣말이나 눈에 띄는 일이 있을 때만 가끔 한마디 (최소 3분 간격)", 180_000L),
-    ACTIVE("활발하게", "말 걸 거리가 보이면 자주 말 걸어요 (최소 1분 간격)", 60_000L)
+    // 0.4.4: 정해진 간격(타이머)으로 말 걸지 않는다. 언제 말할지는 자비스가 분위기를 보고 스스로 판단한다.
+    // 여기 숫자는 '판단을 다시 해 볼 수 있는' 최소 틈일 뿐이다(같은 소리에 연달아 반응하는 것만 막는 용도).
+    NORMAL("적당히", "눈치껏, 말 걸 만한 순간에만 가끔", 20_000L),
+    ACTIVE("활발하게", "수다스러운 친구처럼 편하게 자주", 8_000L)
 }
 
 /** 말 속도. 기본은 '빠르게'(1.28배) — 너무 빠르면 알아듣기 어려워 1.3을 넘기지 않는다. */
@@ -82,7 +84,8 @@ enum class SpeechSpeed(val label: String, val rate: Float) {
 enum class MicSensitivity(val label: String, val desc: String, val gain: Float, val gateRms: Double) {
     NEAR("가까이", "입을 폰 가까이 대고 말해요", 1.0f, 260.0),
     NORMAL("보통", "1m 정도 거리", 2.0f, 130.0),
-    FAR("멀리", "스피커폰처럼 2m 밖에서", 3.6f, 0.0)
+    // 0.4.5: 게이트 0이면 선풍기·이불 소리까지 말로 받아 적어서, 아주 작은 게이트를 둔다.
+    FAR("멀리", "스피커폰처럼 2m 밖에서 (조용한 방에선 잡음을 더 잘 주워요)", 3.6f, 70.0)
 }
 
 enum class JarvisState(val label: String) {
@@ -127,6 +130,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** 호출어 '자비스'가 확인된 턴인지. 확인 없이는 어떤 발화도 명령으로 실행하지 않는다. */
     private var wakeWordConfirmed = false
 
+    /** 호출어가 들린 그 발화가 아직 확정되지 않았는지(Vosk가 호출어를 다른 단어로 고쳐 적는 경우 대비). */
+    private var wakeUtteranceOpen = false
+
     /** 다른 앱이 마이크를 쓰는 동안 잠시 물러나 있는 상태. */
     @Volatile
     private var micYielded = false
@@ -169,6 +175,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 toneGenerator = it
             }
             gen.startTone(ToneGenerator.TONE_PROP_ACK, WAKE_TONE_MS)
+            // 이 '띵' 소리를 다른 앱 음악으로 착각해 쉬어 버리지 않게, 내 소리로 표시해 둔다.
+            lastOwnAudioEndAt = System.currentTimeMillis()
         } catch (_: Exception) {
         }
     }
@@ -180,6 +188,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         _personality.value = JarvisPrefs.getPersonality(this)
         loadPersistedMemory(this)
         LongTermMemory.init(this)
+        MomentMemory.init(this)
+        VoiceClipStore.init(this)
         createNotificationChannel()
         LibVosk.setLogLevel(LogLevel.WARNINGS)
         initTts()
@@ -286,7 +296,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * 서비스가 켜져 있고, 다른 앱이 마이크나 음악을 쓰고 있지 않고, 지금 말하는 중이 아닐 때만.
      */
     private fun announcePersonaChange(mode: JarvisPersonality) {
-        if (!_isRunning.value || !ttsReady || tts == null) return
+        if (!_isRunning.value || !canSpeak()) return
         if (micYielded || isCommandCapturing || isInPhoneCall() || isMediaPlaying()) return
         if (replyStreamActive || pendingSpeech > 0) return
         speakReply(personaTtsProfile(mode).intro)
@@ -417,6 +427,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                     val changed = _personality.value != mode || lastPersonaTtsMode != mode
                     _personality.value = mode
                     JarvisPrefs.setPersonality(this, mode)
+                    prefetchFillers()
                     // 성격이 바뀌면 그 자리에서 목소리(피치·속도·보이스)부터 바꾼다.
                     val applied = tts?.let { applyPersonaTts(it, mode) }
                     val announcedFirst = lastPersonaTtsMode == null
@@ -467,14 +478,57 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
 
         val notification = buildNotification()
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        )
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } catch (e: Exception) {
+            // 시스템이 서비스를 뒤에서 다시 살렸을 때는 안드로이드가 마이크 서비스를 못 켜게 막는다.
+            // 그럴 땐 조용히 멈추고, 앱을 한 번 열어 다시 켜 달라고 알린다.
+            _isRunning.value = false
+            _phase.value = JarvisState.IDLE
+            appendDiary("자비스를 뒤에서 다시 켜지 못했어요 — 앱을 열어 ON을 눌러 주세요 (${e.javaClass.simpleName})")
+            postProactiveNotification("자비스가 잠깐 꺼졌어. 앱 열고 다시 켜 줘.")
+            stopSelf()
+            return
+        }
 
+        // 0.4.6: 화면이 꺼져도 CPU가 잠들어 마이크 스레드가 멈추지 않게 붙잡아 둔다.
+        acquireWakeLock()
+        prefetchFillers()
+        registerMicYieldWatcher()
         initVoskAndListen()
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    /** 최근 앱 목록에서 자비스를 쓸어 내도 서비스는 계속 듣는다(알림의 '끄기'로만 멈춤). */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (_isRunning.value) appendDiary("앱 화면을 닫았어요 — 자비스는 계속 들어요")
     }
 
     private fun stopJarvis() {
@@ -486,7 +540,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacksAndMessages(null)
         reactionInFlight = false
         stopWakeWordService()
-        tts?.stop()
+        stopAllSpeech()
+        releaseWakeLock()
         appendDiary("자비스 OFF")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -537,7 +592,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return
         }
         val recognition = try {
-            Recognizer(model, SAMPLE_RATE.toFloat())
+            Recognizer(model, SAMPLE_RATE.toFloat()).also {
+                // 0.4.5: 단어별 확신도(conf)를 받아서, 선풍기·이불 소리 같은 잡음을 말로 착각한 걸 걸러 낸다.
+                try {
+                    it.setWords(true)
+                } catch (_: Exception) {
+                }
+            }
         } catch (e: Exception) {
             try {
                 record.release()
@@ -561,7 +622,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return
         }
         val agcEffect = createAgc(record)
-        val nsEffect = createNoiseSuppressor(record)
+        // 0.4.8: 차 안처럼 시끄러운 곳 대비 — '멀리'가 아니면 폰의 소음 억제를 켠다.
+        val nsEffect = createNoiseSuppressor(record, enable = sensitivity != MicSensitivity.FAR)
         val flag = java.util.concurrent.atomic.AtomicBoolean(true)
         audioRecord = record
         captureFlag = flag
@@ -619,8 +681,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         null
     }
 
-    private fun createNoiseSuppressor(record: AudioRecord): NoiseSuppressor? = try {
-        NoiseSuppressor.create(record.audioSessionId)?.also { it.enabled = false }
+    private fun createNoiseSuppressor(record: AudioRecord, enable: Boolean): NoiseSuppressor? = try {
+        NoiseSuppressor.create(record.audioSessionId)?.also { it.enabled = enable }
     } catch (_: Exception) {
         null
     }
@@ -642,6 +704,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val gain = sensitivity.gain
         val gate = sensitivity.gateRms
         var lastLevelAt = 0L
+        var quietFrames = 100
         try {
             while (running.get()) {
                 val read = record.read(samples, 0, samples.size)
@@ -670,6 +733,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 // 영영 못 알아채서, 받아쓴 글이 끝없이 이어 붙고 호출어·명령이 뒤엉켰다.
                 // 이제는 조용한 구간을 '무음(0)'으로 바꿔 그대로 넣어 준다.
                 val silent = rms < gate
+                // 범블비 모드용: 최근 소리를 링버퍼에 담고, 조용하다가 말이 시작된 지점을 표시해 둔다.
+                val quiet = rms < maxOf(gate, CLIP_VAD_RMS)
+                if (quiet) {
+                    quietFrames++
+                } else {
+                    if (quietFrames >= 6) voiceRing.utteranceStart = voiceRing.position()
+                    quietFrames = 0
+                }
+                voiceRing.write(samples, read)
                 for (i in 0 until read) {
                     val v = if (silent) 0 else samples[i].toInt()
                     bytes[i * 2] = (v and 0xFF).toByte()
@@ -733,13 +805,48 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return
         }
         val heard = heardText(json, isFinal = true)
-        if (!isCommandCapturing) {
+        lastFinalConf = averageConfidence(json)
+        if (!isCommandCapturing && isLikelyRealSpeech(heard, lastFinalConf, strict = true)) {
             rememberAmbient(heard)
             if (!containsWakeWord(heard) && heard.length >= AMBIENT_MIN_EVENT_CHARS) {
                 onAmbientEvent(TRIGGER_SOUND)
             }
         }
         checkWakeWord(json, isFinal = true)
+    }
+
+    // ---------- 0.4.5 잡음 거르기 ----------
+
+    /** 마지막 확정 결과의 평균 단어 확신도(0~1). 모르면 -1. */
+    private var lastFinalConf = -1.0
+
+    private fun averageConfidence(json: String?): Double = try {
+        val arr = JSONObject(json ?: "").optJSONArray("result")
+        if (arr == null || arr.length() == 0) {
+            -1.0
+        } else {
+            var sum = 0.0
+            for (i in 0 until arr.length()) sum += arr.optJSONObject(i)?.optDouble("conf", 1.0) ?: 1.0
+            sum / arr.length()
+        }
+    } catch (_: Exception) {
+        -1.0
+    }
+
+    /**
+     * 진짜 사람 말인지, 잡음을 말로 착각한 건지 거른다.
+     * 오프라인 인식은 조용한 방의 선풍기·이불 소리를 "이다", "다", "C", "[3]"처럼 받아 적는다.
+     * strict=true(호출어 없이 들린 말)는 더 엄격하게: 한글 4글자 이상 + 확신도 높음.
+     */
+    private fun isLikelyRealSpeech(text: String, conf: Double, strict: Boolean): Boolean {
+        val compact = text.replace(" ", "")
+        if (END_SILENCE_CLEAR_COMMAND_WORDS.contains(compact)) return true
+        val hangul = compact.count { it in '가'..'힣' }
+        if (hangul < 2) return false
+        if (NOISE_WORDS.contains(compact)) return false
+        if (strict && hangul < 4) return false
+        if (conf >= 0.0 && conf < (if (strict) 0.75 else 0.55)) return false
+        return true
     }
 
     private fun stopWakeWordService() {
@@ -760,6 +867,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun resumeWakeWordListening() {
         isCommandCapturing = false
         wakeWordConfirmed = false
+        wakeUtteranceOpen = false
         clearPendingPartialCommand()
         commandSubmittedThisTurn = false
         replyStreamActive = false
@@ -827,7 +935,18 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             // 확정 결과(isFinal)는 Vosk가 말이 끝난 뒤 1.5~2초나 늦게 준다.
             // 그래서 확정 전 조각(partial)이 말 끝 대기(적응형, 기본 0.9초) 동안 안 바뀌면 그것으로 바로 실행한다.
             if (!wakeWordConfirmed) return
-            val command = stripWakeWord(text)
+            var command = stripWakeWord(text)
+            if (wakeUtteranceOpen && !containsWakeWord(text)) {
+                // 0.4.1 버그 수정: Vosk가 처음엔 '자비스'로 들었다가 나중에 같은 말을 '젠킨스'처럼 다른 단어로
+                // 고쳐 적는 경우가 있다. 그러면 그 엉뚱한 단어가 명령으로 들어가 자비스가 이상한 대답을 했다.
+                // 호출어를 말한 그 발화 안에서는 첫 단어를 호출어로 보고 버린다.
+                val words = text.trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+                command = if (words.size <= 1) "" else words.drop(1).joinToString(" ")
+            }
+            if (isFinal) wakeUtteranceOpen = false
+            if (command.isEmpty()) return
+            // 호출어 뒤에 잡음("다", "이다")만 붙어 온 경우는 버리고 진짜 말을 계속 기다린다.
+            if (!geminiSttReady() && !isLikelyRealSpeech(command, if (isFinal) lastFinalConf else -1.0, strict = false)) return
             if (isFinal) {
                 submitCommand(command)
             } else {
@@ -841,6 +960,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             // 호출어가 없는 발화는 여기서 끝난다(응답·TTS·주변 반응 모두 하지 않음).
             // '호출어 없이 대답'을 직접 켠 경우에만 말 전체를 명령으로 본다.
             if (JarvisPrefs.isWakeWordRequired(this) || !isFinal) return
+            if (!isLikelyRealSpeech(text, lastFinalConf, strict = true)) return
             submitCommand(text, viaWakeWord = false)
             return
         }
@@ -879,6 +999,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (isCommandCapturing) return
         isCommandCapturing = true
         wakeWordConfirmed = true
+        wakeUtteranceOpen = true
+        // 0.4.8: 이 지점부터의 목소리를 Gemini에게 받아쓰게 하려고 위치를 기억한다(호출어 포함 — 받아쓸 때 뺀다).
+        wakeStartSample = voiceRing.utteranceStart.takeIf { it >= 0 && voiceRing.position() - it < SAMPLE_RATE * 6L }
+            ?: (voiceRing.position() - SAMPLE_RATE * 2L).coerceAtLeast(0L)
+        // 0.4.8 눈은 필요할 때만: 부르는 순간 카메라에게 '지금 한 장' 부탁(말하는 동안 사진이 도착).
+        VisionFrameStore.requestFresh()
         pendingPartialCommand = ""
         commandSubmittedThisTurn = false
         _phase.value = JarvisState.COMMAND_LISTENING
@@ -969,10 +1095,146 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         clearPendingPartialCommand()
         isCommandCapturing = true
         _phase.value = JarvisState.THINKING
-        handleUserUtterance(command)
+        if (viaWakeWord && geminiSttReady()) {
+            transcribeAndHandle(command) // 목소리를 먼저 잘라 간 다음
+            playFiller(command) // 맞장구로 받아쓰기·생각하는 틈을 메운다
+        } else {
+            playFiller(command)
+            handleUserUtterance(command)
+        }
+    }
+
+    // ---------- 0.4.9 맞장구: 사람은 말 끝나고 0.2초 안에 반응한다 ----------
+
+    /** 맞장구가 나가 있고 진짜 대답을 기다리는 중. 이 동안엔 듣기로 돌아가지 않는다. */
+    private var fillerHold = false
+
+    /** 이번 대답의 감정 톤(<톤:...>). */
+    private var currentReplyTone: String? = null
+
+    /** 이번 턴에 나간 맞장구(대답이 같은 말로 시작하지 않게 프롬프트에 알려 준다). */
+    private var lastFillerText: String? = null
+
+    /** 연속으로 맞장구한 횟수(연달아 세 번은 안 한다). */
+    private var fillerStreak = 0
+
+    /** 맞장구 뒤에 대답이 끝내 안 오면(오류 등) 20초 뒤 풀어 준다. */
+    private val fillerHoldTimeout = Runnable {
+        if (fillerHold) {
+            fillerHold = false
+            resumeIfSpeechDone()
+        }
+    }
+
+    private fun fillerNote(): String {
+        val f = lastFillerText ?: return ""
+        return "\n\n[방금 너는 사용자 말이 끝나자마자 '$f' 하고 짧게 먼저 반응했어. 그 말로 다시 시작하지 말고 바로 이어서 말해.]"
+    }
+
+    private fun fillerKind(text: String): String {
+        val t = text.replace(" ", "")
+        return when {
+            listOf("힘들", "피곤", "짜증", "우울", "속상", "아파", "슬퍼", "망했", "지친").any { t.contains(it) } -> "sympathy"
+            listOf("대박", "했어!", "됐어", "합격", "성공", "최고", "신나").any { t.contains(it) } -> "excited"
+            t.endsWith("?") || listOf("뭐", "어떻게", "왜", "언제", "어디", "몇", "알려", "설명", "풀어").any { t.contains(it) } -> "think"
+            else -> "ack"
+        }
+    }
+
+    private fun playFiller(userText: String) {
+        lastFillerText = null
+        if (!JarvisPrefs.isFillers(this) || !canSpeak() || !_isRunning.value) return
+        // 밸런스: 맞장구도 너무 자주 하면 오히려 기계 같다.
+        // 힘든 얘기·좋은 소식엔 자주, 질문엔 가끔, 그냥 말엔 드물게. 방금 했으면 이번엔 더 아낀다.
+        val kind = fillerKind(userText)
+        var chance = when (kind) {
+            "sympathy", "excited" -> 0.8
+            "think" -> 0.55
+            else -> 0.3
+        }
+        if (fillerStreak >= 1) chance *= 0.5
+        if (fillerStreak >= 2) chance = 0.0
+        if (Math.random() >= chance) {
+            fillerStreak = 0
+            return
+        }
+        fillerStreak++
+        val text = FillerVoices.text(_personality.value, kind)
+        val id = newUtteranceId(UTTERANCE_REPLY_PREFIX)
+        lastUtteranceId = id
+        mainHandler.removeCallbacks(commandTimeoutRunnable)
+        stopWakeWordService()
+        _phase.value = JarvisState.SPEAKING
+        fillerHold = true
+        lastFillerText = text
+        mainHandler.removeCallbacks(fillerHoldTimeout)
+        mainHandler.postDelayed(fillerHoldTimeout, 20_000L)
+        val pcm = if (useNaturalVoice()) FillerVoices.cached(this, _personality.value, kind) else null
+        val queued = if (pcm != null) {
+            tts?.stop()
+            naturalVoice().speakPcm(pcm, id, flush = true)
+            true
+        } else {
+            speakOut(text, true, id)
+        }
+        if (queued) noteSpeechQueued(text) else fillerHold = false
+    }
+
+    /** 맞장구 목소리를 성격별로 한 번만 만들어 저장해 둔다(그다음부턴 즉시 재생). */
+    private fun prefetchFillers() {
+        if (!JarvisPrefs.isNaturalVoice(this) || !JarvisPrefs.isFillers(this)) return
+        val apiKey = JarvisPrefs.getApiKey(this)
+        if (apiKey.isBlank()) return
+        val mode = _personality.value
+        val voice = naturalVoice()
+        serviceScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            FillerVoices.prefetch(this@JarvisService, mode) { text ->
+                voice.synthesizeNow(apiKey, text, NaturalVoice.styleFor(mode))
+            }
+        }
+    }
+
+    // ---------- 0.4.8 Gemini 받아쓰기 ----------
+    // 폰 안의 작은 인식기(Vosk)는 '자비스' 호출어만 듣고, 그 뒤 실제 말은 녹음해서 Gemini가 받아쓴다.
+    // 차 소음·선풍기 소리 속에서도 훨씬 정확하다(대신 받아쓰기에 1초 안팎 더 걸린다).
+
+    private var wakeStartSample = -1L
+
+    private fun geminiSttReady(): Boolean =
+        JarvisPrefs.isGeminiStt(this) && JarvisPrefs.getApiKey(this).isNotBlank()
+
+    private fun transcribeAndHandle(voskText: String) {
+        val pcm = voiceRing.snapshotFrom(wakeStartSample, maxSeconds = 15)
+        val apiKey = JarvisPrefs.getApiKey(this)
+        val model = JarvisPrefs.getModel(this)
+        serviceScope.launch {
+            val heard = if (pcm != null && pcm.size > SAMPLE_RATE / 2) {
+                GeminiClient.transcribe(apiKey, model, VoiceClipStore.wavBytes(pcm)).getOrNull()
+            } else {
+                null
+            }
+            if (!_isRunning.value) return@launch
+            val text = heard?.takeIf { it.isNotBlank() }
+                ?: voskText.takeIf { isLikelyRealSpeech(it, -1.0, strict = false) }
+            if (text == null) {
+                appendDiary("말소리를 못 알아들었어요(잡음만 들림)")
+                fillerHold = false
+                resumeIfSpeechDone()
+                if (pendingSpeech == 0) resumeWakeWordListening()
+                return@launch
+            }
+            handleUserUtterance(text)
+        }
     }
 
     private val commandTimeoutRunnable = Runnable {
+        if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING &&
+            geminiSttReady() && wakeWordConfirmed && !commandSubmittedThisTurn
+        ) {
+            // 시끄러워서 Vosk가 말 끝을 못 잡았어도, 호출어 뒤 소리를 Gemini에게 맡겨 본다.
+            submitCommand(pendingPartialCommand, viaWakeWord = true)
+            return@Runnable
+        }
         if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING) {
             isCommandCapturing = false
             wakeWordConfirmed = false
@@ -1002,8 +1264,16 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun handleUserUtterance(userText: String) {
         _phase.value = JarvisState.THINKING
-        lastUserAskedToRemember = userText.contains("기억해") || userText.contains("기억 해") ||
-            userText.contains("잊지 마")
+        if (lastProactiveAt > 0L && System.currentTimeMillis() - lastProactiveAt < 2 * 60_000L) {
+            lastProactiveAnswered = true
+        }
+        lastUserAskedToRemember = (userText.contains("기억해") || userText.contains("기억 해") ||
+            userText.contains("기억하자") || userText.contains("잊지 마") || userText.contains("저장해")) &&
+            !isSaveClipCommand(userText)
+        val userClip = captureUserClip(userText)
+        lastUserTextForClip = userText
+        // 0.4.7 친밀도: 같이 보낸 시간만큼 조금씩 가까워진다.
+        Intimacy.onUserTurn(this)?.let { up -> appendDiary("우리 사이가 '${up.label}'(으)로 가까워졌어요") }
         // 지난 대화는 이번 발화를 넣기 전에 챙긴다(같은 말이 두 번 들어가지 않도록).
         val memory = recentTurns(MEMORY_TURNS_FOR_PROMPT)
         appendDiary("나: $userText", DiaryEntry.ROLE_USER)
@@ -1028,7 +1298,37 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             mode = _personality.value,
             hasMemory = memory.isNotEmpty(),
             canSee = visionFrame != null
-        )
+        ) + fillerNote()
+
+        // 0.4.3 순간 기억: 대답과 따로, 지금이 기억할 만한 순간인지 뒤에서 판단해 사진과 함께 저장한다.
+        val explicitRemember = lastUserAskedToRemember
+        val recentContext = memory.takeLast(4).joinToString("\n") { turn ->
+            (if (turn.role == "model") "자비스: " else "사용자: ") + turn.text
+        }
+        serviceScope.launch {
+            val outcome = MomentMemory.judgeAndSave(
+                context = this@JarvisService,
+                apiKey = apiKey,
+                model = model,
+                userText = userText,
+                recentContext = recentContext,
+                frame = visionFrame,
+                force = explicitRemember
+            )
+            val saved = outcome.moment
+            if (saved != null) {
+                appendDiary("순간 기억: ${saved.note}" + (saved.place?.let { " ($it)" } ?: ""))
+                Intimacy.onShared(this@JarvisService, 3)?.let { up -> appendDiary("우리 사이가 '${up.label}'(으)로 가까워졌어요") }
+            }
+            // 범블비 모드: 다시 들으면 같이 웃을 한마디면 영빈 목소리 그대로 남겨 둔다.
+            if (outcome.funny && userClip != null && clipsEnabled()) {
+                val clip = VoiceClipStore.save(this@JarvisService, userClip, userText, auto = true)
+                if (clip != null) {
+                    appendDiary("목소리 클립 저장(자동): \"${clip.text}\"")
+                    Intimacy.onShared(this@JarvisService, 5)
+                }
+            }
+        }
 
         serviceScope.launch {
             beginStreamingReply()
@@ -1087,7 +1387,11 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         replyStreamActive = true
         replyFullText.setLength(0)
         replySentenceBuffer.setLength(0)
-        replySpeechStarted = false
+        // 0.4.9: 맞장구("응", "음~")가 먼저 나가 있으면, 대답 첫 문장이 그걸 끊지 않고 뒤에 이어 붙는다.
+        replySpeechStarted = fillerHold
+        fillerHold = false
+        mainHandler.removeCallbacks(fillerHoldTimeout)
+        currentReplyTone = null
         _phase.value = JarvisState.THINKING
     }
 
@@ -1139,11 +1443,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** 문장 하나를 TTS 큐에 넣는다. 첫 문장은 큐를 비우고 바로, 이후 문장은 뒤에 이어 붙인다. */
     private fun speakSentence(rawSentence: String) {
         if (!_isRunning.value) return
+        if (currentReplyTone == null) {
+            currentReplyTone = TONE_TAG_REGEX.find(replyFullText)?.groupValues?.get(1)
+        }
         val clean = cleanReplyText(rawSentence)
         if (clean.isBlank()) return
-        val engine = tts
-        if (!ttsReady || engine == null) return
-        val mode = if (replySpeechStarted) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
+        if (!canSpeak()) return
+        val flush = !replySpeechStarted
         if (!replySpeechStarted) {
             // 첫 문장: 자비스 목소리를 다시 주워듣지 않도록 마이크를 끄고 곧바로 말한다.
             replySpeechStarted = true
@@ -1154,16 +1460,77 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
         val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
         lastUtteranceId = utteranceId
-        val spoken = engine.speak(clean, mode, null, utteranceId)
-        if (spoken == TextToSpeech.SUCCESS) {
+        if (speakOut(clean, flush, utteranceId)) {
             noteSpeechQueued(clean)
         }
+    }
+
+    // ---------- 0.4.2 자연스러운 목소리(Gemini TTS) ----------
+
+    private var naturalVoiceInstance: NaturalVoice? = null
+
+    private fun naturalVoice(): NaturalVoice = naturalVoiceInstance ?: NaturalVoice(object : NaturalVoice.Listener {
+        override fun onStart(utteranceId: String) {
+            mainHandler.post { if (_isRunning.value) _phase.value = JarvisState.SPEAKING }
+        }
+
+        override fun onDone(utteranceId: String) {
+            mainHandler.post { onSpeechFinished(utteranceId) }
+        }
+
+        override fun onFailed(utteranceId: String, text: String) {
+            // 자연 음성을 못 만들면 그 문장만 폰 기본 목소리로 대신 말한다.
+            mainHandler.post {
+                val engine = tts
+                if (_isRunning.value && ttsReady && engine != null) {
+                    val r = engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+                    if (r != TextToSpeech.SUCCESS) onSpeechFinished(utteranceId)
+                } else {
+                    onSpeechFinished(utteranceId)
+                }
+            }
+        }
+    }).also { naturalVoiceInstance = it }
+
+    /** 지금 자연 음성(Gemini TTS)으로 말할지. 설정이 켜져 있고, 키가 있고, 한도 초과로 쉬는 중이 아닐 때. */
+    private fun useNaturalVoice(): Boolean =
+        JarvisPrefs.isNaturalVoice(this) &&
+            JarvisPrefs.getApiKey(this).isNotBlank() &&
+            naturalVoice().isAvailable()
+
+    /** 어떤 목소리로든 말할 수 있는지. */
+    private fun canSpeak(): Boolean = useNaturalVoice() || (ttsReady && tts != null)
+
+    /** 말 한 마디를 내보낸다. 자연 음성이 되면 그걸로, 안 되면 폰 기본 목소리로. 큐에 들어갔으면 true. */
+    private fun speakOut(text: String, flush: Boolean, utteranceId: String): Boolean {
+        if (useNaturalVoice()) {
+            if (flush) tts?.stop()
+            naturalVoice().speak(
+                JarvisPrefs.getApiKey(this),
+                text,
+                NaturalVoice.styleFor(_personality.value, currentReplyTone),
+                utteranceId,
+                flush
+            )
+            return true
+        }
+        val engine = tts ?: return false
+        if (!ttsReady) return false
+        if (flush) naturalVoiceInstance?.stop()
+        val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        return engine.speak(text, mode, null, utteranceId) == TextToSpeech.SUCCESS
+    }
+
+    /** 말하던 걸 모두 멈춘다(두 목소리 모두). */
+    private fun stopAllSpeech() {
+        tts?.stop()
+        naturalVoiceInstance?.stop()
     }
 
     /** 큐에 말이 남아 있는 동안은 듣기로 돌아가지 않도록 세고, 안전장치 시각을 다시 잡는다. */
     private fun noteSpeechQueued(text: String) {
         pendingSpeech++
-        speechEtaMs += 1_200L + text.length * 130L
+        speechEtaMs += 1_200L + text.length * 130L + (if (naturalVoiceInstance != null) 6_000L else 0L)
         mainHandler.removeCallbacks(speechWatchdogRunnable)
         mainHandler.postDelayed(speechWatchdogRunnable, speechEtaMs + 3_000L)
     }
@@ -1192,14 +1559,88 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun onSpeechFinished(utteranceId: String?) {
         if (pendingSpeech > 0) pendingSpeech--
         if (!_isRunning.value) return
+        if (fillerHold) return
         // 아직 답이 오는 중이거나 다음 문장이 큐에 남아 있으면 복귀하지 않는다.
         if (replyStreamActive) return
         if (pendingSpeech > 0) return
         // 마지막으로 넣은 발화가 아니면(중간 문장) 여기서 끝내지 않는다.
         if (utteranceId != lastUtteranceId) return
-        dropSpeechQueue()
-        resumeWakeWordListening()
-        noteInteraction()
+        afterSpeechResume()
+    }
+
+    // ---------- 0.4.5 범블비 모드 ----------
+
+    /** 마이크 최근 12초(메모리에만). */
+    private val voiceRing = VoiceRing()
+
+    /** 지난번 사용자 발화의 목소리(“방금 거 저장해”용). */
+    private var lastUserClip: Pair<ShortArray, String>? = null
+
+    /** 이번 턴 사용자 말(클립을 틀어 달라고 했는지 보려고). */
+    private var lastUserTextForClip = ""
+
+    /** 대답이 끝나면 틀 클립. */
+    private var pendingClip: VoiceClipStore.Clip? = null
+    private var lastClipPlayedAt = 0L
+
+    private fun clipsEnabled(): Boolean = JarvisPrefs.isVoiceClips(this)
+
+    /** 말이 다 끝났을 때: 틀 클립이 있으면 틀고, 그다음 다시 듣는다. */
+    private fun afterSpeechResume() {
+        lastOwnAudioEndAt = System.currentTimeMillis()
+        val clip = pendingClip
+        pendingClip = null
+        if (clip == null || !_isRunning.value) {
+            dropSpeechQueue()
+            resumeWakeWordListening()
+            noteInteraction()
+            return
+        }
+        lastClipPlayedAt = System.currentTimeMillis()
+        _phase.value = JarvisState.SPEAKING
+        Thread({
+            VoiceClipStore.play(clip)
+            mainHandler.post {
+                lastOwnAudioEndAt = System.currentTimeMillis()
+                dropSpeechQueue()
+                resumeWakeWordListening()
+                noteInteraction()
+            }
+        }, "jarvis-clip").start()
+    }
+
+    private fun isSaveClipCommand(text: String): Boolean {
+        val t = text.replace(" ", "")
+        return (t.contains("방금") || t.contains("아까") || t.contains("그말") || t.contains("그거")) &&
+            (t.contains("저장") || t.contains("녹음") || t.contains("남겨"))
+    }
+
+    private fun userAskedToPlayClip(text: String): Boolean {
+        val t = text.replace(" ", "")
+        return t.contains("틀어") || t.contains("들려줘") || t.contains("재생")
+    }
+
+    /** 이번 사용자 발화 처리 전에: 목소리를 잘라 두고, "방금 거 저장해"면 지난 발화를 저장한다. */
+    private fun captureUserClip(userText: String): ShortArray? {
+        if (!clipsEnabled()) return null
+        val clip = voiceRing.snapshotUtterance()
+        val previous = lastUserClip
+        lastUserClip = clip?.let { it to userText }
+        if (isSaveClipCommand(userText) && previous != null) {
+            val saved = VoiceClipStore.save(this, previous.first, previous.second, auto = false)
+            if (saved != null) appendDiary("목소리 클립 저장: \"${saved.text}\"")
+        }
+        return clip
+    }
+
+    /** 대답에 붙은 [CLIP:id]를 찾아 대답 뒤에 틀도록 예약한다(너무 자주는 안 틀게). */
+    private fun scheduleClipFrom(reply: String, userText: String) {
+        if (!clipsEnabled()) return
+        val id = CLIP_TAG_REGEX.find(reply)?.groupValues?.get(1) ?: return
+        val clip = VoiceClipStore.find(id) ?: return
+        val asked = userAskedToPlayClip(userText)
+        if (!asked && System.currentTimeMillis() - lastClipPlayedAt < CLIP_MIN_GAP_MS) return
+        pendingClip = clip
     }
 
     /** 스트리밍이 끝났을 때: 남은 마지막 문장을 이어 말하고, 전체 답은 일기에 한 번만 남긴다. */
@@ -1209,13 +1650,20 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         flushReadySentences(force = true)
         val complete = replyFullText.toString().ifBlank { fullReply }
         val clean = cleanReplyText(complete)
+        if (clean.isBlank() && PASS_TAG_REGEX.containsMatchIn(complete)) {
+            // 0.4.9 대답 안 하는 것도 대답: 맞장구만 하고(또는 조용히) 넘긴다.
+            appendDiary("(굳이 대답할 말이 아니라 들어만 줬어요)")
+            resumeIfSpeechDone()
+            return
+        }
         if (clean.isBlank()) {
             failStreamingReply(IllegalStateException("빈 응답 수신"))
             return
         }
         appendDiary("자비스: $clean", DiaryEntry.ROLE_JARVIS)
+        scheduleClipFrom(complete, lastUserTextForClip)
         updateLongTermMemory(force = lastUserAskedToRemember)
-        if (!ttsReady) {
+        if (!canSpeak()) {
             dropSpeechQueue()
             resumeWakeWordListening()
             noteInteraction()
@@ -1259,11 +1707,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** 스트리밍도 끝났고 큐도 비었으면 듣기로 돌아간다. 남은 말이 있으면 그 발화가 끝날 때까지 기다린다. */
     private fun resumeIfSpeechDone() {
         if (!_isRunning.value) return
+        if (fillerHold) return
         if (replyStreamActive) return
         if (pendingSpeech > 0) return
-        dropSpeechQueue()
-        resumeWakeWordListening()
-        noteInteraction()
+        afterSpeechResume()
     }
 
     /**
@@ -1271,7 +1718,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * 마크다운, 이모지, ㅋㅋ, (웃음) 같은 지문이 TTS에서 "별표", "웃는 얼굴"처럼 읽히지 않도록.
      */
     private fun cleanReplyText(reply: String): String {
-        var text = reply.trim()
+        var text = reply.replace(CLIP_TAG_REGEX, " ")
+            .replace(TONE_TAG_REGEX, " ")
+            .replace(PASS_TAG_REGEX, " ")
+            .trim()
 
         // 링크는 글자만 남긴다. TTS가 주소를 읽지 않도록.
         text = text.replace(MARKDOWN_LINK_REGEX, "$1")
@@ -1360,6 +1810,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             if (isPhoneInUse()) return
             val readyAt = maxOf(lastInteractionMs(), lastReactionAt) + level.cooldownMs
             if (System.currentTimeMillis() < readyAt) return
+            // 무료 사용량 보호: 한 시간에 판단은 최대 [MAX_JUDGES_PER_HOUR]번(말을 건다는 뜻이 아니라 '살펴본다'는 횟수).
+            val now = System.currentTimeMillis()
+            synchronized(judgeTimes) {
+                judgeTimes.removeAll { now - it > 3_600_000L }
+                if (judgeTimes.size >= MAX_JUDGES_PER_HOUR) return
+                judgeTimes.add(now)
+            }
         }
         reactToAmbient(kind)
     }
@@ -1423,24 +1880,41 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun updateMicYieldState() {
         if (!_isRunning.value) return
         val now = System.currentTimeMillis()
+        val mediaBusy = isOtherMediaPlaying()
         if (!micYielded) {
-            val busy = isInPhoneCall() || isGoogleHandoffActive() || isOurCaptureSilenced()
+            val busy = isInPhoneCall() || isGoogleHandoffActive() || isOurCaptureSilenced() || mediaBusy
             if (busy) {
                 micYielded = true
                 micYieldedAt = now
-                appendDiary("다른 앱이 마이크를 쓰는 중 — 잠시 양보합니다")
+                appendDiary(
+                    if (mediaBusy) "영상·음악 재생 중 — 끝날 때까지 자비스는 쉬어요"
+                    else "다른 앱이 마이크를 쓰는 중 — 잠시 양보합니다"
+                )
                 stopWakeWordService()
+                if (_phase.value == JarvisState.WAKE_LISTENING) _phase.value = JarvisState.IDLE
             }
             return
         }
-        val stillBusy = isInPhoneCall() || isGoogleHandoffActive() ||
+        val stillBusy = isInPhoneCall() || isGoogleHandoffActive() || mediaBusy ||
             (otherAppsRecording() && now - micYieldedAt < MIC_YIELD_RETRY_MS)
         if (!stillBusy) {
             micYielded = false
-            appendDiary("마이크가 비어서 다시 듣습니다")
+            appendDiary("다시 들을게요")
             if (_isRunning.value && !isCommandCapturing) startAmbientListening()
         }
     }
+
+    /** 자비스가 직접 소리를 내는 중이거나 막 끝났는지(내 목소리를 '다른 앱 영상'으로 착각하지 않게). */
+    private var lastOwnAudioEndAt = 0L
+
+    private fun isOwnAudioActive(): Boolean =
+        _phase.value == JarvisState.SPEAKING || _phase.value == JarvisState.THINKING ||
+            replyStreamActive || pendingSpeech > 0 || pendingClip != null ||
+            System.currentTimeMillis() - lastOwnAudioEndAt < 4_000L
+
+    /** 0.4.6: 유튜브·음악 같은 다른 앱 소리가 나오는 중인지(설정에서 끌 수 있음). */
+    private fun isOtherMediaPlaying(): Boolean =
+        JarvisPrefs.isPauseDuringMedia(this) && !isOwnAudioActive() && isMediaPlaying()
 
     /** 자비스가 연 녹음이 다른 앱(통화·녹음·음성 비서)에 밀려 무음 처리되는 중인지. 안드로이드 10+ */
     private fun isOurCaptureSilenced(): Boolean = try {
@@ -1529,6 +2003,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         _phase.value = JarvisState.THINKING
         val model = JarvisPrefs.getModel(this)
         val frame = VisionFrameStore.latestFrame(VISION_MAX_AGE_FOR_REACTION_MS)
+        // 0.4.8: 사진이 없으면(필요할 때만 보는 모드) 다음 판단 때 쓸 수 있게 한 장 부탁해 둔다.
+        if (frame == null) VisionFrameStore.requestFresh()
         val heard = ambientTranscript()
         val prompt = buildReactionPrompt(
             context = this,
@@ -1539,6 +2015,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         )
         val userTurn = buildString {
             append(REACTION_USER_TURN)
+            append("\n\n")
+            append(timingSense())
             append("\n\n[방금 감지된 것] ")
             append(if (kind == TRIGGER_SCENE) "보이는 화면이 눈에 띄게 바뀌었다." else "주변에서 말소리가 들렸다.")
             if (heard.isNotBlank()) {
@@ -1585,18 +2063,74 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ---------- 0.4.4 타이밍 감각: 타이머 대신 '분위기'를 자비스에게 알려 주고 스스로 판단하게 ----------
+
+    private val judgeTimes = mutableListOf<Long>()
+    private var lastProactiveAt = 0L
+    private var lastProactiveAnswered: Boolean? = null
+    private var proactiveDay = ""
+    private var proactiveCountToday = 0
+
+    /** 사람이 말 걸 타이밍을 잴 때 무의식적으로 보는 것들을 말로 풀어 준다. */
+    private fun timingSense(): String {
+        val now = System.currentTimeMillis()
+        fun ago(at: Long): String {
+            if (at <= 0L) return "오늘은 아직 없음"
+            val min = (now - at) / 60_000L
+            return when {
+                min < 1 -> "방금"
+                min < 60 -> "${min}분 전"
+                else -> "${min / 60}시간 ${min % 60}분 전"
+            }
+        }
+        val today = SimpleDateFormat("yyyyMMdd", Locale.KOREA).format(Date(now))
+        val count = if (proactiveDay == today) proactiveCountToday else 0
+        val talkLevel = JarvisPrefs.getReaction(this)
+        return buildString {
+            append("[타이밍 감각 — 사람처럼 분위기를 읽어]\n")
+            append("- 사용자랑 마지막으로 말을 주고받은 건: ").append(ago(lastInteractionMs())).append('\n')
+            append("- 네가 마지막으로 먼저 말 건 건: ").append(ago(lastProactiveAt)).append('\n')
+            append("- 오늘 네가 먼저 말 건 횟수: ").append(count).append("번\n")
+            when (lastProactiveAnswered) {
+                true -> append("- 지난번에 먼저 말 걸었을 때 사용자가 반갑게 대답했어.\n")
+                false -> append("- 지난번에 먼저 말 걸었을 때 사용자가 대답하지 않았어. 지금은 바쁘거나 혼자 있고 싶을 수 있어.\n")
+                null -> {}
+            }
+            append(
+                if (talkLevel == AmbientReaction.ACTIVE) {
+                    "- 사용자는 네가 수다스러운 친구이길 원해. 말 걸 거리가 있으면 편하게 걸어.\n"
+                } else {
+                    "- 사용자는 눈치 있는 친구를 원해. 정말 말 걸고 싶은 순간에만.\n"
+                }
+            )
+            append("정해진 규칙이나 간격은 없어. 친한 친구가 옆에 있을 때처럼 판단해: 방금 말했으면 좀 쉬고, 대답이 없었으면 여유를 주고, 대화가 즐겁게 이어지고 있으면 자연스럽게 이어 가.")
+        }
+    }
+
+    private fun noteProactiveSpoken() {
+        val now = System.currentTimeMillis()
+        val today = SimpleDateFormat("yyyyMMdd", Locale.KOREA).format(Date(now))
+        if (proactiveDay != today) {
+            proactiveDay = today
+            proactiveCountToday = 0
+        }
+        proactiveCountToday++
+        lastProactiveAt = now
+        lastProactiveAnswered = false
+    }
+
     private fun deliverReactionMessage(text: String) {
         if (!_isRunning.value) return
+        noteProactiveSpoken()
         appendDiary("자비스: $text", DiaryEntry.ROLE_JARVIS)
-        if (ttsReady && tts != null) {
+        if (canSpeak()) {
             isCommandCapturing = true
             stopWakeWordService()
             _phase.value = JarvisState.SPEAKING
             dropSpeechQueue()
             val utteranceId = newUtteranceId(UTTERANCE_PROACTIVE_PREFIX)
             lastUtteranceId = utteranceId
-            val spoken = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-            if (spoken == TextToSpeech.SUCCESS) {
+            if (speakOut(text, true, utteranceId)) {
                 noteSpeechQueued(text)
             } else {
                 resumeWakeWordListening()
@@ -1643,7 +2177,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun speakReply(text: String) {
         if (!_isRunning.value) return
-        if (!ttsReady || tts == null) {
+        fillerHold = false
+        mainHandler.removeCallbacks(fillerHoldTimeout)
+        if (!canSpeak()) {
             resumeWakeWordListening()
             return
         }
@@ -1654,8 +2190,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         dropSpeechQueue()
         val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
         lastUtteranceId = utteranceId
-        val spoken = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        if (spoken == TextToSpeech.SUCCESS) {
+        if (speakOut(text, true, utteranceId)) {
             noteSpeechQueued(text)
         } else {
             resumeWakeWordListening()
@@ -1713,6 +2248,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         tts?.stop()
         tts?.shutdown()
         tts = null
+        naturalVoiceInstance?.release()
+        naturalVoiceInstance = null
+        releaseWakeLock()
         try {
             toneGenerator?.release()
         } catch (_: Exception) {
@@ -1758,6 +2296,26 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         /** 다른 앱의 마이크 사용을 다시 확인하는 간격(콜백 대신 폴링). */
         const val MIC_YIELD_POLL_MS = 2_000L
+
+        /** 오프라인 인식이 잡음을 받아 적을 때 자주 나오는 짧은 말들. 이것만 들리면 말로 치지 않는다. */
+        private val NOISE_WORDS = setOf(
+            "이다", "다", "그", "어", "음", "네", "예", "아", "에", "이", "으", "응", "오", "저", "하", "는",
+            "을", "를", "그래", "이거", "있다", "한다", "했다", "된다", "그거", "아아", "어어", "음음", "쓰세요"
+        )
+
+        /** 주변을 살펴보고 말 걸지 판단하는 횟수의 시간당 상한(무료 사용량 보호용, 말 거는 횟수 아님). */
+        const val MAX_JUDGES_PER_HOUR = 30
+
+        /** 0.4.9: 대답 맨 앞의 감정 톤 표시, 대답하지 않고 넘기기 표시. */
+        private val TONE_TAG_REGEX = Regex("<\\s*톤\\s*:\\s*(다정|신남|걱정|차분|장난|위로)\\s*>")
+        private val PASS_TAG_REGEX = Regex("\\[\\s*PASS\\s*\\]")
+
+        /** 범블비 모드: 대답 끝의 클립 재생 표시와, 클립 사이 최소 간격(직접 부탁하면 무시). */
+        private val CLIP_TAG_REGEX = Regex("\\[\\s*CLIP\\s*:\\s*([A-Za-z0-9_]+)\\s*\\]")
+        const val CLIP_MIN_GAP_MS = 10 * 60_000L
+
+        /** 말 시작을 가르는 소리 크기(이보다 조용하면 '조용함'). */
+        const val CLIP_VAD_RMS = 300.0
 
         /** 마이크를 양보한 뒤 상대가 끝났는지 모를 때, 이 시간이 지나면 다시 잡아 본다(막히면 또 양보). */
         const val MIC_YIELD_RETRY_MS = 30_000L
@@ -1942,8 +2500,26 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 음성 인식이라 말이 조금 이상하게 받아 적혔을 수 있어. 뜻을 너그럽게 짐작해서 받아 주고, 정말 모르겠으면 "방금 잘 못 들었어, 한 번만 더 말해 줘" 하고 부드럽게 되물어.
                 """.trimIndent()
             )
+            sections.add(Intimacy.promptBlock(context))
+            sections.add(
+                """
+                [말하는 방식 — 소리 내서 대화하는 친구]
+                - 대답 맨 앞에 지금 마음에 맞는 목소리 톤을 하나 붙여: <톤:다정> <톤:신남> <톤:걱정> <톤:위로> <톤:차분> <톤:장난>. 이건 읽히지 않고 목소리 느낌만 바꿔.
+                - 대답 길이는 상대 말에 맞춰. 짧게 툭 던진 말엔 한마디로, 진지한 얘기엔 조금 더. 길게 늘어놓지 마.
+                - 굳이 대답할 필요가 없는 말이면(혼잣말, 다른 사람한테 한 말 같음, 네가 이미 맞장구로 충분히 받음) 정확히 [PASS]만 출력해. 대답 안 하고 들어 주는 것도 대답이야.
+                - 사람처럼 말해도 돼: 가끔 "음…" 하고 생각하거나, "아 아니다, 그게 아니라" 하고 고쳐 말하거나, 웃음이 나면 "하하" 정도. 다만 매번 하면 어색하니까 자연스러울 때만, 대화 몇 번에 한 번.
+                """.trimIndent()
+            )
             val facts = LongTermMemory.promptBlock()
             if (facts.isNotBlank()) sections.add(facts)
+            MomentMemory.init(context)
+            val moments = MomentMemory.promptBlock()
+            if (moments.isNotBlank()) sections.add(moments)
+            if (JarvisPrefs.isVoiceClips(context)) {
+                VoiceClipStore.init(context)
+                val clips = VoiceClipStore.promptBlock()
+                if (clips.isNotBlank()) sections.add(clips)
+            }
             if (canSee) {
                 sections.add(
                     """
@@ -2000,6 +2576,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return listOf(
                 cfg.commonRules.trim(),
                 personaGuide(cfg, mode).trim(),
+                Intimacy.promptBlock(context),
                 facts,
                 situation
             ).filter { it.isNotBlank() }.joinToString("\n\n")

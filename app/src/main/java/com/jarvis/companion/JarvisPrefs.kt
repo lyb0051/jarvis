@@ -11,7 +11,7 @@ object JarvisPrefs {
 
     /** 내장 성격 프롬프트 세트의 버전. 프롬프트 기본값을 크게 고칠 때마다 1씩 올린다. */
     private const val KEY_PERSONA_PROMPT_VERSION = "persona_prompt_version"
-    private const val PERSONA_PROMPT_VERSION = 4
+    private const val PERSONA_PROMPT_VERSION = 5
     private const val KEY_CONFIG_URL = "remote_config_url"
     private const val KEY_COMMON_RULES = "common_rules"
     private const val KEY_FRIEND_PROMPT = "friend_prompt"
@@ -24,6 +24,14 @@ object JarvisPrefs {
     private const val KEY_SPEECH_SPEED = "speech_speed"
     private const val KEY_MIC_SENSITIVITY = "mic_sensitivity"
     private const val KEY_WAKE_WORD_REQUIRED = "wake_word_required"
+    private const val KEY_NATURAL_VOICE = "natural_voice"
+    private const val KEY_VOICE_CLIPS = "voice_clips"
+    private const val KEY_PAUSE_MEDIA = "pause_during_media"
+    private const val KEY_GEMINI_STT = "gemini_stt"
+    private const val KEY_FILLERS = "fillers"
+    private const val KEY_CAMERA_MODE = "camera_mode"
+    const val CAMERA_ALWAYS = "always"
+    const val CAMERA_ON_DEMAND = "on_demand"
 
     /** 자비스가 쓰는 기본 Gemini 모델. (gemini-2.5-flash-lite는 신규 사용자에게 닫혀 404가 난다) */
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -121,6 +129,10 @@ object JarvisPrefs {
             .orEmpty()
             .trim()
 
+    /** 저장소에 있는 기본 두뇌 파일 주소. 이 파일만 고치면 앱 재설치 없이 성격이 바뀐다. */
+    const val DEFAULT_CONFIG_URL =
+        "https://raw.githubusercontent.com/lyb0051/jarvis/main/remote-brain-config.sample.json"
+
     fun saveRemoteConfig(context: Context, url: String, cfg: RemoteBrainConfig) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -205,6 +217,67 @@ object JarvisPrefs {
             .edit()
             .putBoolean(KEY_WAKE_WORD_REQUIRED, required)
             .apply()
+    }
+
+    /** 0.4.2: Gemini 자연 음성으로 말할지. 기본 켜짐. 끄면 폰 기본 목소리. */
+    fun isNaturalVoice(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NATURAL_VOICE, true)
+
+    fun setNaturalVoice(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NATURAL_VOICE, on)
+            .apply()
+    }
+
+    /** 0.4.5 범블비 모드: 영빈의 재밌는 한마디를 목소리 그대로 저장했다가 다시 틀어 주기. 기본 켜짐. */
+    fun isVoiceClips(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_CLIPS, true)
+
+    fun setVoiceClips(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VOICE_CLIPS, on)
+            .apply()
+    }
+
+    /** 0.4.6: 영상·음악 재생 중엔 자비스가 아예 쉬기(호출어도 안 들음). 기본 켜짐. */
+    fun isPauseDuringMedia(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PAUSE_MEDIA, true)
+
+    fun setPauseDuringMedia(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PAUSE_MEDIA, on)
+            .apply()
+    }
+
+    /** 0.4.9: 말 끝나자마자 짧은 맞장구("응", "음~"). 기본 켜짐. */
+    fun isFillers(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_FILLERS, true)
+
+    fun setFillers(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_FILLERS, on).apply()
+    }
+
+    /** 0.4.8: 호출어 뒤 말을 Gemini가 받아쓰기(소음에 강함). 기본 켜짐. */
+    fun isGeminiStt(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_GEMINI_STT, true)
+
+    fun setGeminiStt(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_GEMINI_STT, on).apply()
+    }
+
+    /** 0.4.8: 카메라 보는 방식. 기본은 '필요할 때만'(부를 때·일이 생길 때 한 장, 그 뒤 3분만 계속). */
+    fun getCameraMode(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_CAMERA_MODE, CAMERA_ON_DEMAND)
+            ?: CAMERA_ON_DEMAND
+
+    fun setCameraMode(context: Context, mode: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_CAMERA_MODE, mode).apply()
     }
 
     fun getLastInteractionAt(context: Context): Long =

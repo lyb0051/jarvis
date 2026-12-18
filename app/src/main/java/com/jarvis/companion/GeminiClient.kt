@@ -20,8 +20,65 @@ data class ChatTurn(
 object GeminiClient {
 
     /** 대화용 기본값. 0.9는 말이 너무 튀어서(가끔 까칠하게) 0.8로 낮췄다. */
-    const val DEFAULT_TEMPERATURE = 0.8
+    const val DEFAULT_TEMPERATURE = 0.7
     const val DEFAULT_MAX_TOKENS = 300
+
+    /**
+     * 0.4.8 목소리 받아쓰기: WAV 음성을 보내 한국어 글자로 받는다.
+     * 잡음뿐이면 빈 문자열. 호출어 '자비스'는 빼고 돌려준다.
+     */
+    suspend fun transcribe(apiKey: String, model: String, wav: ByteArray): Result<String> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("API 키가 비어 있습니다"))
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 15000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", apiKey)
+            }
+            val audioPart = JSONObject().put(
+                "inline_data",
+                JSONObject().put("mime_type", "audio/wav").put("data", Base64.encodeToString(wav, Base64.NO_WRAP))
+            )
+            val instruction = JSONObject().put(
+                "text",
+                "이 음성은 차 안이나 시끄러운 곳에서 녹음된 한국어일 수 있어. 사람이 한 말만 그대로 받아 적어. " +
+                    "맨 앞의 호출어 '자비스'(자비스야 등)는 빼. 고치거나 요약하지 말고 들린 그대로. " +
+                    "사람 말소리가 없거나 잡음뿐이면 [없음]만 출력해. 받아 적은 문장 말고 다른 말은 쓰지 마."
+            )
+            val body = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(audioPart).put(instruction))))
+                .put("generationConfig", JSONObject().put("temperature", 0.0).put("maxOutputTokens", 200))
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                if (code == 404 && model != FALLBACK_MODEL) {
+                    conn.disconnect()
+                    return@withContext transcribe(apiKey, FALLBACK_MODEL, wav)
+                }
+                return@withContext Result.failure(RuntimeException("HTTP $code"))
+            }
+            val resp = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val parts = JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                ?.optJSONObject("content")?.optJSONArray("parts")
+            val sb = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    sb.append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                }
+            }
+            val text = sb.toString().trim().trim('"', '“', '”')
+            Result.success(if (text.contains("[없음]") || text == "없음") "" else text)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     /** 저장된 모델이 404를 내면 대신 쓰는 별칭 모델(구글이 늘 최신 flash-lite로 연결해 준다). */
     const val FALLBACK_MODEL = "gemini-flash-lite-latest"

@@ -108,17 +108,30 @@ class PhoneCameraController(
         }
     }
 
+    /** 0.4.8: '필요할 때만' 모드에서 부름을 받은 뒤 이 시각까지는 계속 본다(이어지는 질문을 빠르게). */
+    @Volatile
+    private var warmUntil = 0L
+
     private fun startFrameLoop() {
         stopFrameLoop()
+        VisionFrameStore.freshRequester = {
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            handler.post {
+                warmUntil = System.currentTimeMillis() + WARM_WINDOW_MS
+                grabFrame()
+            }
+        }
         frameLoop = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
             while (true) {
-                grabFrame()
+                val always = JarvisPrefs.getCameraMode(context) == JarvisPrefs.CAMERA_ALWAYS
+                if (always || System.currentTimeMillis() < warmUntil) grabFrame()
                 delay(FRAME_INTERVAL_MS)
             }
         }
     }
 
     private fun stopFrameLoop() {
+        VisionFrameStore.freshRequester = null
         frameLoop?.cancel()
         frameLoop = null
         capturePending = false
@@ -173,6 +186,9 @@ class PhoneCameraController(
 
     companion object {
         /** 3초에 한 장. 너무 자주 찍으면 베터리가 답답하고, 너무 드문면 반응이 굼떠진다. */
-        private const val FRAME_INTERVAL_MS = 3_000L
+        private const val FRAME_INTERVAL_MS = 1_500L
+
+        /** 부른 뒤 3분은 계속 봐서 이어지는 질문엔 바로 답한다(안경이면 와이파이 유지 시간). */
+        private const val WARM_WINDOW_MS = 3 * 60_000L
     }
 }

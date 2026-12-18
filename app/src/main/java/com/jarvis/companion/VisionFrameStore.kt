@@ -71,6 +71,21 @@ object VisionFrameStore {
         latest.set(null)
     }
 
+    /**
+     * 0.4.8 눈은 필요할 때만: "지금 한 장 찍어 줘"를 카메라 쪽(폰 카메라, 나중엔 안경)에 전한다.
+     * 카메라 쪽이 [freshRequester]를 등록해 두면, 부르는 순간 바로 찍고 잠깐(몇 분) 깨어 있는다.
+     * 안경이면 이때 와이파이를 켜고 몇 분 유지하는 식으로 쓴다.
+     */
+    @Volatile
+    var freshRequester: (() -> Unit)? = null
+
+    fun requestFresh() {
+        try {
+            freshRequester?.invoke()
+        } catch (_: Exception) {
+        }
+    }
+
     /** 최근에 본 한 장. 없거나 너무 오래됐으면 null. */
     fun latestFrame(maxAgeMs: Long = MAX_AGE_MS): Frame? {
         if (!enabled) return null

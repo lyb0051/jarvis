@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +26,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,6 +82,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
@@ -103,6 +107,7 @@ class MainActivity : ComponentActivity() {
         JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(applicationContext)
         JarvisService.loadPersistedMemory(applicationContext)
         LongTermMemory.init(applicationContext)
+        MomentMemory.init(applicationContext)
         setContent {
             JarvisTheme {
                 Surface(
@@ -339,7 +344,7 @@ fun SubtitlePanel(diaryList: List<DiaryEntry>) {
 
 /** 성격 고르기: 카드 3장. 고른 카드는 금색 테두리. */
 @Composable
-fun PersonaSelector(selected: JarvisPersonality, onSelect: (JarvisPersonality) -> Unit) {
+fun PersonaSelector(selected: JarvisPersonality, refresh: Int = 0, onSelect: (JarvisPersonality) -> Unit) {
     HudPanel(title = "PERSONALITY") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             JarvisPersonality.entries.forEach { mode ->
@@ -369,6 +374,40 @@ fun PersonaSelector(selected: JarvisPersonality, onSelect: (JarvisPersonality) -
         }
         Spacer(modifier = Modifier.height(10.dp))
         Text(text = selected.desc, color = Stark.TextDim, fontSize = 13.sp)
+
+        // 0.4.7 우리 사이(친밀도)
+        val context = LocalContext.current
+        val stage = remember(refresh) { Intimacy.stage(context) }
+        val progress = remember(refresh) { Intimacy.progress(context) }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("우리 사이", color = Stark.TextDim, fontSize = 12.sp)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stage.label, color = Stark.Gold, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("${stage.level}/4", color = Stark.TextDim, fontSize = 12.sp)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Stark.Line)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(if (stage.next == null) 1f else progress)
+                    .height(6.dp)
+                    .background(Stark.Gold)
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            if (stage.next == null) "말 안 해도 통하는 사이예요" else "같이 얘기하고 추억이 쌓일수록 조금씩 가까워져요",
+            color = Stark.TextDim,
+            fontSize = 12.sp
+        )
     }
 }
 
@@ -414,6 +453,13 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            // 순간 기억에 '어디서'를 남기려고 위치 권한을 처음 한 번만 물어본다(거절해도 앱은 그대로 동작).
+            val prefs = context.getSharedPreferences("jarvis_ui", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("location_asked", false)) {
+                prefs.edit().putBoolean("location_asked", true).apply()
+                needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
             }
             val missing = needed.filter {
                 ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
@@ -507,7 +553,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
 
             SubtitlePanel(diaryList)
 
-            PersonaSelector(selected = personality) { mode ->
+            PersonaSelector(selected = personality, refresh = diaryList.size) { mode ->
                 JarvisService.setPersonality(context, mode)
                 Toast.makeText(context, "지금부터 ${mode.label} 말투로 말할게", Toast.LENGTH_SHORT).show()
             }
@@ -516,11 +562,12 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
 
             HudPanel(title = "MEMORY") {
                 val facts = LongTermMemory.facts()
+                val momentCount = MomentMemory.list().size
                 Text(
-                    text = if (facts.isEmpty()) {
-                        "대화를 몇 번 나누면 자비스가 영빈에 대해 기억할 것들을 여기 정리해요."
+                    text = if (facts.isEmpty() && momentCount == 0) {
+                        "대화하다 보면 자비스가 알아서 기억할 순간과 영빈에 대한 것들을 여기 모아요."
                     } else {
-                        "기억하고 있는 것 ${facts.size}가지 · 대화 ${diaryList.count { it.role != DiaryEntry.ROLE_SYSTEM }}줄"
+                        "기억하는 것 ${facts.size}가지 · 순간 ${momentCount}장 · 대화 ${diaryList.count { it.role != DiaryEntry.ROLE_SYSTEM }}줄"
                     },
                     color = Stark.TextDim,
                     fontSize = 13.sp
@@ -656,14 +703,21 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showRemoteDialog) {
-        var urlInput by remember { mutableStateOf(JarvisPrefs.getConfigUrl(context)) }
+        var urlInput by remember {
+            mutableStateOf(JarvisPrefs.getConfigUrl(context).ifBlank { JarvisPrefs.DEFAULT_CONFIG_URL })
+        }
         var statusMsg by remember { mutableStateOf("") }
 
         AlertDialog(
             onDismissRequest = { showRemoteDialog = false },
-            title = { Text("원격 프롬프트 JSON 동기화") },
+            title = { Text("자비스 두뇌 업데이트") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "성격·말투 설명서를 인터넷에서 새로 받아와요. 앱을 다시 설치하지 않아도 말투가 바뀌어요. 보통은 그냥 [동기화]만 누르면 돼요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Stark.TextDim
+                    )
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
@@ -706,6 +760,12 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     if (showDiaryDialog) {
         var showSystem by remember { mutableStateOf(false) }
         val facts = LongTermMemory.facts()
+        val moments = MomentMemory.list()
+        var clipsVersion by remember { mutableStateOf(0) }
+        val clips = remember(clipsVersion) {
+            VoiceClipStore.init(context)
+            VoiceClipStore.list()
+        }
         val shown = if (showSystem) diaryList else diaryList.filter { it.role != DiaryEntry.ROLE_SYSTEM }
         AlertDialog(
             onDismissRequest = { showDiaryDialog = false },
@@ -716,6 +776,71 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.height(420.dp)
                 ) {
+                    item {
+                        Text(
+                            "목소리 클립 (범블비 모드)",
+                            color = Stark.Gold,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    if (clips.isEmpty()) {
+                        item {
+                            Text(
+                                "아직 없어요. 자비스한테 웃긴 말을 하거나 \"방금 거 저장해\"라고 하면 남겨요.",
+                                color = Stark.TextDim,
+                                fontSize = 13.sp
+                            )
+                        }
+                    } else {
+                        items(clips) { c ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Stark.Deep)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(onClick = { Thread { VoiceClipStore.play(c) }.start() }) {
+                                    Text("▶", color = Stark.Arc)
+                                }
+                                Text(
+                                    text = "\"${c.text}\"",
+                                    color = Stark.Text,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    VoiceClipStore.delete(c.id)
+                                    clipsVersion++
+                                }) {
+                                    Text("지우기", color = Stark.TextDim, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Text(
+                            "기억해 둔 순간",
+                            color = Stark.Gold,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    if (moments.isEmpty()) {
+                        item {
+                            Text(
+                                "아직 없어요. 주차한 곳, 누구 만난 일, 맛집처럼 기억할 만한 순간이면 자비스가 알아서 사진과 함께 남겨요.",
+                                color = Stark.TextDim,
+                                fontSize = 13.sp
+                            )
+                        }
+                    } else {
+                        items(moments.take(60)) { m ->
+                            MomentRow(m)
+                        }
+                    }
                     item {
                         Text(
                             "기억하고 있는 것",
@@ -810,22 +935,157 @@ fun SettingsPanel(
 ) {
     val context = LocalContext.current
     HudPanel(title = "SETTINGS") {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onBattery,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.size(3.dp))
+                Text("배터리", fontSize = 13.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onApiKey,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.size(3.dp))
+                Text("API 키", fontSize = 13.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onRemote,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.size(3.dp))
+                Text("두뇌", fontSize = 13.sp, maxLines = 1)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        var naturalVoice by remember { mutableStateOf(JarvisPrefs.isNaturalVoice(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("자연스러운 목소리 (Gemini)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("사람 같은 AI 목소리로 말해요. 성격마다 목소리도 달라요. 끄면 폰 기본 목소리. 안 되면 자동으로 기본 목소리로 바뀌어요")
+            }
+            Switch(
+                checked = naturalVoice,
+                onCheckedChange = {
+                    naturalVoice = it
+                    JarvisPrefs.setNaturalVoice(context, it)
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        var geminiStt by remember { mutableStateOf(JarvisPrefs.isGeminiStt(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("정확한 받아쓰기 (Gemini)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("'자비스' 뒤에 한 말을 Gemini가 받아 적어요. 차 안처럼 시끄러워도 잘 알아들어요. 대신 대답이 1초쯤 늦어요")
+            }
+            Switch(
+                checked = geminiStt,
+                onCheckedChange = {
+                    geminiStt = it
+                    JarvisPrefs.setGeminiStt(context, it)
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        var fillers by remember { mutableStateOf(JarvisPrefs.isFillers(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("바로 맞장구", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("말이 끝나자마자 \"응\", \"음~\", \"아이고\"로 먼저 반응하고 대답을 이어요. 너무 자주 하진 않게 알아서 조절해요")
+            }
+            Switch(
+                checked = fillers,
+                onCheckedChange = {
+                    fillers = it
+                    JarvisPrefs.setFillers(context, it)
+                }
+            )
+        }
+
+        SettingTitle("카메라 보는 방식")
+        var cameraMode by remember { mutableStateOf(JarvisPrefs.getCameraMode(context)) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onBattery) {
-                Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.size(4.dp))
-                Text("배터리", fontSize = 13.sp)
+            FilterChip(
+                selected = cameraMode == JarvisPrefs.CAMERA_ON_DEMAND,
+                onClick = {
+                    cameraMode = JarvisPrefs.CAMERA_ON_DEMAND
+                    JarvisPrefs.setCameraMode(context, cameraMode)
+                },
+                label = { Text("필요할 때만") }
+            )
+            FilterChip(
+                selected = cameraMode == JarvisPrefs.CAMERA_ALWAYS,
+                onClick = {
+                    cameraMode = JarvisPrefs.CAMERA_ALWAYS
+                    JarvisPrefs.setCameraMode(context, cameraMode)
+                },
+                label = { Text("계속 보기") }
+            )
+        }
+        SettingHint(
+            if (cameraMode == JarvisPrefs.CAMERA_ON_DEMAND) {
+                "부를 때나 일이 생길 때만 한 장 보고, 그 뒤 3분은 계속 봐요. 배터리 절약(안경용 방식)"
+            } else {
+                "1.5초마다 계속 봐요. 장면이 바뀌면 먼저 말 걸기도 해요. 배터리를 더 써요"
             }
-            OutlinedButton(onClick = onApiKey) {
-                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.size(4.dp))
-                Text("API 키", fontSize = 13.sp)
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+        var pauseMedia by remember { mutableStateOf(JarvisPrefs.isPauseDuringMedia(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("영상·음악 재생 중엔 쉬기", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("유튜브나 음악이 나오는 동안은 자비스가 아예 안 들어요. 끝나면 자동으로 다시 들어요")
             }
-            OutlinedButton(onClick = onRemote) {
-                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.size(4.dp))
-                Text("두뇌", fontSize = 13.sp)
+            Switch(
+                checked = pauseMedia,
+                onCheckedChange = {
+                    pauseMedia = it
+                    JarvisPrefs.setPauseDuringMedia(context, it)
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        var voiceClips by remember { mutableStateOf(JarvisPrefs.isVoiceClips(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("범블비 모드 (목소리 클립)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("자비스한테 한 재밌는 한마디를 내 목소리 그대로 남겼다가, 분위기 좋을 때 다시 틀어 줘요. \"방금 거 저장해\"로 직접 남길 수도 있어요")
             }
+            Switch(
+                checked = voiceClips,
+                onCheckedChange = {
+                    voiceClips = it
+                    JarvisPrefs.setVoiceClips(context, it)
+                }
+            )
         }
 
         SettingTitle("말 속도")
@@ -1095,5 +1355,52 @@ private fun requestBatteryExemption(context: Context) {
         context.startActivity(intent)
     } else {
         context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
+}
+
+/** 순간 기억 한 줄: 작은 사진 + 시간·장소 + 설명. */
+@Composable
+fun MomentRow(m: MomentMemory.Moment) {
+    val thumb = remember(m.photoPath) {
+        m.photoPath?.let { path ->
+            try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    val time = remember(m.at) {
+        java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.KOREA).format(java.util.Date(m.at))
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Stark.Deep)
+            .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (thumb != null) {
+            Image(
+                bitmap = thumb,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(60.dp)
+                    .clip(RoundedCornerShape(8.dp))
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = time + (m.place?.let { " · $it" } ?: "") + if (m.auto) " · 자동" else "",
+                color = Stark.TextDim,
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+            Text(text = m.note, color = Stark.Text, fontSize = 14.sp)
+        }
     }
 }

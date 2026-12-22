@@ -3,6 +3,11 @@ name: Build Jarvis APK
 on:
   push:
     branches: [ main, master ]
+    # 피크라(pikra/) 전용 변경은 자비스 빌드/릴리스를 다시 돌리지 않는다.
+    paths-ignore:
+      - 'pikra/**'
+      - '.github/workflows/pikra.yml'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:

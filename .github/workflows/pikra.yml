@@ -1,0 +1,125 @@
+name: Build Pikra APK
+
+# 피크라(별도 앱)만 빌드해 별도 릴리스 태그(pikra-latest)에 올린다.
+# 기존 자비스 앱의 빌드(build.yml)·릴리스(latest)와는 완전히 분리되어 있다.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'pikra/**'
+      - '.github/workflows/pikra.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pikra-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Ensure Android SDK 35 components
+        run: |
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" || true
+          echo "--- platforms ---"; ls "$ANDROID_HOME/platforms" || true
+          echo "--- build-tools ---"; ls "$ANDROID_HOME/build-tools" || true
+
+      - name: Download Vosk Korean Small Model for Pikra
+        run: |
+          mkdir -p pikra/app/src/main/assets
+          curl -L -o vosk-ko.zip https://alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip
+          unzip -q vosk-ko.zip -d tmp_vosk
+          mv tmp_vosk/vosk-model-small-ko-* pikra/app/src/main/assets/model-ko
+          cat /proc/sys/kernel/random/uuid > pikra/app/src/main/assets/model-ko/uuid
+          rm -rf vosk-ko.zip tmp_vosk
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      # 자비스 앱과 같은 고정 keystore secret을 재사용해 서명한다(새 앱이라 키 자체는 무관하지만 파이프라인 재사용).
+      - name: Decode fixed signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.JARVIS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.JARVIS_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::고정 서명 keystore secret이 없어 기본 debug 서명으로 빌드합니다."
+            exit 0
+          fi
+          echo "::add-mask::${KEYSTORE_PASSWORD}"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/pikra/app/pikra-signing.jks"
+          test -s "$GITHUB_WORKSPACE/pikra/app/pikra-signing.jks"
+          {
+            echo "JARVIS_KEYSTORE_PATH=$GITHUB_WORKSPACE/pikra/app/pikra-signing.jks"
+            echo "JARVIS_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "JARVIS_KEY_ALIAS=jarvis"
+            echo "JARVIS_KEY_PASSWORD=$KEYSTORE_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Pikra Debug APK
+        working-directory: pikra
+        run: gradle assembleDebug
+
+      - name: Verify APK is signed with the fixed key
+        if: env.JARVIS_KEYSTORE_PATH != ''
+        run: |
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          echo "apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --print-certs pikra/app/build/outputs/apk/debug/app-debug.apk | tee apk-certs.txt
+          grep -q "CN=Jarvis" apk-certs.txt || { echo "::error::고정 서명 인증서(CN=Jarvis)가 아닙니다."; exit 1; }
+
+      - name: Verify package, version, and Vosk model uuid inside the APK
+        run: |
+          unzip -l pikra/app/build/outputs/apk/debug/app-debug.apk | grep "assets/model-ko/" || true
+          unzip -l pikra/app/build/outputs/apk/debug/app-debug.apk | grep -q "assets/model-ko/uuid"
+          echo "OK: assets/model-ko/uuid is present in the APK"
+          AAPT="$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)"
+          "$AAPT" dump badging pikra/app/build/outputs/apk/debug/app-debug.apk | tee badging.txt
+          grep -q "package: name='com.jarvis.pikra' versionCode='1' versionName='0.1.0'" badging.txt || { echo "::error::패키지/버전이 기대와 다릅니다(com.jarvis.pikra, 0.1.0, code 1)"; exit 1; }
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pikra-debug-apk
+          path: pikra/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Stage APK with a fixed asset name
+        if: env.JARVIS_KEYSTORE_PATH != ''
+        run: cp pikra/app/build/outputs/apk/debug/app-debug.apk pikra-debug.apk
+
+      - name: "Publish APK to GitHub Release (tag: pikra-latest)"
+        # 자비스의 latest 릴리스와 섞이지 않도록 별도 태그(pikra-latest)에, make_latest=false로 올린다.
+        if: env.JARVIS_KEYSTORE_PATH != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pikra-latest
+          name: Pikra latest build
+          prerelease: false
+          make_latest: false
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body: |
+            피크라(Pikra) v0.1.0 — '피크라' 호출어로 피클 통화 자동 시작
+            Commit: ${{ github.sha }}
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          files: pikra-debug.apk

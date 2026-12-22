@@ -545,7 +545,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                 onClick = { toggleJarvis() }
             )
             Text(
-                text = if (isRunning) "\"자비스\"라고 부르면 '띵' 하고 들어요" else "켜 두면 화면이 꺼져도 곁에 있어요",
+                text = if (isRunning) "\"자비스\" 또는 \"피크라\"라고 부르면 '띵' 하고 들어요" else "켜 두면 화면이 꺼져도 곁에 있어요",
                 color = Stark.TextDim,
                 fontSize = 13.sp,
                 textAlign = TextAlign.Center
@@ -992,7 +992,7 @@ fun SettingsPanel(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("정확한 받아쓰기 (Gemini)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                SettingHint("'자비스' 뒤에 한 말을 Gemini가 받아 적어요. 차 안처럼 시끄러워도 잘 알아들어요. 대신 대답이 1초쯤 늦어요")
+                SettingHint("'자비스'·'피크라' 뒤에 한 말을 Gemini가 받아 적어요. 차 안처럼 시끄러워도 잘 알아들어요. 대신 대답이 1초쯤 늦어요")
             }
             Switch(
                 checked = geminiStt,
@@ -1152,7 +1152,7 @@ fun SettingsPanel(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("호출어 없이 대답", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                SettingHint("기본은 꺼짐 · '자비스'라고 불러야만 대답해요")
+                SettingHint("기본은 꺼짐 · '자비스' 또는 '피크라'라고 불러야만 대답해요")
             }
             Switch(
                 checked = !wakeWordRequired,

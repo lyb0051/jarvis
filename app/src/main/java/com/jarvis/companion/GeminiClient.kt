@@ -25,7 +25,7 @@ object GeminiClient {
 
     /**
      * 0.4.8 목소리 받아쓰기: WAV 음성을 보내 한국어 글자로 받는다.
-     * 잡음뿐이면 빈 문자열. 호출어 '자비스'는 빼고 돌려준다.
+     * 잡음뿐이면 빈 문자열. 호출어 '자비스'·'피크라'는 빼고 돌려준다.
      */
     suspend fun transcribe(apiKey: String, model: String, wav: ByteArray): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("API 키가 비어 있습니다"))
@@ -47,7 +47,7 @@ object GeminiClient {
             val instruction = JSONObject().put(
                 "text",
                 "이 음성은 차 안이나 시끄러운 곳에서 녹음된 한국어일 수 있어. 사람이 한 말만 그대로 받아 적어. " +
-                    "맨 앞의 호출어 '자비스'(자비스야 등)는 빼. 고치거나 요약하지 말고 들린 그대로. " +
+                    "맨 앞의 호출어 '자비스' 또는 '피크라'(자비스야·피클아·피클라 등)는 빼. 고치거나 요약하지 말고 들린 그대로. " +
                     "사람 말소리가 없거나 잡음뿐이면 [없음]만 출력해. 받아 적은 문장 말고 다른 말은 쓰지 마."
             )
             val body = JSONObject()

@@ -90,7 +90,7 @@ enum class MicSensitivity(val label: String, val desc: String, val gain: Float, 
 
 enum class JarvisState(val label: String) {
     IDLE("대기 중"),
-    WAKE_LISTENING("듣는 중 · '자비스' 부르면 대답해요"),
+    WAKE_LISTENING("듣는 중 · '자비스' 또는 '피크라' 부르면 대답해요"),
     COMMAND_LISTENING("말씀하세요 (듣는 중...)"),
     THINKING("생각 중..."),
     SPEAKING("말하는 중...")
@@ -166,11 +166,25 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /** "자비스"를 알아들었다는 짧은 '띵'. 대답 전에 들은 걸 바로 알 수 있게. */
+    /** "자비스"·"피크라"를 알아들었다는 짧은 '띵'. 대답 전에 들은 걸 바로 알 수 있게. */
     private var toneGenerator: ToneGenerator? = null
+
+    /**
+     * 0.5.0: 첫 호출 때 ToneGenerator를 새로 만들며 초기화하느라 '띵'이 늦어지지 않게,
+     * 서비스가 시작될 때 미리 만들어 둔다.
+     */
+    private fun prewarmWakeTone() {
+        if (toneGenerator != null) return
+        try {
+            toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME)
+        } catch (_: Exception) {
+            toneGenerator = null
+        }
+    }
 
     private fun playWakeTone() {
         try {
+            prewarmWakeTone()
             val gen = toneGenerator ?: ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME).also {
                 toneGenerator = it
             }
@@ -193,6 +207,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         createNotificationChannel()
         LibVosk.setLogLevel(LogLevel.WARNINGS)
         initTts()
+        prewarmWakeTone()
         registerMicYieldWatcher()
         // 카메라가 화면이 바뀌었다고 알려 오면(=시각 사건), 그때 한 번 반응을 판단한다.
         VisionFrameStore.sceneChangeListener = {
@@ -1000,6 +1015,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         isCommandCapturing = true
         wakeWordConfirmed = true
         wakeUtteranceOpen = true
+        // 0.5.0: 호출어를 듣자마자 '띵'이 들리도록 다른 준비보다 먼저 소리를 낸다.
+        playWakeTone()
         // 0.4.8: 이 지점부터의 목소리를 Gemini에게 받아쓰게 하려고 위치를 기억한다(호출어 포함 — 받아쓸 때 뺀다).
         wakeStartSample = voiceRing.utteranceStart.takeIf { it >= 0 && voiceRing.position() - it < SAMPLE_RATE * 6L }
             ?: (voiceRing.position() - SAMPLE_RATE * 2L).coerceAtLeast(0L)
@@ -1008,7 +1025,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         pendingPartialCommand = ""
         commandSubmittedThisTurn = false
         _phase.value = JarvisState.COMMAND_LISTENING
-        playWakeTone()
         mainHandler.removeCallbacks(commandTimeoutRunnable)
         mainHandler.postDelayed(commandTimeoutRunnable, COMMAND_TIMEOUT_MS)
     }
@@ -2338,12 +2354,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         )
 
         /**
-         * 호출어로 인정하는 표현(0.4.0).
-         * Vosk 한국어 소형 모델 사전에는 '자비스'가 없어서 "자 비스", "잡이 스", "재비스"처럼
-         * 띄어 쓰거나 비슷한 소리로 받아 적는다. 예전엔 붙여 쓴 4가지만 찾아서 불러도 대답을 안 했다.
-         * 이제 글자 사이 띄어쓰기와 비슷한 소리를 모두 허용한다.
+         * 호출어로 인정하는 표현(0.4.0 '자비스' / 0.5.0 '피크라' 추가).
+         * Vosk 한국어 소형 모델 사전에는 '자비스'도 '피크라'도 없어서 "자 비스", "잡이 스", "재비스",
+         * "피 클라", "피그라", "삐크라"처럼 띄어 쓰거나 비슷한 소리로 받아 적는다.
+         * 예전엔 붙여 쓴 4가지만 찾아서 불러도 대답을 안 했다.
+         * 0.5.0: 영빈님이 새로 쓰는 호출어 '피크라'(피클아·피클라·피그라·피큐라·삐크라·비크라 등)를 허용한다.
+         * '피크' 같은 두 글자는 일상 단어(피크 등)와 겹칠 수 있어, 세 음절을 모두 요구한다.
          */
-        private val WAKE_WORD_REGEX = Regex("(자|쟈|차|재|잡|잣|짜)\\s*(비|삐|피|빗|이)\\s*(스|쓰|수|쑤|츠|즈)")
+        private val WAKE_WORD_REGEX = Regex(
+            "(?:(?:자|쟈|차|재|잡|잣|짜)\\s*(?:비|삐|피|빗|이)\\s*(?:스|쓰|수|쑤|츠|즈)" +
+                "|(?:피|비|삐|히|티)\\s*(?:크|클|그|큐|커|쿠|트|키)\\s*(?:라|아|러|나|야))"
+        )
 
         /** 호출어 바로 뒤에 붙는 부름말("자비스야", "자비스아"). */
         private val WAKE_TAIL_REGEX = Regex("^\\s*(야|아|여)(?=\\s|$)")
@@ -2437,9 +2458,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         /** 호출어. */
         const val WAKE_WORD = "자비스"
 
-        /** 호출 확인음 크기(0~100)와 길이(ms). */
-        const val WAKE_TONE_VOLUME = 70
-        const val WAKE_TONE_MS = 150
+        /**
+         * 호출 확인음 크기(0~100)와 길이(ms). 0.5.0: 블루투스 안경에서도 또렷하게 들리도록 올렸다.
+         * TONE_PROP_ACK는 1200Hz 100ms 켜짐 · 100ms 꺼짐 · 2번 반복(총 300ms)이라,
+         * 길이를 150ms로 두면 첫 삐 소리만 나다 잘린다. 두 번 다 들리게 350ms로 둔다.
+         */
+        const val WAKE_TONE_VOLUME = 100
+        const val WAKE_TONE_MS = 350
 
         /** 사건이 생겼을 때 카메라 화면을 '지금'으로 볼 수 있는 최대 나이. */
         const val VISION_MAX_AGE_FOR_REACTION_MS = 20_000L

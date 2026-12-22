@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">피크라</string>
     <string name="accessibility_label">피크라 통화 자동 시작</string>
-    <string name="accessibility_description">피클 앱의 통화 확인 창에서 &apos;통화 시작&apos; 버튼을 자동으로 눌러요. &apos;피크라&apos;라고 부르거나 앱에서 테스트로 피클 통화를 열었을 때만 동작해요.</string>
+    <string name="accessibility_description">피클 앱의 통화 확인 창에서 통화 시작 버튼을 자동으로 눌러요. 피크라라고 부르거나 앱에서 테스트로 피클 통화를 열었을 때만 동작해요.</string>
 </resources>

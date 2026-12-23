@@ -112,6 +112,14 @@ object PikraState {
     @Volatile
     var audioSourceName: String = ""
 
+    /**
+     * 최근 웨이크 시점의 잠금(키가드) 상태와 자동 해제 결과. PikraWakeActivity가 기록하고
+     * MainActivity 진단 로그 [기록]에 한 줄로 보인다.
+     * 예: "12월 24일 08:50:11 · keyguardLocked=true deviceLocked=false keyguardSecure=true autoDismiss=성공"
+     */
+    @Volatile
+    var lastKeyguardStatus: String = ""
+
     @Volatile
     private var pendingTarget: String? = null
 

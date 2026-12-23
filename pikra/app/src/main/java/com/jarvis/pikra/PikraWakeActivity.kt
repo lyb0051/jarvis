@@ -22,6 +22,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 잠금 화면·화면 꺼짐 상태에서 호출어가 들렸을 때, 화면을 켜고 잠금 화면 위에 잠깐 떠서
@@ -43,6 +46,18 @@ class PikraWakeActivity : Activity() {
     private var lockedDevice = false
     private var finishScheduled = false
     private var uiBuilt = false
+    private var pendingAutoDismiss: Runnable? = null
+    private var autoDismissTarget: String = ""
+    private var keyguardDiagPrefix: String = ""
+
+    private val autoDismissTimeout = Runnable {
+        if (isFinishing) return@Runnable
+        if (!launchedPickle && autoDismissTarget.isNotBlank()) {
+            setKeyguardDiag("타임아웃")
+            if (uiBuilt) statusView.text = "자동으로 넘기지 못했어요 — 아래 버튼으로 잠금을 풀어 주세요"
+            launchPickleCall(autoDismissTarget)
+        }
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -105,9 +120,24 @@ class PikraWakeActivity : Activity() {
         launchedAt = launchAt
         launchedPickle = false
         finishScheduled = false
+        pendingAutoDismiss?.let { handler.removeCallbacks(it) }
+        pendingAutoDismiss = null
+        handler.removeCallbacks(autoDismissTimeout)
         handler.removeCallbacks(pollRunnable)
+        autoDismissTarget = targetPackage
 
-        lockedDevice = isLockedOrScreenOff()
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val screenOn = pm?.isInteractive ?: true
+        val keyguardLocked = km?.isKeyguardLocked ?: false
+        val deviceLocked = km?.isDeviceLocked ?: false
+        val keyguardSecure = km?.isKeyguardSecure ?: false
+        lockedDevice = !screenOn || keyguardLocked
+
+        // 실기 진단용: 웨이크 시점의 키가드 상태와 자동 해제 결과를 MainActivity [기록]에 남긴다.
+        keyguardDiagPrefix = "${formatTime(System.currentTimeMillis())} · " +
+            "keyguardLocked=$keyguardLocked deviceLocked=$deviceLocked keyguardSecure=$keyguardSecure"
+
         if (lockedDevice) {
             if (!uiBuilt) {
                 setContentView(buildOverlayUi())
@@ -118,25 +148,71 @@ class PikraWakeActivity : Activity() {
             handler.post(pollRunnable)
         }
 
-        launchPickleCall(targetPackage)
-
-        if (!lockedDevice) {
-            // 잠금이 풀려 있으면 화면을 어지럽히지 않고 바로 사라진다.
-            handler.postDelayed({ finish() }, 250L)
+        if (keyguardLocked && !deviceLocked) {
+            // 보안 잠금(지문/PIN)은 풀려 있고 스와이프 화면만 남은 상태('잠금 해제 유지'·신뢰할 수 있는 기기 등).
+            // 사람이 스와이프하지 않아도 피클 화면이 뜨도록 잠금 해제를 자동으로 요청한다.
+            setKeyguardDiag("시도")
+            if (uiBuilt) statusView.text = "잠금 화면을 넘기는 중…"
+            // 화면이 꺼져 있었다면 setTurnScreenOn이 반영되고 포커스를 잡을 틈을 조금 준다.
+            val delayMs = if (screenOn) 50L else 150L
+            val autoDismiss = Runnable { startAutoDismiss(targetPackage, km) }
+            pendingAutoDismiss = autoDismiss
+            handler.postDelayed(autoDismiss, delayMs)
+        } else {
+            // 보안 잠금(PIN/지문)이 진짜 걸려 있으면 자동으로 PIN 입력창을 띄우지 않는다(카드+버튼 유지).
+            // 잠금이 없으면 기존과 같이 바로 피클 통화를 연다.
+            setKeyguardDiag("건너뜀")
+            launchPickleCall(targetPackage)
+            if (!lockedDevice) {
+                // 잠금이 풀려 있으면 화면을 어지럽히지 않고 바로 사라진다.
+                handler.postDelayed({ finish() }, 250L)
+            }
         }
     }
 
-    private fun isLockedOrScreenOff(): Boolean {
-        return try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-            val screenOff = !pm.isInteractive
-            val locked = km.isKeyguardLocked
-            screenOff || locked
+    /**
+     * 스와이프 잠금 화면(보안 잠금은 이미 해제됨)을 자동으로 넘긴다.
+     * - onDismissSucceeded: 즉시 피클 통화를 연다. finish()는 pollRunnable이 클릭 성공/타임아웃을 보고 정리한다.
+     * - onDismissError / onDismissCancelled: 기존처럼 피클 통화 열기로 폴백하고 카드(버튼)를 유지한다.
+     * - 1.8초 안에 콜백이 오지 않으면 타임아웃으로 한 번만 폴백한다.
+     */
+    private fun startAutoDismiss(targetPackage: String, km: KeyguardManager) {
+        if (isFinishing) return
+        autoDismissTarget = targetPackage
+        handler.postDelayed(autoDismissTimeout, AUTO_DISMISS_TIMEOUT_MS)
+        try {
+            km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() {
+                    handler.removeCallbacks(autoDismissTimeout)
+                    if (isFinishing) return
+                    setKeyguardDiag("성공")
+                    if (uiBuilt) statusView.text = "잠금 화면을 넘겼어요 — 피클 여는 중…"
+                    launchPickleCall(targetPackage)
+                }
+
+                override fun onDismissError() = onAutoDismissFailed("오류")
+
+                override fun onDismissCancelled() = onAutoDismissFailed("취소")
+            })
         } catch (_: Exception) {
-            false
+            onAutoDismissFailed("오류")
         }
     }
+
+    private fun onAutoDismissFailed(result: String) {
+        handler.removeCallbacks(autoDismissTimeout)
+        if (isFinishing) return
+        setKeyguardDiag(result)
+        if (uiBuilt) statusView.text = "자동으로 넘기지 못했어요 — 아래 버튼으로 잠금을 풀어 주세요"
+        launchPickleCall(autoDismissTarget)
+    }
+
+    private fun setKeyguardDiag(autoDismiss: String) {
+        PikraState.lastKeyguardStatus = "$keyguardDiagPrefix autoDismiss=$autoDismiss"
+    }
+
+    private fun formatTime(epochMs: Long): String =
+        SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date(epochMs))
 
     private fun showOverLockScreen() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -265,6 +341,7 @@ class PikraWakeActivity : Activity() {
         const val EXTRA_TARGET_PACKAGE = "target_package"
         private const val POLL_INTERVAL_MS = 300L
         private const val WAKE_ACTIVITY_MAX_MS = 15_000L
+        private const val AUTO_DISMISS_TIMEOUT_MS = 1_800L
 
         /**
          * 호출어를 들었을 때 잠금 화면·화면 꺼짐 여부에 따라 화면을 켜고 통화를 여는 진입점.

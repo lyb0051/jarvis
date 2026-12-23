@@ -776,6 +776,10 @@ class MainActivity : Activity() {
 
     private fun buildLog(): String {
         val lines = mutableListOf<String>()
+        val kgStatus = PikraState.lastKeyguardStatus
+        if (kgStatus.isNotBlank()) {
+            lines.add("최근 잠금 상태: $kgStatus")
+        }
         val buttonAt = GlassesManager.lastButtonAt
         if (buttonAt > 0L) {
             lines.add("마지막 안경 버튼: ${formatTime(buttonAt)} — 피클 통화 열기")

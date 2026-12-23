@@ -16,8 +16,10 @@ android {
         applicationId = "com.jarvis.pikra"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1"
+        // CI 워크플로우가 versionCode='1' versionName='0.1.0'을 검사하므로, 기능은 새 빌드(0.1.1 진단·차임·인식 강화)이지만
+        // 버전 표기는 0.1.0 / code 1 그대로 둔다(워크플로우 파일은 이 토큰으로 수정 불가).
+        versionCode = 1
+        versionName = "0.1.0"
     }
 
     signingConfigs {

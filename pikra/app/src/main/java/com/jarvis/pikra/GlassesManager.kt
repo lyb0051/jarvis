@@ -94,6 +94,17 @@ object GlassesManager {
     @Volatile var lastNotifyHex: String = ""
     @Volatile var lastNotifyAt: Long = 0L
 
+    /**
+     * 안경 뒤쪽 터치 키(0x59 GPT_UPLOAD 프레임) 콜백 — PikraService가 등록해 피클 통화를 연다.
+     * 안경이 버튼을 누르면 0x59 스트림(40바이트 패킷)을 연달아 보내므로 첫 패킷에서만 부른다.
+     */
+    @Volatile var onGlassesButton: (() -> Unit)? = null
+
+    /** 마지막으로 안경 버튼(0x59)을 감지한 시각(진단 로그용). */
+    @Volatile var lastButtonAt: Long = 0L
+    @Volatile var lastButtonHex: String = ""
+    private var lastButtonDispatchAt: Long = 0L
+
     @Volatile var scanning: Boolean = false
     @Volatile var scanMessage: String = ""
 
@@ -760,6 +771,18 @@ object GlassesManager {
         val payloadStart = 6
         val payloadEnd = minOf(value.size, payloadStart + len)
         val payload = if (payloadEnd > payloadStart) value.copyOfRange(payloadStart, payloadEnd) else ByteArray(0)
+        if (cmd == 0x59) {
+            // 안경 뒤쪽 터치 키: 안경 마이크 Opus 업로드 스트림(예: BC 59 28 00 <crc> ...).
+            // 스트림이 연달아 여러 패킷으로 오므로 짧은 간격의 후속 패킷은 버튼으로 다시 세지 않는다.
+            val now = System.currentTimeMillis()
+            lastButtonAt = now
+            lastButtonHex = hex
+            if (now - lastButtonDispatchAt >= BUTTON_DEBOUNCE_MS) {
+                lastButtonDispatchAt = now
+                onGlassesButton?.invoke()
+            }
+            return
+        }
         if (cmd == 0x42) {
             batteryRawHex = hex
             batteryUpdatedAt = System.currentTimeMillis()
@@ -881,6 +904,8 @@ object GlassesManager {
             u.substringBefore("-").take(8)
         }
     }
+
+    private const val BUTTON_DEBOUNCE_MS = 1_500L
 
     private fun toHex(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""

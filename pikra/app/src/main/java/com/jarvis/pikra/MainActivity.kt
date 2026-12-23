@@ -529,6 +529,10 @@ class MainActivity : Activity() {
         } else "확인 전"
         sb.appendLine("배터리: $gbatt · 원문: ${GlassesManager.batteryRawHex.ifBlank { "-" }}")
         sb.appendLine("마지막 notify: ${GlassesManager.lastNotifyHex.ifBlank { "-" }} (${GlassesManager.lastNotifyAt})")
+        val gbtnAt = GlassesManager.lastButtonAt
+        sb.appendLine(
+            "마지막 안경 버튼: " + (if (gbtnAt > 0L) "${formatTime(gbtnAt)} (0x59: ${GlassesManager.lastButtonHex.take(80)})" else "아직 없음")
+        )
         sb.appendLine("블루투스 권한: ${if (GlassesManager.hasBlePermissions(this)) "허용" else "꺼짐"}")
         return sb.toString().trimEnd()
     }
@@ -772,6 +776,10 @@ class MainActivity : Activity() {
 
     private fun buildLog(): String {
         val lines = mutableListOf<String>()
+        val buttonAt = GlassesManager.lastButtonAt
+        if (buttonAt > 0L) {
+            lines.add("마지막 안경 버튼: ${formatTime(buttonAt)} — 피클 통화 열기")
+        }
         val launchAt = PikraState.lastLaunchAt(this)
         if (launchAt > 0L) {
             val pkg = PikraState.lastLaunchPkg(this)

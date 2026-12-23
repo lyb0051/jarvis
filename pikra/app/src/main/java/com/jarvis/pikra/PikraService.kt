@@ -186,6 +186,8 @@ class PikraService : Service() {
         acquireWakeLock()
         // 안경(HeyCyan) BLE 연결을 서비스 수명 동안 유지한다(Activity를 닫아도 끊기지 않게).
         GlassesManager.onServiceStarted(this)
+        // 안경 뒤쪽 터치 키(0x59 프레임) → 호출어 없이 바로 피클 통화.
+        GlassesManager.onGlassesButton = { mainHandler.post { handleGlassesButtonPressed() } }
         if (!hasMicPermission()) {
             PikraState.setEngineStatus("마이크 권한 없음")
             PikraNotify.postAlert(this, "마이크 권한이 없어 듣지 못해요. 앱에서 마이크 권한을 허용해 주세요.")
@@ -214,8 +216,10 @@ class PikraService : Service() {
     private fun stopListening() {
         running = false
         PikraState.isListening = false
+        GlassesManager.onGlassesButton = null
         PikraState.setEngineStatus("듣기 꺼짐", force = true)
         mainHandler.removeCallbacksAndMessages(null)
+        GlassesManager.onGlassesButton = null
         stopCapture()
         destroySpeechRecognizer()
         unmuteRecognizerBeeps()
@@ -1102,6 +1106,22 @@ class PikraService : Service() {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    /**
+     * 안경 뒤쪽 터치 키가 눌렸을 때(0x59 프레임) 호출어 인식 없이 피클 통화를 연다.
+     * 통화 중·호출 직후 대기 중·쿨다운 중이면 무시하고, 0x59 스트림이 여러 패킷이어도 한 번만 발동한다.
+     */
+    private fun handleGlassesButtonPressed() {
+        if (!running) return
+        val now = System.currentTimeMillis()
+        if (now < cooldownUntil) return
+        if (now < pausedUntil) return
+        if (isInCall()) return
+        PikraState.lastMatchedText = "안경 버튼"
+        PikraState.lastMatchedAt = now
+        cooldownUntil = now + WAKE_COOLDOWN_MS
+        triggerPickleCall()
     }
 
     private fun handleHeard(text: String) {

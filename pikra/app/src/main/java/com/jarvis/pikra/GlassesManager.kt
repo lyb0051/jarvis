@@ -739,6 +739,7 @@ object GlassesManager {
                     batteryCharging = false
                     batteryRawHex = "2A19: $hex"
                     batteryUpdatedAt = System.currentTimeMillis()
+                    if (connected && subscribed) statusText = connectedStatusText()
                 }
             }
             val op = opInFlight
@@ -767,8 +768,21 @@ object GlassesManager {
                 if (percent in 0..100) {
                     batteryPercent = percent
                     batteryCharging = payload.size >= 2 && (payload[1].toInt() and 0xFF) != 0
+                    // 배터리 값이 들어오면 상태 줄의 '배터리 확인 중…'도 바로 바뀌게 한다.
+                    if (connected && subscribed) statusText = connectedStatusText()
                 }
             }
+        }
+    }
+
+    /** 연결된 상태 문구 — 배터리 %가 받아졌으면 상태 줄에도 '배터리 46%'처럼 보여 준다. */
+    private fun connectedStatusText(): String {
+        val family = familyText.ifBlank { "연결 유지" }
+        val bp = batteryPercent
+        return if (bp >= 0) {
+            "연결됨 ($family · 배터리 $bp%" + (if (batteryCharging) " 충전 중" else "") + ")"
+        } else {
+            "연결됨 ($family) · 배터리 확인 중…"
         }
     }
 

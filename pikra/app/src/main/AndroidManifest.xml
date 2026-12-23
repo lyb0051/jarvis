@@ -12,6 +12,12 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 다른 앱을 쓰거나 화면이 꺼져 있을 때도 피클 통화 화면을 바로 띄우기 위해(사용자가 허용 시) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 화면이 꺼지거나 잠겼을 때 풀스크린 인텐트로 화면을 켜고 잠금 화면 위로 통화 열기 화면을 띄우기 위해(Android 14+ 사용자 허용) -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- 음성인식 재시작 효과음 억제(스트림 잠시 음소거) -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 알림 스트림을 잠시 음소거하기 위한 방해 금지 모드 액세스(사용자가 허용 시) -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
     <!-- 스마트 안경(HeyCyan 계열) BLE 연결·유지 -->
     <uses-permission
@@ -66,6 +72,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 잠금 화면·화면 꺼짐 상태에서 화면을 켜고 잠금 화면 위에 잠깐 떠서 pickle://call을 여는 투명 액티비티 -->
+        <activity
+            android:name=".PikraWakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:taskAffinity="com.jarvis.pikra.wake"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:turnScreenOn="true" />
 
         <service
             android:name=".PikraService"

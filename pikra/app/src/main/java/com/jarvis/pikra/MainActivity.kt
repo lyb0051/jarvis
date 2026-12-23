@@ -46,9 +46,12 @@ class MainActivity : Activity() {
     private lateinit var notifView: TextView
     private lateinit var accessibilityView: TextView
     private lateinit var overlayView: TextView
+    private lateinit var fullScreenIntentView: TextView
+    private lateinit var dndAccessView: TextView
     private lateinit var batteryView: TextView
     private lateinit var logView: TextView
     private lateinit var listenButton: Button
+    private lateinit var wakeToneButton: Button
 
     // v0.1.1 실시간 진단 섹션
     private lateinit var diagStatusView: TextView
@@ -161,8 +164,19 @@ class MainActivity : Activity() {
             lp.topMargin = dp(10)
             layoutParams = lp
         }
+        wakeToneButton = Button(this).apply {
+            textSize = 13f
+            setOnClickListener { toggleWakeTone() }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(6)
+            layoutParams = lp
+        }
         card.addView(listeningView)
         card.addView(listenButton)
+        card.addView(wakeToneButton)
         root.addView(card)
 
         // 진단 카드 (0.5초마다 갱신) — 화면 캡처 한 장으로 원인을 볼 수 있게
@@ -241,6 +255,18 @@ class MainActivity : Activity() {
             openOverlaySettings()
         })
         root.addView(hint("다른 앱을 쓰거나 화면이 꺼져 있을 때도 피클 통화 화면을 바로 열어요"))
+
+        fullScreenIntentView = statusTextView()
+        root.addView(statusRow("전체 화면 알림 (잠금 화면 통화 열기)", fullScreenIntentView, "설정") {
+            openFullScreenIntentSettings()
+        })
+        root.addView(hint("화면이 꺼졌거나 잠겼을 때 화면을 켜고 피클 통화 화면을 띄우는 데 써요. '다른 앱 위에 표시'와 함께 허용해 주세요."))
+
+        dndAccessView = statusTextView()
+        root.addView(statusRow("방해 금지 모드 액세스 (알림음 끄기)", dndAccessView, "설정") {
+            openDndAccessSettings()
+        })
+        root.addView(hint("구글 음성인식이 다시 시작될 때 나는 '띠룽' 알림음을 잠깐 음소거하는 데 써요(허용 안 해도 시스템 음량은 따로 음소거를 시도해요)."))
 
         batteryView = statusTextView()
         root.addView(statusRow("배터리 최적화 예외", batteryView, "설정 열기") {
@@ -382,7 +408,7 @@ class MainActivity : Activity() {
     private fun buildDiagnosticState(): List<String> {
         val now = System.currentTimeMillis()
         val listening = PikraState.isListening
-        val rawStatus = PikraState.engineStatus
+        val rawStatus = PikraState.displayEngineStatus()
         val status = if (rawStatus.isNotBlank()) rawStatus else if (listening) "듣는 중" else "듣기 꺼짐"
         val rms = PikraState.lastRms
         val heardAt = PikraState.lastHeardAt
@@ -486,6 +512,9 @@ class MainActivity : Activity() {
             false
         }
         sb.appendLine("다른 앱 위에 표시: ${if (overlayOk) "허용" else "꺼짐"}")
+        sb.appendLine("전체 화면 알림: ${if (hasFullScreenIntentPermission()) "허용" else "꺼짐"}")
+        sb.appendLine("방해 금지 모드 액세스: ${if (hasDndAccess()) "허용" else "꺼짐"}")
+        sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(this)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (isIgnoringBatteryOptimizations()) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (HeyCyan BLE)]")
         sb.appendLine("상태: ${GlassesManager.statusText}")
@@ -607,6 +636,21 @@ class MainActivity : Activity() {
         }
         overlayView.text = if (overlayOk) "허용됨" else "꺼짐 — 권장(화면 꺼짐·다른 앱 사용 중 바로 열기)"
         overlayView.setTextColor(if (overlayOk) OK_COLOR else OFF_COLOR)
+
+        val fsiOk = hasFullScreenIntentPermission()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            fullScreenIntentView.text = if (fsiOk) "허용됨" else "꺼짐 — 잠금 화면에서 통화 화면을 띄우려면 필요"
+        } else {
+            fullScreenIntentView.text = "허용됨 (설치 시 기본)"
+        }
+        fullScreenIntentView.setTextColor(if (fsiOk) OK_COLOR else OFF_COLOR)
+
+        val dndOk = hasDndAccess()
+        dndAccessView.text = if (dndOk) "허용됨" else "꺼짐 — 선택(알림음까지 조용히)"
+        dndAccessView.setTextColor(if (dndOk) OK_COLOR else OFF_COLOR)
+
+        val wakeToneOn = PikraState.isWakeToneEnabled(this)
+        wakeToneButton.text = if (wakeToneOn) "호출 확인음(띵): 켜짐 — 누르면 끄기" else "호출 확인음(띵): 꺼짐 — 누르면 켜기"
 
         val batteryOk = isIgnoringBatteryOptimizations()
         batteryView.text = if (batteryOk) "예외 적용됨" else "꺼짐 — 예외 권장"
@@ -819,6 +863,51 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun hasFullScreenIntentPermission(): Boolean = PikraNotify.canUseFullScreenIntent(this)
+
+    private fun hasDndAccess(): Boolean = try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        nm.isNotificationPolicyAccessGranted
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun openFullScreenIntentSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } else {
+                openNotificationSettings()
+            }
+        } catch (_: Exception) {
+            openNotificationSettings()
+        }
+    }
+
+    private fun openDndAccessSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        } catch (_: Exception) {
+            openNotificationSettings()
+        }
+    }
+
+    private fun toggleWakeTone() {
+        val next = !PikraState.isWakeToneEnabled(this)
+        PikraState.setWakeToneEnabled(this, next)
+        Toast.makeText(
+            this,
+            if (next) "호출 확인음(띵)을 켰어요" else "호출 확인음(띵)을 껐어요",
+            Toast.LENGTH_SHORT
+        ).show()
+        refresh()
     }
 
     private fun requestBatteryExemption() {

@@ -2,6 +2,7 @@ package com.jarvis.pikra
 
 import android.Manifest
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -23,6 +24,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.speech.RecognitionListener
+import android.telecom.TelecomManager
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
@@ -57,6 +59,9 @@ class PikraService : Service() {
     @Volatile
     private var speechSessionActive = false
 
+    /** 이번 인식 세션이 시작된 시각 — 세션이 너무 짧게 반복되는지 판단하는 데 쓴다. */
+    private var speechSessionStartedAt: Long = 0L
+
     private var speechRecognizer: SpeechRecognizer? = null
 
     private var lastSpeechRmsPostedAt = 0L
@@ -69,6 +74,23 @@ class PikraService : Service() {
     @Volatile
     private var keepStatusOnDestroy = false
 
+    /** 직전 인식 시도가 오류 문구를 띄운 상태인지 — 재시도할 때마다 '듣는 중'과 오류 문구가 번갈아 나오지 않게. */
+    @Volatile
+    private var speechErrorStatusShown = false
+
+    /** 같은 종류의 인식 오류가 연달아 난 횟수 — 한두 번은 상태를 바꾸지 않고, 반복될 때만 문구로 알린다. */
+    private var consecutiveSpeechErrors = 0
+
+    /** 음성인식 재시작 때 삼성 One UI가 내는 '띠룽' 시스템음 억제용 — 우리가 직접 음소거한 스트림만 기억해 원복한다. */
+    private var mutedSystemByUs = false
+    private var mutedNotificationByUs = false
+    private var mutedMusicByUs = false
+    private val unmuteBeepRunnable = Runnable { unmuteRecognizerBeeps() }
+
+    /** 호출 확인음(띵)을 재생한 뒤 잠시 이 시간까지는 STREAM_MUSIC을 음소거하지 않는다(차임을 자르지 않게). */
+    @Volatile
+    private var wakeToneGuardUntil = 0L
+
     /** 통화 종료·호출 후 대기·오류 재시도에 공용으로 쓰는 '다시 듣기' 러너블(메인 스레드에서만 post/remove). */
     private val resumeRunnable = Runnable { if (running) resumeCapture() }
 
@@ -78,7 +100,7 @@ class PikraService : Service() {
         val idle = System.currentTimeMillis() - lastSpeechCallbackAt
         if (idle >= SPEECH_SESSION_TIMEOUT_MS) {
             if (System.currentTimeMillis() < pausedUntil) return@Runnable
-            PikraState.engineStatus = "음성인식 응답 없음 — 다시 시작"
+            // 상태 문구는 바꾸지 않는다(깜빡임 방지) — 조용히 인식기만 다시 만든다.
             destroySpeechRecognizer()
             scheduleResume(SPEECH_RESTART_DELAY_MS)
         } else {
@@ -145,7 +167,7 @@ class PikraService : Service() {
         running = true
         keepStatusOnDestroy = false
         PikraState.isListening = true
-        PikraState.engineStatus = "서비스 시작 중…"
+        PikraState.setEngineStatus("서비스 시작 중…")
         try {
             ServiceCompat.startForeground(
                 this,
@@ -156,7 +178,7 @@ class PikraService : Service() {
         } catch (e: Exception) {
             running = false
             PikraState.isListening = false
-            PikraState.engineStatus = "서비스 시작 실패: ${e.javaClass.simpleName}"
+            PikraState.setEngineStatus("서비스 시작 실패: ${e.javaClass.simpleName}", force = true)
             PikraNotify.postAlert(this, "피크라를 다시 켜지 못했어요 — 앱을 열어 '듣기 시작'을 눌러 주세요")
             stopSelf()
             return
@@ -165,7 +187,7 @@ class PikraService : Service() {
         // 안경(HeyCyan) BLE 연결을 서비스 수명 동안 유지한다(Activity를 닫아도 끊기지 않게).
         GlassesManager.onServiceStarted(this)
         if (!hasMicPermission()) {
-            PikraState.engineStatus = "마이크 권한 없음"
+            PikraState.setEngineStatus("마이크 권한 없음")
             PikraNotify.postAlert(this, "마이크 권한이 없어 듣지 못해요. 앱에서 마이크 권한을 허용해 주세요.")
             return
         }
@@ -174,7 +196,7 @@ class PikraService : Service() {
             PikraState.engineName = ENGINE_NAME_GOOGLE
             PikraState.rmsIsDb = true
             PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
-            PikraState.engineStatus = "구글 음성인식 시작 중…"
+            PikraState.setEngineStatus("구글 음성인식 시작 중…")
             startSpeechRecognition()
         } else {
             PikraState.engineName = ENGINE_NAME_VOSK
@@ -192,10 +214,11 @@ class PikraService : Service() {
     private fun stopListening() {
         running = false
         PikraState.isListening = false
-        PikraState.engineStatus = "듣기 꺼짐"
+        PikraState.setEngineStatus("듣기 꺼짐", force = true)
         mainHandler.removeCallbacksAndMessages(null)
         stopCapture()
         destroySpeechRecognizer()
+        unmuteRecognizerBeeps()
         GlassesManager.onServiceStopped()
         releaseWakeLock()
         try {
@@ -221,7 +244,7 @@ class PikraService : Service() {
         PikraNotify.postAlert(this, "피크라 듣기가 멈췄어요 — $message")
         keepStatusOnDestroy = true
         stopListening()
-        PikraState.engineStatus = message
+        PikraState.setEngineStatus(message, force = true)
     }
 
     // ------------------------------------------------------------------
@@ -246,7 +269,7 @@ class PikraService : Service() {
             speechRecognizer = recognizer
             recognizer
         } catch (e: Exception) {
-            PikraState.engineStatus = "음성인식기 생성 실패: ${e.javaClass.simpleName}"
+            PikraState.setEngineStatus("음성인식기 생성 실패: ${e.javaClass.simpleName}")
             speechRecognizer = null
             null
         }
@@ -281,21 +304,37 @@ class PikraService : Service() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, SPEECH_MAX_RESULTS)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // 한 번의 인식 세션이 침묵 때문에 너무 빨리(≈5초) 끝나 '띠룽' 소리·재시작이 반복되지 않게
+            // 침묵·최소 길이 값을 넉넉하게 준다(값을 실제로 따르는지는 인식 서비스 구현에 따라 다르다).
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                SPEECH_MIN_LENGTH_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                SPEECH_COMPLETE_SILENCE_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                SPEECH_POSSIBLY_COMPLETE_SILENCE_MS
+            )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                // Android 13+: '피크라'·'피클' 쪽으로 인식 결과를 살짝 편향시킨다.
+                // Android 13+: '피크라'·'비크라'·'비켜라' 쪽으로 인식 결과를 편향시킨다.
                 putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, BIASING_STRINGS)
             }
         }
 
     private fun startSpeechRecognition() {
         if (!running || !useGoogleEngine) return
+        PikraState.applyPendingEngineStatus()
         if (!hasMicPermission()) {
-            PikraState.engineStatus = "마이크 권한 없음"
+            PikraState.setEngineStatus("마이크 권한 없음", force = true)
             return
         }
         if (isInCall()) {
             inCallSinceLaunch = true
-            PikraState.engineStatus = "통화 중이라 잠시 대기 (구글 음성인식)"
+            PikraState.setEngineStatus(STATUS_IN_CALL)
+            unmuteRecognizerBeeps()
             scheduleResume(1_000L)
             return
         }
@@ -306,12 +345,13 @@ class PikraService : Service() {
         }
         val now = System.currentTimeMillis()
         if (now < pausedUntil) {
-            PikraState.engineStatus = "호출 후 대기 중 (${(pausedUntil - now + 999) / 1000}초 남음)"
+            // 호출 직후 잠시 대기 — 남은 초를 매초 바꿔 쓰지 않고 문구를 그대로 유지한다.
+            PikraState.setEngineStatus(STATUS_OPENING_CALL)
             scheduleResume(1_000L)
             return
         }
         if (speechSessionActive) {
-            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+            if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
             return
         }
         PikraState.engineName = ENGINE_NAME_GOOGLE
@@ -319,20 +359,25 @@ class PikraService : Service() {
         PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
         val recognizer = ensureSpeechRecognizer()
         if (recognizer == null) {
-            PikraState.engineStatus = "음성인식기를 만들지 못했어요 — 다시 시도"
+            speechErrorStatusShown = true
+            PikraState.setEngineStatus("음성인식기를 만들지 못했어요 — 다시 시도 중")
             scheduleResume(2_000L)
             return
         }
         speechSessionActive = true
-        lastSpeechCallbackAt = System.currentTimeMillis()
-        PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+        speechSessionStartedAt = System.currentTimeMillis()
+        lastSpeechCallbackAt = speechSessionStartedAt
+        if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
         try {
+            holdBeepMuted(BEEP_MUTE_START_WINDOW_MS)
             recognizer.startListening(buildSpeechIntent())
             mainHandler.removeCallbacks(speechWatchdog)
             mainHandler.postDelayed(speechWatchdog, SPEECH_SESSION_TIMEOUT_MS)
         } catch (e: Exception) {
             speechSessionActive = false
-            PikraState.engineStatus = "음성인식 시작 실패: ${e.javaClass.simpleName} — 다시 시도"
+            speechErrorStatusShown = true
+            unmuteRecognizerBeeps()
+            PikraState.setEngineStatus("음성인식 시작 실패 — 다시 시도 중")
             destroySpeechRecognizer()
             scheduleResume(2_000L)
         }
@@ -342,13 +387,17 @@ class PikraService : Service() {
         override fun onReadyForSpeech(params: Bundle?) {
             if (!running || !speechSessionActive) return
             lastSpeechCallbackAt = System.currentTimeMillis()
-            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+            speechErrorStatusShown = false
+            consecutiveSpeechErrors = 0
+            PikraState.setEngineStatus(STATUS_LISTENING)
+            // 인식 시작 비프가 울린 뒤 잠시 후 음소거를 푼다.
+            scheduleBeepUnmute(BEEP_MUTE_AFTER_READY_MS)
         }
 
         override fun onBeginningOfSpeech() {
             if (!running || !speechSessionActive) return
             lastSpeechCallbackAt = System.currentTimeMillis()
-            PikraState.engineStatus = "듣는 중 (말 듣는 중…)"
+            // 상태 문구는 바꾸지 않는다(말 듣는 중/인식 중 같은 표현이 깜빡이지 않게).
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -367,7 +416,6 @@ class PikraService : Service() {
         override fun onEndOfSpeech() {
             if (!running || !speechSessionActive) return
             lastSpeechCallbackAt = System.currentTimeMillis()
-            PikraState.engineStatus = "인식 중… (구글 음성인식)"
         }
 
         override fun onError(error: Int) {
@@ -384,9 +432,15 @@ class PikraService : Service() {
             speechSessionActive = false
             mainHandler.removeCallbacks(speechWatchdog)
             val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            if (!candidates.isNullOrEmpty()) {
+                // 실제로 말을 들은 세션 — 정상 흐름이므로 오류 카운터를 초기화한다.
+                consecutiveSpeechErrors = 0
+                speechErrorStatusShown = false
+            }
             handleSpeechCandidates(candidates, isFinal = true)
-            if (System.currentTimeMillis() < pausedUntil) return // 호출 감지 → triggerPickleCall이 재시작을 예약함
-            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+            if (System.currentTimeMillis() < pausedUntil) return // 호출 감지 → triggerPickleCall이 재시작을 예약하고 차임을 냄
+            holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
+            PikraState.setEngineStatus(STATUS_LISTENING)
             scheduleResume(SPEECH_RESTART_DELAY_MS)
         }
 
@@ -394,6 +448,10 @@ class PikraService : Service() {
             if (!running || !speechSessionActive) return
             lastSpeechCallbackAt = System.currentTimeMillis()
             val candidates = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            if (!candidates.isNullOrEmpty()) {
+                speechErrorStatusShown = false
+                consecutiveSpeechErrors = 0
+            }
             handleSpeechCandidates(candidates, isFinal = false)
         }
 
@@ -419,41 +477,171 @@ class PikraService : Service() {
 
     private fun handleSpeechError(error: Int) {
         when (error) {
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                unmuteRecognizerBeeps()
                 stopWithError("마이크 권한이 없어 인식할 수 없어요 (ERROR_INSUFFICIENT_PERMISSIONS)")
-            SpeechRecognizer.ERROR_CLIENT ->
+            }
+            SpeechRecognizer.ERROR_CLIENT -> {
+                unmuteRecognizerBeeps()
                 stopWithError("음성인식 연결 오류 (ERROR_CLIENT) — 앱에서 '듣기 시작'을 다시 눌러 주세요")
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                PikraState.engineStatus = "인식기가 바빠요 — 잠시 후 다시 시작"
-                destroySpeechRecognizer()
-                scheduleResume(SPEECH_BUSY_DELAY_MS)
+            }
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                unmuteRecognizerBeeps()
+                stopWithError("한국어 음성인식(ko-KR)을 쓸 수 없어요 (${speechErrorName(error)})")
             }
             SpeechRecognizer.ERROR_NO_MATCH,
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                PikraState.engineStatus = "듣는 중 (구글 음성인식 · 다시 듣는 중)"
-                scheduleResume(SPEECH_RESTART_DELAY_MS)
+                // 침묵이라 결과가 없었을 뿐이다 — 상태 문구는 "듣는 중" 그대로 두고 조용히 다시 시작한다.
+                // 아주 짧은 빈 세션이 연달아 반복될 때만 재시작 간격을 조금씩 늘린다(백오프).
+                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
+                val sessionMs = System.currentTimeMillis() - speechSessionStartedAt
+                if (sessionMs >= SPEECH_HEALTHY_SESSION_MS) {
+                    consecutiveSpeechErrors = 0
+                } else {
+                    consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
+                }
+                scheduleResume(restartDelayWithBackoff())
             }
-            SpeechRecognizer.ERROR_AUDIO -> {
-                PikraState.engineStatus = "마이크 오류 (ERROR_AUDIO) — 다시 시도"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                // 상태 문구는 그대로 둔다. 인식기만 새로 만들고 잠시 뒤 다시 시작.
+                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 destroySpeechRecognizer()
-                scheduleResume(1_500L)
+                scheduleResume(SPEECH_BUSY_DELAY_MS)
             }
             SpeechRecognizer.ERROR_NETWORK,
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
             SpeechRecognizer.ERROR_SERVER,
             SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
             SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> {
-                PikraState.engineStatus =
-                    "네트워크 오류 (${speechErrorName(error)}) — ${SPEECH_NETWORK_RETRY_MS / 1000}초 뒤 재시도"
+                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
+                consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
+                if (consecutiveSpeechErrors >= 2) {
+                    // 같은 오류가 되풀이될 때만 문구를 바꾼다(한 번은 조용히 다시 시도).
+                    speechErrorStatusShown = true
+                    PikraState.setEngineStatus("네트워크 오류 — 인터넷 연결 확인 중 (재시도)")
+                }
                 scheduleResume(SPEECH_NETWORK_RETRY_MS)
             }
-            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-                stopWithError("한국어 음성인식(ko-KR)을 쓸 수 없어요 (${speechErrorName(error)})")
-            else -> {
-                PikraState.engineStatus = "음성인식 오류 ${speechErrorName(error)} — 다시 시도"
+            SpeechRecognizer.ERROR_AUDIO -> {
+                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
+                consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
+                if (consecutiveSpeechErrors >= 2) {
+                    speechErrorStatusShown = true
+                    PikraState.setEngineStatus("마이크 오류 — 다시 시도 중")
+                }
+                destroySpeechRecognizer()
                 scheduleResume(1_500L)
             }
+            else -> {
+                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
+                consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
+                if (consecutiveSpeechErrors >= 3) {
+                    speechErrorStatusShown = true
+                    PikraState.setEngineStatus("음성인식 오류 — 다시 시도 중")
+                }
+                scheduleResume(1_500L)
+            }
+        }
+    }
+
+    /** 짧은 빈 세션이 연달아 끝났을 때만 재시작 간격을 늘린다(0.3 → 0.6 → 1.2 → 2.0초). */
+    private fun restartDelayWithBackoff(): Long {
+        var delay = SPEECH_RESTART_DELAY_MS
+        repeat(consecutiveSpeechErrors.coerceIn(0, MAX_SPEECH_BACKOFF_STEPS)) {
+            delay *= 2
+        }
+        return delay.coerceAtMost(SPEECH_RESTART_MAX_DELAY_MS)
+    }
+
+    // ------------------------------------------------------------------
+    // '띠룽' 시스템 효과음 억제
+    // ------------------------------------------------------------------
+
+    /**
+     * 음성인식 시작·종료 순간에 삼성 One UI 등이 내는 '띠룽' 효과음을 줄이기 위해 잠시 스트림을 음소거한다.
+     * STREAM_SYSTEM·STREAM_NOTIFICATION(방해 금지 모드 액세스가 허용됐을 때)을 먼저 음소거하고,
+     * 짧은 재시작 창에 한해 STREAM_MUSIC도 잠시 음소거한다(호출 차임 직후·통화 중에는 건드리지 않는다).
+     * 원래 이미 음소거였던 스트림은 건드리지 않고, 우리가 음소거한 스트림만 [unmuteRecognizerBeeps]로 되돌린다.
+     * [windowMs]가 지나면 자동으로 원복되므로 어떤 경로로 끝나도 계속 음소거된 채 남지 않는다.
+     */
+    private fun holdBeepMuted(windowMs: Long) {
+        muteBeepStreams()
+        mainHandler.removeCallbacks(unmuteBeepRunnable)
+        mainHandler.postDelayed(unmuteBeepRunnable, windowMs)
+    }
+
+    private fun scheduleBeepUnmute(delayMs: Long) {
+        mainHandler.removeCallbacks(unmuteBeepRunnable)
+        mainHandler.postDelayed(unmuteBeepRunnable, delayMs)
+    }
+
+    private fun muteBeepStreams() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            mutedSystemByUs = muteStreamIfNeeded(am, AudioManager.STREAM_SYSTEM, mutedSystemByUs)
+            val policyOk = try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                    .isNotificationPolicyAccessGranted()
+            } catch (_: Exception) {
+                false
+            }
+            if (policyOk) {
+                mutedNotificationByUs =
+                    muteStreamIfNeeded(am, AudioManager.STREAM_NOTIFICATION, mutedNotificationByUs)
+            }
+            // STREAM_MUSIC: 호출 차임(띵) 재생 직후이거나 통화 중이면 건드리지 않는다.
+            val musicAllowed = System.currentTimeMillis() >= wakeToneGuardUntil && !isInCall()
+            if (musicAllowed) {
+                mutedMusicByUs = muteStreamIfNeeded(am, AudioManager.STREAM_MUSIC, mutedMusicByUs)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun muteStreamIfNeeded(am: AudioManager, stream: Int, alreadyMutedByUs: Boolean): Boolean {
+        if (alreadyMutedByUs) return true
+        return try {
+            @Suppress("DEPRECATION")
+            if (am.isStreamMute(stream)) return false // 원래 음소거 상태 → 건드리지 않는다
+            am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+            @Suppress("DEPRECATION")
+            return am.isStreamMute(stream)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 우리가 음소거한 스트림만 원래대로 되돌린다. 원래 음소거였던 스트림은 그대로 둔다. */
+    private fun unmuteRecognizerBeeps() {
+        mainHandler.removeCallbacks(unmuteBeepRunnable)
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (mutedSystemByUs) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedSystemByUs = false
+            }
+            if (mutedNotificationByUs) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedNotificationByUs = false
+            }
+            if (mutedMusicByUs) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedMusicByUs = false
+            }
+        } catch (_: Exception) {
+            mutedSystemByUs = false
+            mutedNotificationByUs = false
+            mutedMusicByUs = false
         }
     }
 
@@ -587,6 +775,8 @@ class PikraService : Service() {
     }
 
     private fun playWakeTone() {
+        if (!PikraState.isWakeToneEnabled(this)) return
+        wakeToneGuardUntil = System.currentTimeMillis() + WAKE_TONE_GUARD_MS
         // 1순위: 합성 차임(C6→E6). 미리 만들어 둔 트랙이라 호출 즉시 소리가 난다.
         try {
             val track = wakeTrack ?: createWakeTrack()?.also { wakeTrack = it }
@@ -619,7 +809,7 @@ class PikraService : Service() {
             startCapture()
             return
         }
-        PikraState.engineStatus = "모델 압축 푸는 중…"
+        PikraState.setEngineStatus("모델 압축 푸는 중…")
         StorageService.unpack(
             this,
             "model-ko",
@@ -627,39 +817,67 @@ class PikraService : Service() {
             { unpackedModel ->
                 voskModel = unpackedModel
                 if (running) {
-                    PikraState.engineStatus = "모델 준비됨 — 마이크 준비 중…"
+                    PikraState.setEngineStatus("모델 준비됨 — 마이크 준비 중…")
                     startCapture()
                 }
             },
             { exception ->
                 val reason = exception?.message?.takeIf { it.isNotBlank() }
                     ?: exception?.javaClass?.simpleName ?: "알 수 없는 오류"
-                PikraState.engineStatus = "모델 로드 실패: $reason"
+                PikraState.setEngineStatus("모델 로드 실패: $reason", force = true)
                 PikraState.recordUnavailable(this, "음성 모델 로드 실패: $reason")
                 PikraNotify.postAlert(this, "음성 모델을 불러오지 못했어요: $reason")
             }
         )
     }
 
+    /**
+     * 통화 중인지 판단한다.
+     * MODE_IN_COMMUNICATION은 VoIP(Pickle 등) 통화에서 켜지는데, 잠금 상태 등에서 통화 시도가 실패해
+     * 오디오 모드만 IN_COMMUNICATION으로 남으면 '통화 중이라 잠시 대기'에 영영 매여 버린다.
+     * 그래서 IN_COMMUNICATION은 실제 통화 신호가 있을 때만 통화 중으로 본다:
+     *  - 시스템/자체관리 통화(TelecomManager.isInCall)
+     *  - 방금 '통화 시작' 버튼을 눌러 연결 중인 짧은 유예 시간
+     *  - 다른 앱이 마이크를 잡고 있음(통화 오디오 캡처 중; 우리 인식기는 이 대기 중엔 꺼져 있다)
+     */
     private fun isInCall(): Boolean = try {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        am.mode == AudioManager.MODE_IN_CALL ||
-            am.mode == AudioManager.MODE_IN_COMMUNICATION ||
-            am.mode == AudioManager.MODE_RINGTONE
+        when (am.mode) {
+            AudioManager.MODE_IN_CALL, AudioManager.MODE_RINGTONE -> true
+            AudioManager.MODE_IN_COMMUNICATION -> isCommunicationCallActive(am)
+            else -> false
+        }
     } catch (_: Exception) {
         false
+    }
+
+    private fun isCommunicationCallActive(am: AudioManager): Boolean {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                if (tm?.isInCall == true) return true
+            }
+        } catch (_: Exception) {
+        }
+        val clickAt = PikraState.lastClickAt(this)
+        if (clickAt > 0L && System.currentTimeMillis() - clickAt < IN_CALL_SETUP_GRACE_MS) return true
+        return try {
+            am.activeRecordingConfigurations.any { !it.isClientSilenced }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun startCapture() {
         if (!running || useGoogleEngine) return
         val model = voskModel ?: return
         if (!hasMicPermission()) {
-            PikraState.engineStatus = "마이크 권한 없음"
+            PikraState.setEngineStatus("마이크 권한 없음", force = true)
             return
         }
         if (isInCall()) {
             inCallSinceLaunch = true
-            PikraState.engineStatus = "통화 중이라 잠시 대기"
+            PikraState.setEngineStatus(STATUS_IN_CALL)
             mainHandler.postDelayed({ if (running) startCapture() }, 1_000L)
             return
         }
@@ -670,19 +888,19 @@ class PikraService : Service() {
         }
         val now = System.currentTimeMillis()
         if (now < pausedUntil) {
-            PikraState.engineStatus = "호출 후 대기 중 (${(pausedUntil - now + 999) / 1000}초 남음)"
+            PikraState.setEngineStatus(STATUS_OPENING_CALL)
             mainHandler.postDelayed({ if (running) startCapture() }, 1_000L)
             return
         }
         if (captureFlag?.get() == true && captureThread?.isAlive == true) {
             // 이미 듣고 있으면 중복으로 새 스레드를 만들지 않는다.
-            PikraState.engineStatus = "듣는 중 (마이크 준비됨)"
+            PikraState.setEngineStatus(STATUS_LISTENING_VOSK)
             return
         }
         stopCapture()
         val record = createAudioRecord()
         if (record == null) {
-            PikraState.engineStatus = "마이크 시작 실패: AudioRecord 초기화 실패"
+            PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
             mainHandler.postDelayed({ if (running) startCapture() }, 2_000L)
             return
         }
@@ -694,7 +912,7 @@ class PikraService : Service() {
                 record.release()
             } catch (_: Exception) {
             }
-            PikraState.engineStatus = "마이크 시작 실패: 인식기 생성 실패 (${e.javaClass.simpleName})"
+            PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
             mainHandler.postDelayed({ if (running) startCapture() }, 2_000L)
             return
         }
@@ -709,7 +927,7 @@ class PikraService : Service() {
                 recognition.close()
             } catch (_: Exception) {
             }
-            PikraState.engineStatus = "마이크 시작 실패: ${e.javaClass.simpleName}"
+            PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
             mainHandler.postDelayed({ if (running) startCapture() }, 2_000L)
             return
         }
@@ -723,7 +941,7 @@ class PikraService : Service() {
             priority = Thread.NORM_PRIORITY + 2
             start()
         }
-        PikraState.engineStatus = "듣는 중 (마이크 준비됨)"
+        PikraState.setEngineStatus(STATUS_LISTENING_VOSK)
     }
 
     private fun audioSourceLabel(source: Int): String = when (source) {
@@ -777,7 +995,7 @@ class PikraService : Service() {
                 val read = record.read(samples, 0, samples.size)
                 if (read <= 0) {
                     if (read < 0) {
-                        PikraState.engineStatus = "마이크 읽기 오류 (code=$read) — 다시 시도"
+                        PikraState.setEngineStatus("마이크 읽기 오류 — 다시 시도 중")
                         break
                     }
                     continue
@@ -812,7 +1030,7 @@ class PikraService : Service() {
                 }
             }
         } catch (e: Exception) {
-            PikraState.engineStatus = "마이크 읽기 오류: ${e.javaClass.simpleName} — 다시 시도"
+            PikraState.setEngineStatus("마이크 읽기 오류 — 다시 시도 중")
         } finally {
             val unexpected = flag.get()
             flag.set(false)
@@ -901,7 +1119,9 @@ class PikraService : Service() {
      * 피클 앱이 없으면 알림으로 알린다.
      */
     private fun triggerPickleCall() {
-        PikraState.engineStatus = "호출 감지 — 피클 통화 여는 중…"
+        PikraState.setEngineStatus(STATUS_OPENING_CALL)
+        // 호출 확인음(띵)은 앱 설정에서 켰을 때만 낸다(기본 꺼짐). 차임이 음소거 창에 걸리지 않게 먼저 원복한다.
+        unmuteRecognizerBeeps()
         playWakeTone()
         val now = System.currentTimeMillis()
         pausedUntil = now + PAUSE_AFTER_LAUNCH_MS
@@ -914,18 +1134,15 @@ class PikraService : Service() {
         }
         val targetPackage = resolvePicklePackage(intent)
         if (targetPackage == null) {
-            PikraState.engineStatus = "피클 앱을 찾지 못했어요"
+            PikraState.setEngineStatus("피클 앱을 찾지 못했어요", force = true)
             PikraState.recordUnavailable(this, "피클 앱을 찾지 못했어요")
             PikraNotify.postAlert(this, "피클 앱을 찾지 못했어요. 피클 앱이 설치되어 있는지 확인해 주세요.")
             return
         }
         PikraState.beginPending(this, targetPackage, now)
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            PikraState.recordUnavailable(this, "피클 통화 화면을 열지 못했어요 (${e.javaClass.simpleName})")
-            PikraNotify.postAlert(this, "피클 통화 화면을 열지 못했어요. 피클 앱에서 pickle://call 링크를 열 수 있는지 확인해 주세요.")
-        }
+        // 화면이 꺼져 있거나 잠겨 있으면 화면을 켜고 잠금 화면 위로 뜨는 PikraWakeActivity를 거쳐
+        // pickle://call을 연다(백그라운드 activity 시작 제한·잠금 화면 대응).
+        PikraWakeActivity.launch(this, targetPackage)
     }
 
     private fun resolvePicklePackage(intent: Intent): String? = try {
@@ -966,10 +1183,13 @@ class PikraService : Service() {
     override fun onDestroy() {
         running = false
         PikraState.isListening = false
-        if (!keepStatusOnDestroy && PikraState.engineStatus != "듣기 꺼짐") PikraState.engineStatus = "서비스 종료됨"
+        if (!keepStatusOnDestroy && PikraState.engineStatus != "듣기 꺼짐") {
+            PikraState.setEngineStatus("서비스 종료됨", force = true)
+        }
         mainHandler.removeCallbacksAndMessages(null)
         stopCapture()
         destroySpeechRecognizer()
+        unmuteRecognizerBeeps()
         GlassesManager.onServiceStopped()
         releaseWakeLock()
         try {
@@ -1012,11 +1232,41 @@ class PikraService : Service() {
         const val SPEECH_BUSY_DELAY_MS = 800L
         const val SPEECH_NETWORK_RETRY_MS = 3_000L
 
+        /** 짧은 빈 세션이 반복될 때의 백오프 상한과 세션 길이 기준. */
+        const val SPEECH_RESTART_MAX_DELAY_MS = 2_000L
+        const val SPEECH_HEALTHY_SESSION_MS = 10_000L
+        const val MAX_SPEECH_BACKOFF_STEPS = 3
+
+        /** 침묵으로 세션이 너무 빨리 끝나지 않게 넉넉히 주는 값(인식 서비스가 따르는 한도 내에서). */
+        const val SPEECH_MIN_LENGTH_MS = 15_000L
+        const val SPEECH_COMPLETE_SILENCE_MS = 30_000L
+        const val SPEECH_POSSIBLY_COMPLETE_SILENCE_MS = 20_000L
+
+        /** 화면에 보여 주는 안정된 상태 문구. 잦은 전환(다시 듣기·대기 중…) 없이 이 값들을 유지한다. */
+        const val STATUS_LISTENING = "듣는 중 (구글 음성인식)"
+        const val STATUS_LISTENING_VOSK = "듣는 중 (마이크 준비됨)"
+        const val STATUS_IN_CALL = "통화 중이라 잠시 대기"
+        const val STATUS_OPENING_CALL = "피클 통화 여는 중…"
+
+        /** 인식 재시작 순간 효과음 음소거 창(ms). 어떤 경로로 끝나도 자동으로 원복된다. */
+        const val BEEP_MUTE_START_WINDOW_MS = 2_500L
+        const val BEEP_MUTE_END_WINDOW_MS = 1_000L
+        const val BEEP_MUTE_AFTER_READY_MS = 500L
+
+        /** 호출 차임(띵)을 재생한 직후 이 시간 동안은 STREAM_MUSIC을 음소거하지 않는다. */
+        const val WAKE_TONE_GUARD_MS = 1_500L
+
+        /** '통화 시작' 버튼을 누른 뒤 통화가 붙는 동안은 통화 중으로 봐 주는 유예 시간. */
+        const val IN_CALL_SETUP_GRACE_MS = 20_000L
+
         /** 한 세션에서 콜백이 이보다 오래 없으면 멈춘 것으로 보고 다시 시작한다. */
         const val SPEECH_SESSION_TIMEOUT_MS = 15_000L
 
-        /** Android 13+ EXTRA_BIASING_STRINGS에 넣는 '피크라' 쪽 힌트. */
-        private val BIASING_STRINGS = arrayListOf("피크라", "피크라야", "피클", "피크라 불러", "피크라 시작")
+        /** Android 13+ EXTRA_BIASING_STRINGS에 넣는 '피크라' 쪽 힌트(실기 오인식 '비크라'·'비켜라' 포함). */
+        private val BIASING_STRINGS = arrayListOf(
+            "피크라", "비크라", "비켜라", "피켜라", "삐크라", "삐켜라",
+            "피크리", "비크리", "피크라야", "피클", "피크라 불러", "피크라 시작"
+        )
 
         const val SAMPLE_RATE = 16000
         const val SAMPLES = 1600
@@ -1050,15 +1300,17 @@ class PikraService : Service() {
         const val MIC_GATE_RMS = 50.0
 
         /**
-         * '피크라' 호출어 변형(자비스 0.5.0의 피크라 갈래 확장, Vosk 한국어 소형 모델 오인식 대응).
-         * 3음절 기본형: 피/비/삐/히/티 + 크/클/그/큐/커/쿠/카/가/트/키 + 라/아/러/나/야/람/란/랄
-         *   → 피크라, 피클라, 피그라, 피카라, 티크라, 비크라, 삐크라, 히크라, 피크랄 등
+         * '피크라' 호출어 변형(자비스 0.5.0의 피크라 갈래 확장 + 구글 SpeechRecognizer 실기 오인식 대응).
+         * 3음절 기본형: 피/비/삐/히/티/띠 + 크/클/켜/케/게/겨/그/끄/꺼/큐/커/쿠/카/트/키 + 라/아/러/나/야/람/란/랄/리
+         *   → 피크라, 비크라, 비켜라, 피켜라, 피크리, 비크리, 삐켜라, 피클라, 피그라, 피카라, 티크라, 삐크라, 히크라, 피크랄 등
+         * 실기(SM-S908N, Android 16)에서 "피크라"가 "비크라"·"비켜라"로 받아 적힌 사례를 반영해 '켜/케/게/겨/끄/꺼' 계열과 '리' 끝을 추가했다.
+         * '가'는 '피가 나'·'티가 나' 같은 일상어와 자주 겹쳐 가운데 음절에서 뺐다(일상어 오탐 줄임).
          * '이 크라'처럼 첫 음절이 '이'로 바뀐 변형도 잡는다.
          * '피클'/'피크'는 2음절이라 일상 단어와 겹칠 수 있어 문장 전체가 그 말일 때만 잡는다.
          */
         private val WAKE_REGEX = Regex(
-            "(?:피|비|삐|히|티)\\s*(?:크|클|그|큐|커|쿠|카|가|트|키)\\s*(?:라|아|러|나|야|람|란|랄)" +
-                "|이\\s*(?:크|클)\\s*(?:라|아|러|나|야|람|란)" +
+            "(?:피|비|삐|히|티|띠)\\s*(?:크|클|켜|케|게|겨|그|끄|꺼|큐|커|쿠|카|트|키)\\s*(?:라|아|러|나|야|람|란|랄|리)" +
+                "|이\\s*(?:크|클|켜)\\s*(?:라|아|러|나|야|람|란|리)" +
                 "|^\\s*(?:피|비|삐|히)\\s*(?:크|클)\\s*$"
         )
 

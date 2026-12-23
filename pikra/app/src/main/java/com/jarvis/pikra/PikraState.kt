@@ -13,14 +13,71 @@ object PikraState {
     const val AUTO_CLICK_WINDOW_MS = 20_000L
     const val OWN_PACKAGE = "com.jarvis.pikra"
 
+    /** 상태 문구 최소 유지 시간 — 인식 세션이 0.3초마다 끊겼다 이어져도 글자가 깜빡이지 않게. */
+    const val ENGINE_STATUS_HOLD_MS = 1_000L
+
     @Volatile
     var isListening: Boolean = false
 
     // ---- v0.1.1 실시간 진단 상태 (MainActivity '진단' 섹션이 0.5초마다 읽는다) ----
 
-    /** 지금 서비스가 무엇을 하고 있는지 한 줄 상태(예: "듣는 중 (마이크 준비됨)"). */
+    // 지금 서비스가 무엇을 하고 있는지 한 줄 상태(예: "듣는 중 (구글 음성인식)").
+    // 잦은 문구 전환으로 화면이 깜빡이지 않도록 [setEngineStatus]로만 바꾸고,
+    // 화면·로그에는 [displayEngineStatus]를 쓴다.
     @Volatile
-    var engineStatus: String = "아직 시작하지 않았어요"
+    private var engineStatusValue: String = "아직 시작하지 않았어요"
+
+    private var engineStatusAt: Long = 0L
+    private var pendingEngineStatus: String? = null
+    private val statusLock = Any()
+
+    val engineStatus: String
+        get() = engineStatusValue
+
+    /**
+     * 상태 문구를 바꾼다. 문구가 바뀐 지 [ENGINE_STATUS_HOLD_MS]가 지나지 않았으면 바로 바꾸지 않고
+     * 보류했다가 [applyPendingEngineStatus]에서 반영한다(깜빡임 방지).
+     * force=true면 보류 없이 즉시 바꾼다(서비스 종료·치명 오류 등).
+     */
+    fun setEngineStatus(text: String, force: Boolean = false) {
+        synchronized(statusLock) {
+            if (text == engineStatusValue) {
+                pendingEngineStatus = null
+                return
+            }
+            val now = System.currentTimeMillis()
+            if (force || now - engineStatusAt >= ENGINE_STATUS_HOLD_MS) {
+                engineStatusValue = text
+                engineStatusAt = now
+                pendingEngineStatus = null
+            } else {
+                pendingEngineStatus = text
+            }
+        }
+    }
+
+    /** 보류된 상태 문구를 최소 유지 시간이 지났으면 반영한다. */
+    fun applyPendingEngineStatus() {
+        synchronized(statusLock) {
+            val pending = pendingEngineStatus ?: return
+            if (pending == engineStatusValue) {
+                pendingEngineStatus = null
+                return
+            }
+            val now = System.currentTimeMillis()
+            if (now - engineStatusAt >= ENGINE_STATUS_HOLD_MS) {
+                engineStatusValue = pending
+                engineStatusAt = now
+                pendingEngineStatus = null
+            }
+        }
+    }
+
+    /** 화면·진단 로그에 보여 줄 안정화된 상태 문구. */
+    fun displayEngineStatus(): String {
+        applyPendingEngineStatus()
+        return engineStatusValue
+    }
 
     /**
      * 최근 소리 크기(0.2~0.3초 간격 갱신).
@@ -66,6 +123,18 @@ object PikraState {
 
     @Volatile
     private var pendingClicked: Boolean = false
+
+    /** 같은 호출(launch_at)에 대해 통화 화면 열기를 이미 시작했는지(풀스크린 알림과 직접 시작이 겹쳐도 한 번만). */
+    @Volatile
+    private var launchHandledAt: Long = 0L
+
+    @Synchronized
+    fun claimLaunchHandling(launchAt: Long): Boolean {
+        if (launchAt <= 0L) return false
+        if (launchHandledAt == launchAt) return false
+        launchHandledAt = launchAt
+        return true
+    }
 
     private const val PREFS = "pikra_status"
 
@@ -127,4 +196,16 @@ object PikraState {
     fun lastUnavailableAt(context: Context): Long = prefs(context).getLong("last_unavailable_at", 0L)
     fun lastUnavailableReason(context: Context): String =
         prefs(context).getString("last_unavailable_reason", "") ?: ""
+
+    // ---- 호출 확인음(띵) 켜기/끄기 (기본 꺼짐) ----
+    // 23:55 영빈님 결정: "그냥 일단 효과음 다 꺼주자" → 기본 OFF, 앱 화면 토글에서 켤 수 있다.
+    // 구글 음성인식 재시작 '띠룽' 시스템음 억제는 이 설정과 무관하게 항상 동작한다.
+    private const val KEY_WAKE_TONE = "wake_tone_enabled"
+
+    fun isWakeToneEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_WAKE_TONE, false)
+
+    fun setWakeToneEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_WAKE_TONE, enabled).apply()
+    }
 }

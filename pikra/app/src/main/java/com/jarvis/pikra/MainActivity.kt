@@ -2,6 +2,8 @@ package com.jarvis.pikra
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -21,16 +23,19 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * 피크라 v0.1 첫 화면.
- * 권한 상태와 각 설정 화면 바로가기, 듣기 시작/끄기, 최근 호출·자동 클릭 기록을 보여 준다.
+ * 피크라 첫 화면(v0.1.1).
+ * 권한 상태와 각 설정 화면 바로가기, 듣기 시작/끄기, 실시간 진단(엔진 상태·RMS·들은 말·호출어 매칭),
+ * 최근 호출·자동 클릭 기록, 진단 로그 복사/공유를 보여 준다.
  */
 class MainActivity : Activity() {
 
@@ -44,6 +49,21 @@ class MainActivity : Activity() {
     private lateinit var batteryView: TextView
     private lateinit var logView: TextView
     private lateinit var listenButton: Button
+
+    // v0.1.1 실시간 진단 섹션
+    private lateinit var diagStatusView: TextView
+    private lateinit var diagRmsTextView: TextView
+    private lateinit var diagRmsBar: ProgressBar
+    private lateinit var diagHeardView: TextView
+    private lateinit var diagMatchedView: TextView
+    private lateinit var diagSourceView: TextView
+
+    private val diagRunnable = object : Runnable {
+        override fun run() {
+            refreshDiagnostics()
+            handler.postDelayed(this, 500L)
+        }
+    }
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -66,11 +86,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         handler.post(refreshRunnable)
+        handler.post(diagRunnable)
     }
 
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(refreshRunnable)
+        handler.removeCallbacks(diagRunnable)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -128,6 +150,49 @@ class MainActivity : Activity() {
         card.addView(listenButton)
         root.addView(card)
 
+        // 진단 카드 (0.5초마다 갱신) — 화면 캡처 한 장으로 원인을 볼 수 있게
+        val diagCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = rounded(BG_CARD, 18f)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(12)
+            layoutParams = lp
+        }
+        diagCard.addView(TextView(this).apply {
+            text = "진단 (실시간)"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(TEXT_SUB)
+            setPadding(0, 0, 0, dp(4))
+        })
+        diagStatusView = diagTextView(15f)
+        diagCard.addView(diagStatusView)
+        diagRmsTextView = diagTextView(13f)
+        diagCard.addView(diagRmsTextView)
+        diagRmsBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = RMS_BAR_MAX
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(10)
+            ).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(6)
+            }
+        }
+        diagCard.addView(diagRmsBar)
+        diagHeardView = diagTextView(14f)
+        diagCard.addView(diagHeardView)
+        diagMatchedView = diagTextView(13f)
+        diagCard.addView(diagMatchedView)
+        diagSourceView = diagTextView(12f)
+        diagCard.addView(diagSourceView)
+        root.addView(diagCard)
+
         root.addView(sectionTitle("권한과 설정"))
 
         micView = statusTextView()
@@ -174,6 +239,26 @@ class MainActivity : Activity() {
         }
         root.addView(logView)
 
+        val exportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val copyButton = Button(this).apply {
+            text = "진단 로그 복사"
+            textSize = 14f
+            setOnClickListener { copyDiagnosticLog() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val shareButton = Button(this).apply {
+            text = "진단 로그 공유"
+            textSize = 14f
+            setOnClickListener { shareDiagnosticLog() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        exportRow.addView(copyButton)
+        exportRow.addView(shareButton)
+        root.addView(exportRow)
+
         val testButton = Button(this).apply {
             text = "지금 피클 통화 열기 (접근성 테스트)"
             textSize = 14f
@@ -211,6 +296,130 @@ class MainActivity : Activity() {
     private fun statusTextView(): TextView = TextView(this).apply {
         textSize = 13f
         setPadding(0, dp(2), 0, 0)
+    }
+
+    private fun diagTextView(size: Float): TextView = TextView(this).apply {
+        textSize = size
+        setTextColor(TEXT)
+        setPadding(0, dp(1), 0, dp(1))
+    }
+
+    /** 진단 카드에서 보여 주는 실시간 상태를 글자로 만든다(화면 표시와 복사·공유가 같은 내용을 쓰게). */
+    private fun buildDiagnosticState(): List<String> {
+        val now = System.currentTimeMillis()
+        val listening = PikraState.isListening
+        val rawStatus = PikraState.engineStatus
+        val status = if (rawStatus.isNotBlank()) rawStatus else if (listening) "듣는 중" else "듣기 꺼짐"
+        val rms = PikraState.lastRms
+        val heardAt = PikraState.lastHeardAt
+        val heard = if (heardAt > 0L && PikraState.lastHeardText.isNotBlank()) {
+            "\"${PikraState.lastHeardText}\" (${agoText(now - heardAt)})"
+        } else "(아직 없음)"
+        val matchedAt = PikraState.lastMatchedAt
+        val matched = if (matchedAt > 0L) {
+            "\"${PikraState.lastMatchedText}\" (${formatTime(matchedAt)})"
+        } else "아직 없음"
+        val source = PikraState.audioSourceName.takeIf { it.isNotBlank() } ?: "-"
+        return listOf(
+            "상태: $status",
+            String.format(Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f)", rms, PikraService.MIC_GATE_RMS),
+            "방금 들은 말: $heard",
+            "호출어 매칭: $matched",
+            "마이크 소스: $source"
+        )
+    }
+
+    private fun refreshDiagnostics() {
+        val lines = buildDiagnosticState()
+        val listening = PikraState.isListening
+        val rms = PikraState.lastRms
+        val heardAt = PikraState.lastHeardAt
+        val now = System.currentTimeMillis()
+
+        diagStatusView.text = lines[0]
+        diagStatusView.setTextColor(if (listening) TEXT else TEXT_SUB)
+
+        var rmsLine = lines[1]
+        if (listening && rms > 0.0 && rms < PikraService.MIC_GATE_RMS) {
+            rmsLine += "  — 너무 작아서 묵음 처리됨"
+        }
+        diagRmsTextView.text = rmsLine
+        diagRmsBar.progress = rms.toInt().coerceIn(0, RMS_BAR_MAX)
+
+        diagHeardView.text = lines[2]
+        diagHeardView.setTextColor(
+            if (heardAt > 0L && now - heardAt < 15_000L) TEXT else TEXT_SUB
+        )
+        diagMatchedView.text = lines[3]
+        diagSourceView.text = lines[4]
+        diagSourceView.setTextColor(TEXT_SUB)
+    }
+
+    private fun agoText(ms: Long): String = when {
+        ms < 1_500L -> "방금"
+        ms < 60_000L -> "${ms / 1000}초 전"
+        ms < 3_600_000L -> "${ms / 60_000}분 전"
+        else -> "${ms / 3_600_000L}시간 전"
+    }
+
+    /** 화면의 실시간 진단 + 기록 + 권한/기기 정보를 한 덩어리 텍스트로 만든다. */
+    private fun buildDiagnosticText(): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== 피크라 진단 로그 ===")
+        sb.appendLine("시각: ${formatTime(System.currentTimeMillis())}")
+        val versionName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Exception) {
+            "?"
+        }
+        val versionCode = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionCode
+        } catch (_: Exception) {
+            -1
+        }
+        sb.appendLine("앱: 피크라 v$versionName (code $versionCode)")
+        sb.appendLine("기기: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("듣기: ${if (PikraState.isListening) "켜짐" else "꺼짐"}")
+        sb.appendLine("[실시간 진단]")
+        for (line in buildDiagnosticState()) sb.appendLine(line)
+        sb.appendLine("[기록]")
+        sb.appendLine(buildLog())
+        sb.appendLine("[권한]")
+        sb.appendLine("마이크: ${if (hasMicPermission()) "허용" else "꺼짐"}")
+        sb.appendLine("알림: ${if (hasNotificationPermission()) "허용" else "꺼짐"}")
+        sb.appendLine("접근성 서비스: ${if (isAccessibilityEnabled()) "켜짐" else "꺼짐"}")
+        val overlayOk = try {
+            Settings.canDrawOverlays(this)
+        } catch (_: Exception) {
+            false
+        }
+        sb.appendLine("다른 앱 위에 표시: ${if (overlayOk) "허용" else "꺼짐"}")
+        sb.appendLine("배터리 최적화 예외: ${if (isIgnoringBatteryOptimizations()) "적용됨" else "꺼짐"}")
+        return sb.toString().trimEnd()
+    }
+
+    private fun copyDiagnosticLog() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("피크라 진단 로그", buildDiagnosticText()))
+            Toast.makeText(this, "진단 로그를 복사했어요", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "복사하지 못했어요", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareDiagnosticLog() {
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "피크라 진단 로그")
+                putExtra(Intent.EXTRA_TEXT, buildDiagnosticText())
+            }
+            startActivity(Intent.createChooser(send, "피크라 진단 로그 공유"))
+        } catch (_: Exception) {
+            copyDiagnosticLog()
+        }
     }
 
     private fun statusRow(
@@ -433,6 +642,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQUEST_MIC = 100
         private const val REQUEST_NOTIF = 101
+        private const val RMS_BAR_MAX = 2000
         private val BG = Color.parseColor("#FFF6EC")
         private val BG_CARD = Color.parseColor("#FFFFFF")
         private val TEXT = Color.parseColor("#2B2118")

@@ -16,6 +16,34 @@ object PikraState {
     @Volatile
     var isListening: Boolean = false
 
+    // ---- v0.1.1 실시간 진단 상태 (MainActivity '진단' 섹션이 0.5초마다 읽는다) ----
+
+    /** 지금 서비스가 무엇을 하고 있는지 한 줄 상태(예: "듣는 중 (마이크 준비됨)"). */
+    @Volatile
+    var engineStatus: String = "아직 시작하지 않았어요"
+
+    /** 오디오 버퍼의 최근 소리 크기 RMS(게인 적용 후 값, 0.2~0.3초 간격 갱신). */
+    @Volatile
+    var lastRms: Double = 0.0
+
+    /** Vosk가 가장 최근에 받아 적은 partial/final 텍스트. */
+    @Volatile
+    var lastHeardText: String = ""
+
+    @Volatile
+    var lastHeardAt: Long = 0L
+
+    /** 호출어로 매칭된 문구. */
+    @Volatile
+    var lastMatchedText: String = ""
+
+    @Volatile
+    var lastMatchedAt: Long = 0L
+
+    /** 마이크 입력 소스 이름(예: "VOICE_RECOGNITION" / "MIC"). */
+    @Volatile
+    var audioSourceName: String = ""
+
     @Volatile
     private var pendingTarget: String? = null
 

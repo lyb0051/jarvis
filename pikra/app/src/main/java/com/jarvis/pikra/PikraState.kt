@@ -22,11 +22,22 @@ object PikraState {
     @Volatile
     var engineStatus: String = "아직 시작하지 않았어요"
 
-    /** 오디오 버퍼의 최근 소리 크기 RMS(게인 적용 후 값, 0.2~0.3초 간격 갱신). */
+    /**
+     * 최근 소리 크기(0.2~0.3초 간격 갱신).
+     * [rmsIsDb]가 false면 AudioRecord 버퍼의 RMS(게인 적용 후), true면 SpeechRecognizer.onRmsChanged의 dB 값.
+     */
     @Volatile
     var lastRms: Double = 0.0
 
-    /** Vosk가 가장 최근에 받아 적은 partial/final 텍스트. */
+    /** true면 [lastRms]가 구글 SpeechRecognizer onRmsChanged의 dB(대략 0~10) 값. */
+    @Volatile
+    var rmsIsDb: Boolean = false
+
+    /** 지금 쓰는 인식 엔진 이름(예: "구글 음성인식(SpeechRecognizer)" / "Vosk 오프라인 모델"). */
+    @Volatile
+    var engineName: String = ""
+
+    /** 인식 엔진이 가장 최근에 받아 적은 partial/final 텍스트. */
     @Volatile
     var lastHeardText: String = ""
 
@@ -40,7 +51,7 @@ object PikraState {
     @Volatile
     var lastMatchedAt: Long = 0L
 
-    /** 마이크 입력 소스 이름(예: "VOICE_RECOGNITION" / "MIC"). */
+    /** 마이크 입력 소스 이름(예: "구글 음성인식(SpeechRecognizer)" / "VOICE_RECOGNITION"). */
     @Volatile
     var audioSourceName: String = ""
 

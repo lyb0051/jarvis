@@ -16,10 +16,15 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,10 +40,52 @@ import java.util.concurrent.atomic.AtomicBoolean
  * '피크라' 호출어를 항상 듣는 포그라운드 서비스.
  * 호출어가 들리면 바로 '띵' 소리를 내고 pickle://call 인텐트를 쏜다(중간 단계 없음).
  * 피클 앱의 확인 창에서 '통화 시작' 버튼은 [PikraAccessibilityService]가 대신 누른다.
+ *
+ * v0.1.1(구글 음성인식 빌드): 기본 청취 엔진을 안드로이드 내장 [SpeechRecognizer](구글 음성인식, 클라우드 품질)로 바꿨다.
+ * SpeechRecognizer는 한 번에 한 문장만 인식하므로, 결과·오류 뒤 짧게 쉬었다가 계속 다시 시작해 상시 청취를 유지한다.
+ * 인식 서비스가 없는 기기에서는 예전 Vosk(AudioRecord + 오프라인 소형 모델) 경로로 내려간다.
  */
 class PikraService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 이번 서비스 실행에서 구글 SpeechRecognizer를 쓸지(시작 시 isRecognitionAvailable로 결정). */
+    @Volatile
+    private var useGoogleEngine = false
+
+    /** SpeechRecognizer 세션이 살아 있는지. 취소·정지 뒤 늦게 오는 콜백을 무시하는 가드. */
+    @Volatile
+    private var speechSessionActive = false
+
+    private var speechRecognizer: SpeechRecognizer? = null
+
+    private var lastSpeechRmsPostedAt = 0L
+
+    /** 마지막으로 SpeechRecognizer 콜백을 하나라도 받은 시각(감시 타이머용). */
+    @Volatile
+    private var lastSpeechCallbackAt = 0L
+
+    /** 오류로 강제 중단할 때 onDestroy가 상태 문구를 덮어쓰지 않게 한다. */
+    @Volatile
+    private var keepStatusOnDestroy = false
+
+    /** 통화 종료·호출 후 대기·오류 재시도에 공용으로 쓰는 '다시 듣기' 러너블(메인 스레드에서만 post/remove). */
+    private val resumeRunnable = Runnable { if (running) resumeCapture() }
+
+    /** SpeechRecognizer가 콜백을 하나도 주지 않고 멈춰 버리는 경우를 깨우는 감시 타이머. */
+    private val speechWatchdog: Runnable = Runnable {
+        if (!running || !useGoogleEngine || !speechSessionActive) return@Runnable
+        val idle = System.currentTimeMillis() - lastSpeechCallbackAt
+        if (idle >= SPEECH_SESSION_TIMEOUT_MS) {
+            if (System.currentTimeMillis() < pausedUntil) return@Runnable
+            PikraState.engineStatus = "음성인식 응답 없음 — 다시 시작"
+            destroySpeechRecognizer()
+            scheduleResume(SPEECH_RESTART_DELAY_MS)
+        } else {
+            mainHandler.removeCallbacks(speechWatchdog)
+            mainHandler.postDelayed(speechWatchdog, SPEECH_SESSION_TIMEOUT_MS - idle)
+        }
+    }
 
     private var voskModel: Model? = null
     private var audioRecord: AudioRecord? = null
@@ -73,6 +120,7 @@ class PikraService : Service() {
         PikraNotify.ensureChannels(this)
         LibVosk.setLogLevel(LogLevel.WARNINGS)
         prewarmWakeTone()
+        GlassesManager.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -95,6 +143,7 @@ class PikraService : Service() {
 
     private fun startListening() {
         running = true
+        keepStatusOnDestroy = false
         PikraState.isListening = true
         PikraState.engineStatus = "서비스 시작 중…"
         try {
@@ -113,12 +162,31 @@ class PikraService : Service() {
             return
         }
         acquireWakeLock()
+        // 안경(HeyCyan) BLE 연결을 서비스 수명 동안 유지한다(Activity를 닫아도 끊기지 않게).
+        GlassesManager.onServiceStarted(this)
         if (!hasMicPermission()) {
             PikraState.engineStatus = "마이크 권한 없음"
             PikraNotify.postAlert(this, "마이크 권한이 없어 듣지 못해요. 앱에서 마이크 권한을 허용해 주세요.")
             return
         }
-        initVoskAndListen()
+        useGoogleEngine = isSpeechRecognizerAvailable()
+        if (useGoogleEngine) {
+            PikraState.engineName = ENGINE_NAME_GOOGLE
+            PikraState.rmsIsDb = true
+            PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
+            PikraState.engineStatus = "구글 음성인식 시작 중…"
+            startSpeechRecognition()
+        } else {
+            PikraState.engineName = ENGINE_NAME_VOSK
+            PikraState.rmsIsDb = false
+            initVoskAndListen()
+        }
+    }
+
+    private fun isSpeechRecognizerAvailable(): Boolean = try {
+        SpeechRecognizer.isRecognitionAvailable(this)
+    } catch (_: Exception) {
+        false
     }
 
     private fun stopListening() {
@@ -127,6 +195,8 @@ class PikraService : Service() {
         PikraState.engineStatus = "듣기 꺼짐"
         mainHandler.removeCallbacksAndMessages(null)
         stopCapture()
+        destroySpeechRecognizer()
+        GlassesManager.onServiceStopped()
         releaseWakeLock()
         try {
             wakeTrack?.release()
@@ -143,6 +213,265 @@ class PikraService : Service() {
         } catch (_: Exception) {
         }
         stopSelf()
+    }
+
+    /** 치명적 오류: 상태를 남기고 듣기를 완전히 멈춘다(자동 재시도 안 함). */
+    private fun stopWithError(message: String) {
+        PikraState.recordUnavailable(this, message)
+        PikraNotify.postAlert(this, "피크라 듣기가 멈췄어요 — $message")
+        keepStatusOnDestroy = true
+        stopListening()
+        PikraState.engineStatus = message
+    }
+
+    // ------------------------------------------------------------------
+    // 구글 음성인식(SpeechRecognizer) 청취 경로 (메인 스레드에서만 생성·호출)
+    // ------------------------------------------------------------------
+
+    private fun resumeCapture() {
+        if (!running) return
+        if (useGoogleEngine) startSpeechRecognition() else startCapture()
+    }
+
+    private fun scheduleResume(delayMs: Long) {
+        mainHandler.removeCallbacks(resumeRunnable)
+        mainHandler.postDelayed(resumeRunnable, delayMs)
+    }
+
+    private fun ensureSpeechRecognizer(): SpeechRecognizer? {
+        speechRecognizer?.let { return it }
+        return try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer.setRecognitionListener(recognitionListener)
+            speechRecognizer = recognizer
+            recognizer
+        } catch (e: Exception) {
+            PikraState.engineStatus = "음성인식기 생성 실패: ${e.javaClass.simpleName}"
+            speechRecognizer = null
+            null
+        }
+    }
+
+    private fun destroySpeechRecognizer() {
+        speechSessionActive = false
+        val recognizer = speechRecognizer
+        speechRecognizer = null
+        if (recognizer != null) {
+            try {
+                recognizer.setRecognitionListener(null)
+            } catch (_: Exception) {
+            }
+            try {
+                recognizer.cancel()
+            } catch (_: Exception) {
+            }
+            try {
+                recognizer.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildSpeechIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, SPEECH_LANGUAGE)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, SPEECH_LANGUAGE)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, SPEECH_MAX_RESULTS)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Android 13+: '피크라'·'피클' 쪽으로 인식 결과를 살짝 편향시킨다.
+                putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, BIASING_STRINGS)
+            }
+        }
+
+    private fun startSpeechRecognition() {
+        if (!running || !useGoogleEngine) return
+        if (!hasMicPermission()) {
+            PikraState.engineStatus = "마이크 권한 없음"
+            return
+        }
+        if (isInCall()) {
+            inCallSinceLaunch = true
+            PikraState.engineStatus = "통화 중이라 잠시 대기 (구글 음성인식)"
+            scheduleResume(1_000L)
+            return
+        }
+        if (inCallSinceLaunch) {
+            // 통화가 끝났다 — 호출 후 대기 시간이 남아 있어도 바로 다시 듣는다.
+            inCallSinceLaunch = false
+            pausedUntil = 0L
+        }
+        val now = System.currentTimeMillis()
+        if (now < pausedUntil) {
+            PikraState.engineStatus = "호출 후 대기 중 (${(pausedUntil - now + 999) / 1000}초 남음)"
+            scheduleResume(1_000L)
+            return
+        }
+        if (speechSessionActive) {
+            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+            return
+        }
+        PikraState.engineName = ENGINE_NAME_GOOGLE
+        PikraState.rmsIsDb = true
+        PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
+        val recognizer = ensureSpeechRecognizer()
+        if (recognizer == null) {
+            PikraState.engineStatus = "음성인식기를 만들지 못했어요 — 다시 시도"
+            scheduleResume(2_000L)
+            return
+        }
+        speechSessionActive = true
+        lastSpeechCallbackAt = System.currentTimeMillis()
+        PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+        try {
+            recognizer.startListening(buildSpeechIntent())
+            mainHandler.removeCallbacks(speechWatchdog)
+            mainHandler.postDelayed(speechWatchdog, SPEECH_SESSION_TIMEOUT_MS)
+        } catch (e: Exception) {
+            speechSessionActive = false
+            PikraState.engineStatus = "음성인식 시작 실패: ${e.javaClass.simpleName} — 다시 시도"
+            destroySpeechRecognizer()
+            scheduleResume(2_000L)
+        }
+    }
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+        }
+
+        override fun onBeginningOfSpeech() {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            PikraState.engineStatus = "듣는 중 (말 듣는 중…)"
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!running || !speechSessionActive) return
+            val now = System.currentTimeMillis()
+            lastSpeechCallbackAt = now
+            if (now - lastSpeechRmsPostedAt >= RMS_UPDATE_INTERVAL_MS) {
+                lastSpeechRmsPostedAt = now
+                PikraState.lastRms = rmsdB.toDouble()
+            }
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) {
+        }
+
+        override fun onEndOfSpeech() {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            PikraState.engineStatus = "인식 중… (구글 음성인식)"
+        }
+
+        override fun onError(error: Int) {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            speechSessionActive = false
+            mainHandler.removeCallbacks(speechWatchdog)
+            handleSpeechError(error)
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            speechSessionActive = false
+            mainHandler.removeCallbacks(speechWatchdog)
+            val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            handleSpeechCandidates(candidates, isFinal = true)
+            if (System.currentTimeMillis() < pausedUntil) return // 호출 감지 → triggerPickleCall이 재시작을 예약함
+            PikraState.engineStatus = "듣는 중 (구글 음성인식)"
+            scheduleResume(SPEECH_RESTART_DELAY_MS)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!running || !speechSessionActive) return
+            lastSpeechCallbackAt = System.currentTimeMillis()
+            val candidates = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            handleSpeechCandidates(candidates, isFinal = false)
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {
+        }
+    }
+
+    /** 모든 후보 문자열을 기존 호출어 정규식과 비교한다. 하나라도 맞으면 호출. */
+    private fun handleSpeechCandidates(candidates: List<String>?, isFinal: Boolean) {
+        if (candidates.isNullOrEmpty()) return
+        val cleaned = candidates.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val best = cleaned.first()
+        if (isFinal || best != PikraState.lastHeardText) {
+            PikraState.lastHeardText = best
+            PikraState.lastHeardAt = now
+        }
+        if (now < cooldownUntil) return
+        val matched = cleaned.firstOrNull { WAKE_REGEX.containsMatchIn(it) } ?: return
+        handleHeard(matched)
+    }
+
+    private fun handleSpeechError(error: Int) {
+        when (error) {
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                stopWithError("마이크 권한이 없어 인식할 수 없어요 (ERROR_INSUFFICIENT_PERMISSIONS)")
+            SpeechRecognizer.ERROR_CLIENT ->
+                stopWithError("음성인식 연결 오류 (ERROR_CLIENT) — 앱에서 '듣기 시작'을 다시 눌러 주세요")
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                PikraState.engineStatus = "인식기가 바빠요 — 잠시 후 다시 시작"
+                destroySpeechRecognizer()
+                scheduleResume(SPEECH_BUSY_DELAY_MS)
+            }
+            SpeechRecognizer.ERROR_NO_MATCH,
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                PikraState.engineStatus = "듣는 중 (구글 음성인식 · 다시 듣는 중)"
+                scheduleResume(SPEECH_RESTART_DELAY_MS)
+            }
+            SpeechRecognizer.ERROR_AUDIO -> {
+                PikraState.engineStatus = "마이크 오류 (ERROR_AUDIO) — 다시 시도"
+                destroySpeechRecognizer()
+                scheduleResume(1_500L)
+            }
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+            SpeechRecognizer.ERROR_SERVER,
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> {
+                PikraState.engineStatus =
+                    "네트워크 오류 (${speechErrorName(error)}) — ${SPEECH_NETWORK_RETRY_MS / 1000}초 뒤 재시도"
+                scheduleResume(SPEECH_NETWORK_RETRY_MS)
+            }
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                stopWithError("한국어 음성인식(ko-KR)을 쓸 수 없어요 (${speechErrorName(error)})")
+            else -> {
+                PikraState.engineStatus = "음성인식 오류 ${speechErrorName(error)} — 다시 시도"
+                scheduleResume(1_500L)
+            }
+        }
+    }
+
+    private fun speechErrorName(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "ERROR_TOO_MANY_REQUESTS"
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "ERROR_SERVER_DISCONNECTED"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "ERROR_LANGUAGE_NOT_SUPPORTED"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "ERROR_LANGUAGE_UNAVAILABLE"
+        else -> "code=$error"
     }
 
     private fun hasMicPermission(): Boolean =
@@ -322,7 +651,7 @@ class PikraService : Service() {
     }
 
     private fun startCapture() {
-        if (!running) return
+        if (!running || useGoogleEngine) return
         val model = voskModel ?: return
         if (!hasMicPermission()) {
             PikraState.engineStatus = "마이크 권한 없음"
@@ -510,6 +839,17 @@ class PikraService : Service() {
     }
 
     private fun stopCapture() {
+        mainHandler.removeCallbacks(resumeRunnable)
+        // 구글 SpeechRecognizer 세션 정지 — cancel()뒤 늦게 오는 onError는 speechSessionActive 가드로 무시된다.
+        mainHandler.removeCallbacks(speechWatchdog)
+        speechSessionActive = false
+        val recognizer = speechRecognizer
+        if (recognizer != null) {
+            try {
+                recognizer.cancel()
+            } catch (_: Exception) {
+            }
+        }
         val flag = captureFlag
         flag?.set(false)
         captureFlag = null
@@ -567,7 +907,7 @@ class PikraService : Service() {
         pausedUntil = now + PAUSE_AFTER_LAUNCH_MS
         inCallSinceLaunch = false
         stopCapture()
-        mainHandler.postDelayed({ if (running) startCapture() }, PAUSE_AFTER_LAUNCH_MS + 500L)
+        scheduleResume(PAUSE_AFTER_LAUNCH_MS + 500L)
 
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PICKLE_CALL_URI)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -626,9 +966,11 @@ class PikraService : Service() {
     override fun onDestroy() {
         running = false
         PikraState.isListening = false
-        if (PikraState.engineStatus != "듣기 꺼짐") PikraState.engineStatus = "서비스 종료됨"
+        if (!keepStatusOnDestroy && PikraState.engineStatus != "듣기 꺼짐") PikraState.engineStatus = "서비스 종료됨"
         mainHandler.removeCallbacksAndMessages(null)
         stopCapture()
+        destroySpeechRecognizer()
+        GlassesManager.onServiceStopped()
         releaseWakeLock()
         try {
             voskModel?.close()
@@ -655,6 +997,27 @@ class PikraService : Service() {
         const val NOTIFICATION_ID = 3001
 
         const val PICKLE_CALL_URI = "pickle://call"
+
+        /** 구글 SpeechRecognizer(기본) / Vosk 오프라인 모델(fallback) 표시 이름. */
+        const val ENGINE_NAME_GOOGLE = "구글 음성인식(SpeechRecognizer)"
+        const val ENGINE_NAME_VOSK = "Vosk 오프라인 모델"
+        const val SPEECH_RECOGNIZER_SOURCE = "구글 음성인식(SpeechRecognizer)"
+
+        /** 구글 음성인식 요청 옵션. */
+        const val SPEECH_LANGUAGE = "ko-KR"
+        const val SPEECH_MAX_RESULTS = 5
+
+        /** SpeechRecognizer는 한 문장씩 끝나므로 결과·무매치 뒤 다시 시작하는 지연. */
+        const val SPEECH_RESTART_DELAY_MS = 300L
+        const val SPEECH_BUSY_DELAY_MS = 800L
+        const val SPEECH_NETWORK_RETRY_MS = 3_000L
+
+        /** 한 세션에서 콜백이 이보다 오래 없으면 멈춘 것으로 보고 다시 시작한다. */
+        const val SPEECH_SESSION_TIMEOUT_MS = 15_000L
+
+        /** Android 13+ EXTRA_BIASING_STRINGS에 넣는 '피크라' 쪽 힌트. */
+        private val BIASING_STRINGS = arrayListOf("피크라", "피크라야", "피클", "피크라 불러", "피크라 시작")
+
         const val SAMPLE_RATE = 16000
         const val SAMPLES = 1600
 

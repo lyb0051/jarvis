@@ -56,7 +56,21 @@ class MainActivity : Activity() {
     private lateinit var diagRmsBar: ProgressBar
     private lateinit var diagHeardView: TextView
     private lateinit var diagMatchedView: TextView
+    private lateinit var diagEngineView: TextView
     private lateinit var diagSourceView: TextView
+
+    // 스마트 안경(HeyCyan) BLE 연결 섹션
+    private lateinit var glassesStatusView: TextView
+    private lateinit var glassesBatteryView: TextView
+    private lateinit var glassesPermView: TextView
+    private lateinit var glassesScanMessageView: TextView
+    private lateinit var glassesDevicesContainer: LinearLayout
+    private lateinit var glassesFindButton: Button
+    private lateinit var glassesDisconnectButton: Button
+    private lateinit var glassesReconnectButton: Button
+    private lateinit var glassesBatteryButton: Button
+    private var glassesDevicesSignature: String = ""
+    private var pendingBleScanAfterPermission = false
 
     private val diagRunnable = object : Runnable {
         override fun run() {
@@ -80,6 +94,7 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
         }
         PikraNotify.ensureChannels(this)
+        GlassesManager.init(this)
         setContentView(buildUi())
     }
 
@@ -189,6 +204,8 @@ class MainActivity : Activity() {
         diagCard.addView(diagHeardView)
         diagMatchedView = diagTextView(13f)
         diagCard.addView(diagMatchedView)
+        diagEngineView = diagTextView(12f)
+        diagCard.addView(diagEngineView)
         diagSourceView = diagTextView(12f)
         diagCard.addView(diagSourceView)
         root.addView(diagCard)
@@ -230,6 +247,63 @@ class MainActivity : Activity() {
             requestBatteryExemption()
         })
         root.addView(hint("화면이 꺼져도 계속 듣게 해요"))
+
+        // ---- 스마트 안경(HeyCyan 계열) BLE 연결 ----
+        root.addView(sectionTitle("스마트 안경 (HeyCyan)"))
+        val glassesCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            background = rounded(BG_CARD, 18f)
+        }
+        glassesStatusView = diagTextView(14f)
+        glassesCard.addView(glassesStatusView)
+        glassesBatteryView = diagTextView(13f)
+        glassesCard.addView(glassesBatteryView)
+        glassesPermView = diagTextView(12f)
+        glassesCard.addView(glassesPermView)
+
+        val gRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        glassesFindButton = Button(this).apply {
+            text = "안경 찾기"
+            textSize = 13f
+            setOnClickListener { onGlassesFindClicked() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        glassesDisconnectButton = Button(this).apply {
+            text = "연결 끊기"
+            textSize = 13f
+            setOnClickListener { GlassesManager.disconnect() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        gRow1.addView(glassesFindButton)
+        gRow1.addView(glassesDisconnectButton)
+        glassesCard.addView(gRow1)
+
+        val gRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        glassesReconnectButton = Button(this).apply {
+            text = "최근 안경 다시 연결"
+            textSize = 13f
+            setOnClickListener { GlassesManager.reconnectSaved(this@MainActivity) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        glassesBatteryButton = Button(this).apply {
+            text = "배터리 확인"
+            textSize = 13f
+            setOnClickListener { GlassesManager.requestBattery(this@MainActivity) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        gRow2.addView(glassesReconnectButton)
+        gRow2.addView(glassesBatteryButton)
+        glassesCard.addView(gRow2)
+
+        glassesScanMessageView = diagTextView(12f)
+        glassesScanMessageView.setTextColor(TEXT_SUB)
+        glassesCard.addView(glassesScanMessageView)
+
+        glassesDevicesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        glassesCard.addView(glassesDevicesContainer)
+        root.addView(glassesCard)
+        root.addView(hint("안경 설명서: 앱에 연결되지 않은 상태가 3분 지속되면 자동으로 꺼져요. 피크라가 BLE로 붙어 있는 동안 안 꺼지는지 확인해 보세요."))
 
         root.addView(sectionTitle("기록"))
         logView = TextView(this).apply {
@@ -320,11 +394,18 @@ class MainActivity : Activity() {
             "\"${PikraState.lastMatchedText}\" (${formatTime(matchedAt)})"
         } else "아직 없음"
         val source = PikraState.audioSourceName.takeIf { it.isNotBlank() } ?: "-"
+        val engine = PikraState.engineName.takeIf { it.isNotBlank() } ?: "-"
+        val rmsLine = if (PikraState.rmsIsDb) {
+            String.format(Locale.US, "마이크 소리(dB): %.1f (0~10, 클수록 큼)", rms)
+        } else {
+            String.format(Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f)", rms, PikraService.MIC_GATE_RMS)
+        }
         return listOf(
             "상태: $status",
-            String.format(Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f)", rms, PikraService.MIC_GATE_RMS),
+            rmsLine,
             "방금 들은 말: $heard",
             "호출어 매칭: $matched",
+            "인식 엔진: $engine",
             "마이크 소스: $source"
         )
     }
@@ -340,18 +421,28 @@ class MainActivity : Activity() {
         diagStatusView.setTextColor(if (listening) TEXT else TEXT_SUB)
 
         var rmsLine = lines[1]
-        if (listening && rms > 0.0 && rms < PikraService.MIC_GATE_RMS) {
+        val rmsIsDb = PikraState.rmsIsDb
+        if (!rmsIsDb && listening && rms > 0.0 && rms < PikraService.MIC_GATE_RMS) {
             rmsLine += "  — 너무 작아서 묵음 처리됨"
         }
         diagRmsTextView.text = rmsLine
-        diagRmsBar.progress = rms.toInt().coerceIn(0, RMS_BAR_MAX)
+        if (rmsIsDb) {
+            // SpeechRecognizer onRmsChanged(dB, 대략 0~10) → 막대 0~100
+            diagRmsBar.max = RMS_DB_BAR_MAX
+            diagRmsBar.progress = (rms * 10.0).toInt().coerceIn(0, RMS_DB_BAR_MAX)
+        } else {
+            diagRmsBar.max = RMS_BAR_MAX
+            diagRmsBar.progress = rms.toInt().coerceIn(0, RMS_BAR_MAX)
+        }
 
         diagHeardView.text = lines[2]
         diagHeardView.setTextColor(
             if (heardAt > 0L && now - heardAt < 15_000L) TEXT else TEXT_SUB
         )
         diagMatchedView.text = lines[3]
-        diagSourceView.text = lines[4]
+        diagEngineView.text = lines[4]
+        diagEngineView.setTextColor(TEXT_SUB)
+        diagSourceView.text = lines[5]
         diagSourceView.setTextColor(TEXT_SUB)
     }
 
@@ -396,6 +487,20 @@ class MainActivity : Activity() {
         }
         sb.appendLine("다른 앱 위에 표시: ${if (overlayOk) "허용" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (isIgnoringBatteryOptimizations()) "적용됨" else "꺼짐"}")
+        sb.appendLine("[안경 (HeyCyan BLE)]")
+        sb.appendLine("상태: ${GlassesManager.statusText}")
+        sb.appendLine(
+            "연결: ${GlassesManager.connectionState} · 기기: ${GlassesManager.activeName.ifBlank { "-" }}" +
+                " (${GlassesManager.activeMac.ifBlank { "-" }})"
+        )
+        sb.appendLine("계열: ${GlassesManager.familyText.ifBlank { "-" }} · 서비스: ${GlassesManager.serviceListText.ifBlank { "-" }}")
+        val gbp = GlassesManager.batteryPercent
+        val gbatt = if (gbp >= 0) {
+            "$gbp%" + (if (GlassesManager.batteryCharging) " (충전 중)" else "")
+        } else "확인 전"
+        sb.appendLine("배터리: $gbatt · 원문: ${GlassesManager.batteryRawHex.ifBlank { "-" }}")
+        sb.appendLine("마지막 notify: ${GlassesManager.lastNotifyHex.ifBlank { "-" }} (${GlassesManager.lastNotifyAt})")
+        sb.appendLine("블루투스 권한: ${if (GlassesManager.hasBlePermissions(this)) "허용" else "꺼짐"}")
         return sb.toString().trimEnd()
     }
 
@@ -513,6 +618,112 @@ class MainActivity : Activity() {
         listenButton.text = if (listening) "듣기 끄기" else "듣기 시작"
 
         logView.text = buildLog()
+        refreshGlasses()
+    }
+
+    // ---------------- 스마트 안경(HeyCyan BLE) UI ----------------
+
+    private fun onGlassesFindClicked() {
+        if (GlassesManager.scanning) {
+            GlassesManager.stopScan()
+            refreshGlasses()
+            return
+        }
+        if (!GlassesManager.hasBlePermissions(this)) {
+            pendingBleScanAfterPermission = true
+            requestPermissions(GlassesManager.requiredBlePermissions(), REQUEST_BLE)
+            return
+        }
+        if (!GlassesManager.isBluetoothEnabled()) {
+            Toast.makeText(this, "Bluetooth를 먼저 켜 주세요", Toast.LENGTH_SHORT).show()
+            try {
+                startActivity(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } catch (_: Exception) {
+            }
+            return
+        }
+        GlassesManager.startScan(this)
+        refreshGlasses()
+    }
+
+    private fun onGlassesDeviceConnectClicked(mac: String, name: String) {
+        if (!GlassesManager.hasBlePermissions(this)) {
+            pendingBleScanAfterPermission = true
+            requestPermissions(GlassesManager.requiredBlePermissions(), REQUEST_BLE)
+            return
+        }
+        // 안경 연결은 PikraService(포그라운드 서비스) 수명 동안 유지되므로, 꺼져 있으면 서비스를 켠다.
+        if (!PikraState.isListening) {
+            try {
+                PikraService.start(this)
+            } catch (_: Exception) {
+            }
+        }
+        GlassesManager.connect(this, mac, name)
+        refreshGlasses()
+    }
+
+    private fun refreshGlasses() {
+        if (!::glassesStatusView.isInitialized) return
+        val permOk = GlassesManager.hasBlePermissions(this)
+        val btOn = GlassesManager.isBluetoothEnabled()
+        val connected = GlassesManager.connectionState == "connected"
+
+        glassesStatusView.text = "상태: ${GlassesManager.statusText}"
+        glassesStatusView.setTextColor(if (connected) OK_COLOR else TEXT)
+
+        val bp = GlassesManager.batteryPercent
+        glassesBatteryView.text = when {
+            bp >= 0 -> "배터리: $bp%" + (if (GlassesManager.batteryCharging) " (충전 중)" else "")
+            connected && GlassesManager.batteryRawHex.isNotBlank() -> "배터리: 응답 원문 ${GlassesManager.batteryRawHex}"
+            connected -> "배터리: 아직 확인 전"
+            else -> "배터리: —"
+        }
+        glassesBatteryView.setTextColor(if (bp >= 0) TEXT else TEXT_SUB)
+
+        glassesPermView.text = when {
+            !GlassesManager.isSupported() -> "이 기기는 Bluetooth LE를 지원하지 않아요"
+            !permOk -> "블루투스 권한이 필요해요 — '안경 찾기'를 누르면 권한을 요청해요"
+            !btOn -> "Bluetooth가 꺼져 있어요"
+            else -> "블루투스 권한: 허용됨 · 기기: ${GlassesManager.activeMac.ifBlank { "연결 전" }}"
+        }
+        glassesPermView.setTextColor(if (permOk && btOn) OK_COLOR else OFF_COLOR)
+
+        glassesScanMessageView.text = GlassesManager.scanMessage
+        glassesFindButton.text = if (GlassesManager.scanning) "찾는 중… (누르면 중지)" else "안경 찾기 (10초)"
+        glassesDisconnectButton.isEnabled = connected || GlassesManager.connectionState == "connecting" || GlassesManager.autoConnect
+        glassesReconnectButton.isEnabled = GlassesManager.savedMac.isNotBlank() && !connected
+        glassesBatteryButton.isEnabled = connected
+
+        val devices = GlassesManager.snapshotDevices()
+        val sig = devices.joinToString("|") { "${it.mac}:${it.name}:${it.rssi / 10}" }
+        if (sig != glassesDevicesSignature) {
+            glassesDevicesSignature = sig
+            glassesDevicesContainer.removeAllViews()
+            for (d in devices.take(25)) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                val label = StringBuilder()
+                label.append(if (d.name.isNotBlank()) d.name else "(이름 없음)")
+                if (d.heycyanAdvertised) label.append(" · HeyCyan 광고")
+                label.append("\n${d.mac} · ${d.rssi} dBm")
+                row.addView(TextView(this).apply {
+                    text = label.toString()
+                    textSize = 12f
+                    setTextColor(TEXT)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                row.addView(Button(this).apply {
+                    text = "연결"
+                    textSize = 12f
+                    setOnClickListener { onGlassesDeviceConnectClicked(d.mac, d.name) }
+                })
+                glassesDevicesContainer.addView(row)
+            }
+        }
     }
 
     private fun buildLog(): String {
@@ -636,13 +847,24 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_BLE) {
+            val wantScan = pendingBleScanAfterPermission
+            pendingBleScanAfterPermission = false
+            if (GlassesManager.hasBlePermissions(this)) {
+                if (wantScan) GlassesManager.startScan(this)
+            } else {
+                Toast.makeText(this, "블루투스 권한이 없으면 안경을 찾을 수 없어요", Toast.LENGTH_SHORT).show()
+            }
+        }
         refresh()
     }
 
     companion object {
         private const val REQUEST_MIC = 100
         private const val REQUEST_NOTIF = 101
+        private const val REQUEST_BLE = 102
         private const val RMS_BAR_MAX = 2000
+        private const val RMS_DB_BAR_MAX = 100
         private val BG = Color.parseColor("#FFF6EC")
         private val BG_CARD = Color.parseColor("#FFFFFF")
         private val TEXT = Color.parseColor("#2B2118")

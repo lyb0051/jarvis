@@ -64,7 +64,7 @@ object GlassesWifi {
     @Volatile var lastError: String = ""
     @Volatile var selectedDownloadedText: String = ""
 
-    private const val WIFI_INFO_WAIT_MS = 4_000L
+    private const val WIFI_INFO_WAIT_MS = 8_000L
     private const val REQUEST_TIMEOUT_MS = 25_000L
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 15_000
@@ -285,6 +285,7 @@ object GlassesWifi {
         }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .setNetworkSpecifier(specifier)
             .build()
         val latch = CountDownLatch(1)
@@ -310,7 +311,7 @@ object GlassesWifi {
         try {
             cm.requestNetwork(request, cb, REQUEST_TIMEOUT_MS.toInt())
         } catch (e: SecurityException) {
-            appendLog("${stamp()} Wi-Fi 권한이 필요해요 (${e.javaClass.simpleName})")
+            appendLog("${stamp()} Wi-Fi 권한이 필요해요 (${e.javaClass.simpleName} ${e.message ?: ""})")
             networkCallback = null
             return null
         } catch (e: Exception) {

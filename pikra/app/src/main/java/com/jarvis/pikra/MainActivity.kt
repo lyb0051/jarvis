@@ -52,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var listenButton: Button
     private lateinit var wakeToneButton: Button
+    private lateinit var amplifyButton: Button
 
     // v0.1.1 실시간 진단 섹션
     private lateinit var diagStatusView: TextView
@@ -61,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var diagMatchedView: TextView
     private lateinit var diagEngineView: TextView
     private lateinit var diagSourceView: TextView
+    private lateinit var diagAmplifyView: TextView
 
     // 스마트 안경(HeyCyan) BLE 연결 섹션
     private lateinit var glassesStatusView: TextView
@@ -174,9 +176,20 @@ class MainActivity : Activity() {
             lp.topMargin = dp(6)
             layoutParams = lp
         }
+        amplifyButton = Button(this).apply {
+            textSize = 13f
+            setOnClickListener { toggleWakeAmplify() }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(6)
+            layoutParams = lp
+        }
         card.addView(listeningView)
         card.addView(listenButton)
         card.addView(wakeToneButton)
+        card.addView(amplifyButton)
         root.addView(card)
 
         // 진단 카드 (0.5초마다 갱신) — 화면 캡처 한 장으로 원인을 볼 수 있게
@@ -222,6 +235,8 @@ class MainActivity : Activity() {
         diagCard.addView(diagEngineView)
         diagSourceView = diagTextView(12f)
         diagCard.addView(diagSourceView)
+        diagAmplifyView = diagTextView(12f)
+        diagCard.addView(diagAmplifyView)
         root.addView(diagCard)
 
         root.addView(sectionTitle("권한과 설정"))
@@ -432,8 +447,30 @@ class MainActivity : Activity() {
             "방금 들은 말: $heard",
             "호출어 매칭: $matched",
             "인식 엔진: $engine",
-            "마이크 소스: $source"
+            "마이크 소스: $source",
+            amplifyDiagLine()
         )
+    }
+
+    /** 화면 꺼짐 호출어 소리 증폭 상태 한 줄 — 설정·현재 화면 상태·최근 경로·게인·입출력 RMS. */
+    private fun amplifyDiagLine(): String {
+        val enabled = PikraState.isWakeAmplifyEnabled(this)
+        val screenOn = try {
+            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        } catch (_: Exception) {
+            true
+        }
+        val mode = PikraState.amplifyMode.takeIf { it.isNotBlank() } ?: "-"
+        val gain = if (PikraState.amplifyGain > 0.0) {
+            String.format(Locale.US, "%.1f배", PikraState.amplifyGain)
+        } else "-"
+        val inRms = String.format(Locale.US, "%.0f", PikraState.amplifyInputRms)
+        val outRms = String.format(Locale.US, "%.0f", PikraState.amplifyOutputRms)
+        val note = PikraState.amplifyNote.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+        return "호출어 증폭: ${if (enabled) "켜짐(화면 꺼짐만)" else "꺼짐"}" +
+            " · 화면 ${if (screenOn) "켜짐" else "꺼짐"}" +
+            " · 최근 경로: $mode" +
+            " · 평균 게인 $gain · 입력RMS $inRms → 출력RMS $outRms$note"
     }
 
     private fun refreshDiagnostics() {
@@ -470,6 +507,8 @@ class MainActivity : Activity() {
         diagEngineView.setTextColor(TEXT_SUB)
         diagSourceView.text = lines[5]
         diagSourceView.setTextColor(TEXT_SUB)
+        diagAmplifyView.text = lines[6]
+        diagAmplifyView.setTextColor(TEXT_SUB)
     }
 
     private fun agoText(ms: Long): String = when {
@@ -515,6 +554,7 @@ class MainActivity : Activity() {
         sb.appendLine("전체 화면 알림: ${if (hasFullScreenIntentPermission()) "허용" else "꺼짐"}")
         sb.appendLine("방해 금지 모드 액세스: ${if (hasDndAccess()) "허용" else "꺼짐"}")
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(this)) "켜짐" else "꺼짐"}")
+        sb.appendLine("호출어 소리 증폭(화면 꺼짐): ${if (PikraState.isWakeAmplifyEnabled(this)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (isIgnoringBatteryOptimizations()) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (HeyCyan BLE)]")
         sb.appendLine("상태: ${GlassesManager.statusText}")
@@ -655,6 +695,12 @@ class MainActivity : Activity() {
 
         val wakeToneOn = PikraState.isWakeToneEnabled(this)
         wakeToneButton.text = if (wakeToneOn) "호출 확인음(띵): 켜짐 — 누르면 끄기" else "호출 확인음(띵): 꺼짐 — 누르면 켜기"
+        val amplifyOn = PikraState.isWakeAmplifyEnabled(this)
+        amplifyButton.text = if (amplifyOn) {
+            "화면 꺼짐 호출어 증폭: 켜짐 — 누르면 끄기"
+        } else {
+            "화면 꺼짐 호출어 증폭: 꺼짐 — 누르면 켜기"
+        }
 
         val batteryOk = isIgnoringBatteryOptimizations()
         batteryView.text = if (batteryOk) "예외 적용됨" else "꺼짐 — 예외 권장"
@@ -917,6 +963,18 @@ class MainActivity : Activity() {
         Toast.makeText(
             this,
             if (next) "호출 확인음(띵)을 켰어요" else "호출 확인음(띵)을 껐어요",
+            Toast.LENGTH_SHORT
+        ).show()
+        refresh()
+    }
+
+    private fun toggleWakeAmplify() {
+        val next = !PikraState.isWakeAmplifyEnabled(this)
+        PikraState.setWakeAmplifyEnabled(this, next)
+        Toast.makeText(
+            this,
+            if (next) "화면 꺼짐 호출어 증폭을 켰어요 (다음 인식부터 적용)"
+            else "화면 꺼짐 호출어 증폭을 껐어요 (기본 마이크 경로)",
             Toast.LENGTH_SHORT
         ).show()
         refresh()

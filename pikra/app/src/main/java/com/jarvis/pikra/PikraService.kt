@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.telecom.TelecomManager
@@ -36,6 +37,8 @@ import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.StorageService
+import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -114,6 +117,26 @@ class PikraService : Service() {
     private var captureThread: Thread? = null
     private var captureFlag: AtomicBoolean? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    // ---- 화면 꺼짐 호출어 소리 증폭(Android 13+ EXTRA_AUDIO_SOURCE 파이프) ----
+    /** 지금 진행 중인 증폭 파이프 세션. 세션이 끝나면 반드시 [stopAmplifiedSource]로 정리한다. */
+    private var ampSource: AmplifiedSource? = null
+    private var ampThread: Thread? = null
+    /** 증폭 경로가 실패한 뒤 이 시각까지는 기존 기본 마이크 경로로만 돈다. */
+    @Volatile
+    private var ampDisabledUntil = 0L
+    /** 연속 실패 횟수 — 반복될수록 기본 경로 유지 시간을 늘린다. */
+    private var ampFailureCount = 0
+    /** 이번 음성인식 세션이 증폭 파이프로 시작됐는지 / 증폭 세션에서 말소리를 실제로 받았는지. */
+    private var speechUsedAmplified = false
+    private var speechSessionHeardSpeech = false
+    /** 최근 증폭 세션의 평균 게인·입출력 RMS(진단 표시용). */
+    @Volatile
+    private var ampSessionAvgGain = 0.0
+    @Volatile
+    private var ampSessionInputRms = 0.0
+    @Volatile
+    private var ampSessionOutputRms = 0.0
 
     /** v0.1.1: 직접 합성한 두 음 차임(C6→E6)을 담은 정적 AudioTrack. 재생 지연이 없다. */
     private var wakeTrack: AudioTrack? = null
@@ -281,6 +304,7 @@ class PikraService : Service() {
 
     private fun destroySpeechRecognizer() {
         speechSessionActive = false
+        stopAmplifiedSource()
         val recognizer = speechRecognizer
         speechRecognizer = null
         if (recognizer != null) {
@@ -299,8 +323,15 @@ class PikraService : Service() {
         }
     }
 
-    private fun buildSpeechIntent(): Intent =
+    private fun buildSpeechIntent(audioSource: ParcelFileDescriptor? = null): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            if (audioSource != null) {
+                // Android 13+: 앱이 직접 읽어 증폭한 PCM을 파이프로 넘겨 구글 인식기가 이 소리를 쓰게 한다.
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioSource)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, AMP_SAMPLE_RATE)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            }
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, SPEECH_LANGUAGE)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, SPEECH_LANGUAGE)
@@ -327,6 +358,250 @@ class PikraService : Service() {
                 putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, BIASING_STRINGS)
             }
         }
+
+    // ------------------------------------------------------------------
+    // 화면 꺼짐 호출어 소리 증폭 (AudioRecord → 가변 게인/소프트 리미터 → EXTRA_AUDIO_SOURCE 파이프)
+    // ------------------------------------------------------------------
+
+    /** 화면이 꺼져 있을 때만(=호출어 감도가 떨어지는 조건) 증폭 파이프 경로를 쓴다. Android 13(API 33)+. */
+    private fun shouldUseAmplifiedSource(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        if (!PikraState.isWakeAmplifyEnabled(this)) return false
+        if (System.currentTimeMillis() < ampDisabledUntil) return false
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isInteractive.not()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 증폭 경로를 쓰지 않을 때 진단용 사유 문구. */
+    private fun amplifySkipReason(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return AMP_MODE_BASE_SDK
+        if (!PikraState.isWakeAmplifyEnabled(this)) return AMP_MODE_BASE_OFF
+        if (System.currentTimeMillis() < ampDisabledUntil) return AMP_MODE_BASE_FALLBACK
+        return AMP_MODE_BASE_SCREEN_ON
+    }
+
+    /** 증폭 경로 실패를 기록하고 한동안(1분→2분→10분) 기본 마이크 경로로만 돌게 한다. */
+    private fun noteAmplifyFailure(reason: String) {
+        ampFailureCount++
+        val cooldownMs = when {
+            ampFailureCount >= 3 -> 10 * 60_000L
+            ampFailureCount == 2 -> 2 * 60_000L
+            else -> 60_000L
+        }
+        ampDisabledUntil = System.currentTimeMillis() + cooldownMs
+        PikraState.amplifyMode = AMP_MODE_BASE_FALLBACK
+        PikraState.amplifyNote = "증폭 실패($reason) — ${cooldownMs / 1000}초 동안 기본 경로"
+    }
+
+    /** 20ms(320샘플 @16kHz) 프레임을 읽어 증폭해 파이프에 써 넣을 AudioRecord를 만든다. */
+    private fun createAmplifyAudioRecord(): AudioRecord? {
+        if (!hasMicPermission()) return null
+        val minBuf = AudioRecord.getMinBufferSize(
+            AMP_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return null
+        val bufBytes = maxOf(minBuf * 2, AMP_FRAME_SAMPLES * 2 * 8)
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            try {
+                val record = AudioRecord(
+                    source,
+                    AMP_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufBytes
+                )
+                if (record.state == AudioRecord.STATE_INITIALIZED) return record
+                releaseQuietly(record)
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /** 마이크·파이프·스레드를 준비해 증폭 파이프 세션을 시작한다. 실패하면 null. */
+    private fun startAmplifiedSource(): AmplifiedSource? {
+        stopAmplifiedSource() // 혹시 남아 있는 이전 세션이 있으면 먼저 정리한다.
+        val record = createAmplifyAudioRecord() ?: return null
+        val pipe = try {
+            ParcelFileDescriptor.createPipe()
+        } catch (_: Exception) {
+            releaseQuietly(record)
+            return null
+        }
+        val readEnd = pipe[0]
+        val writeEnd = pipe[1]
+        try {
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("recordingState=${record.recordingState}")
+            }
+        } catch (_: Exception) {
+            closeQuietly(readEnd)
+            closeQuietly(writeEnd)
+            releaseQuietly(record)
+            return null
+        }
+        val out = ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)
+        val src = AmplifiedSource(record, readEnd, out, AtomicBoolean(true))
+        ampSessionAvgGain = 0.0
+        ampSessionInputRms = 0.0
+        ampSessionOutputRms = 0.0
+        ampSource = src
+        ampThread = Thread({ amplifyCaptureLoop(src) }, "pikra-amp").apply {
+            priority = Thread.NORM_PRIORITY + 2
+            start()
+        }
+        return src
+    }
+
+    /**
+     * 증폭 파이프 세션을 정리한다(세션 종료·오류·정지·서비스 종료 때 항상 호출).
+     * 마이크 정지·파이프 닫기·스레드 종료·AudioRecord release까지 해서 마이크가 남지 않게 한다.
+     */
+    private fun stopAmplifiedSource() {
+        val src = ampSource ?: return
+        ampSource = null
+        src.flag.set(false)
+        try {
+            src.record.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            src.out.close() // AutoCloseOutputStream — writeEnd(ParcelFileDescriptor)까지 닫는다.
+        } catch (_: Exception) {
+        }
+        closeQuietly(src.readEnd)
+        val t = ampThread
+        ampThread = null
+        if (t != null && Thread.currentThread() !== t) {
+            t.interrupt()
+            try {
+                t.join(300L)
+            } catch (_: InterruptedException) {
+            }
+        }
+        releaseQuietly(src.record)
+        publishAmplifyStats()
+    }
+
+    private fun releaseQuietly(record: AudioRecord) {
+        try {
+            record.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeQuietly(pfd: ParcelFileDescriptor) {
+        try {
+            pfd.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun publishAmplifyStats() {
+        PikraState.amplifyGain = ampSessionAvgGain
+        PikraState.amplifyInputRms = ampSessionInputRms
+        PikraState.amplifyOutputRms = ampSessionOutputRms
+    }
+
+    /**
+     * 호출어 인식용 PCM을 직접 읽어(20ms 프레임) 소프트웨어로 증폭해 파이프로 흘려보낸다.
+     * - 목표 RMS(AMP_TARGET_RMS)로 끌어올리는 가변 게인(1~8배). 아주 작은 소리일수록 더 키운다.
+     * - 큰 소리는 소프트 리미터(tanh)로 눌러 클리핑을 막는다.
+     * - 거의 무음(AMP_MIN_INPUT_RMS 미만)인 구간은 잡음만 커지지 않게 0으로 보낸다.
+     */
+    private fun amplifyCaptureLoop(src: AmplifiedSource) {
+        val frame = ShortArray(AMP_FRAME_SAMPLES)
+        val outBytes = ByteArray(AMP_FRAME_SAMPLES * 2)
+        var gain = 1.0
+        var totalGain = 0.0
+        var totalInRms = 0.0
+        var totalOutRms = 0.0
+        var frames = 0L
+        var lastPostedAt = 0L
+        try {
+            while (src.flag.get() && running) {
+                val read = src.record.read(frame, 0, frame.size)
+                if (read < 0) break
+                if (read == 0) continue
+                var sumIn = 0.0
+                for (i in 0 until read) {
+                    val v = frame[i].toDouble()
+                    sumIn += v * v
+                }
+                val inRms = Math.sqrt(sumIn / read)
+                val silent = inRms < AMP_MIN_INPUT_RMS
+                val desired = if (silent) 1.0 else (AMP_TARGET_RMS / inRms).coerceIn(1.0, AMP_MAX_GAIN)
+                gain += (desired - gain) *
+                    (if (desired > gain) AMP_ATTACK_COEF else AMP_RELEASE_COEF)
+                var sumOut = 0.0
+                for (i in 0 until read) {
+                    val y = if (silent) 0.0 else softLimit(frame[i].toDouble() * gain)
+                    val v = y.toInt().coerceIn(-32768, 32767)
+                    outBytes[i * 2] = (v and 0xFF).toByte()
+                    outBytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                    sumOut += y * y
+                }
+                src.out.write(outBytes, 0, read * 2)
+                val outRms = Math.sqrt(sumOut / read)
+                totalGain += gain
+                totalInRms += inRms
+                totalOutRms += outRms
+                frames++
+                val now = System.currentTimeMillis()
+                if (now - lastPostedAt >= RMS_UPDATE_INTERVAL_MS) {
+                    lastPostedAt = now
+                    ampSessionAvgGain = totalGain / frames
+                    ampSessionInputRms = totalInRms / frames
+                    ampSessionOutputRms = totalOutRms / frames
+                    publishAmplifyStats()
+                }
+            }
+        } catch (_: IOException) {
+            // 인식기가 파이프 읽기 끝을 닫았을 때(세션 종료) 또는 정지 중에 정상적으로 날 수 있다.
+        } catch (_: Exception) {
+        } finally {
+            val endedByItself = src.flag.get()
+            src.flag.set(false)
+            if (frames > 0) {
+                ampSessionAvgGain = totalGain / frames
+                ampSessionInputRms = totalInRms / frames
+                ampSessionOutputRms = totalOutRms / frames
+            }
+            publishAmplifyStats()
+            if (endedByItself) {
+                // 파이프가 먼저 닫혔는데 콜백도 없으면 멈춘 세션으로 보고 잠시 뒤 다시 시작한다.
+                val callbackAtEnd = lastSpeechCallbackAt
+                mainHandler.postDelayed({
+                    if (running && speechSessionActive && ampSource === src && lastSpeechCallbackAt <= callbackAtEnd) {
+                        destroySpeechRecognizer()
+                        scheduleResume(SPEECH_RESTART_DELAY_MS)
+                    }
+                }, 1_200L)
+            }
+        }
+    }
+
+    /** 0.78 풀스케일 아래는 그대로, 위는 tanh로 부드럽게 눌러 클리핑을 막는다. */
+    private fun softLimit(v: Double): Double {
+        val limit = AMP_SOFT_LIMIT
+        val peak = 32767.0
+        return when {
+            v > limit -> limit + (peak - limit) * Math.tanh((v - limit) / (peak - limit))
+            v < -limit -> -limit - (peak - limit) * Math.tanh((-v - limit) / (peak - limit))
+            else -> v
+        }
+    }
 
     private fun startSpeechRecognition() {
         if (!running || !useGoogleEngine) return
@@ -371,7 +646,45 @@ class PikraService : Service() {
         speechSessionActive = true
         speechSessionStartedAt = System.currentTimeMillis()
         lastSpeechCallbackAt = speechSessionStartedAt
+        speechUsedAmplified = false
+        speechSessionHeardSpeech = false
         if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
+
+        // 화면이 꺼져 있으면(호출어 감도가 떨어지는 조건) 앱이 직접 마이크를 읽어 소프트웨어로 증폭한 PCM을
+        // EXTRA_AUDIO_SOURCE 파이프로 구글 인식기에 넘긴다. 화면이 켜져 있거나 실패하면 기존 기본 마이크 경로.
+        if (shouldUseAmplifiedSource()) {
+            val amp = startAmplifiedSource()
+            if (amp != null) {
+                PikraState.audioSourceName = AMP_SOURCE_NAME
+                try {
+                    holdBeepMuted(BEEP_MUTE_START_WINDOW_MS)
+                    recognizer.startListening(buildSpeechIntent(amp.readEnd))
+                    closeQuietly(amp.readEnd) // 인식 서비스가 사본을 받아 갔으니 우리 쪽 읽기 끝은 닫는다.
+                    speechUsedAmplified = true
+                    PikraState.amplifyMode = AMP_MODE_ACTIVE
+                    mainHandler.removeCallbacks(speechWatchdog)
+                    mainHandler.postDelayed(speechWatchdog, SPEECH_SESSION_TIMEOUT_MS)
+                    return
+                } catch (e: Exception) {
+                    speechSessionActive = false
+                    stopAmplifiedSource()
+                    unmuteRecognizerBeeps()
+                    noteAmplifyFailure("시작 예외 ${e.javaClass.simpleName}")
+                    PikraState.setEngineStatus("호출어 증폭 시작 실패 — 기본 경로로 다시 시도")
+                    destroySpeechRecognizer()
+                    scheduleResume(600L)
+                    return
+                }
+            }
+            noteAmplifyFailure("마이크 준비 실패")
+            speechSessionActive = false
+            PikraState.setEngineStatus("호출어 증폭 준비 실패 — 기본 경로로 다시 시도")
+            destroySpeechRecognizer()
+            scheduleResume(600L)
+            return
+        }
+        PikraState.amplifyMode = amplifySkipReason()
+        PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
         try {
             holdBeepMuted(BEEP_MUTE_START_WINDOW_MS)
             recognizer.startListening(buildSpeechIntent())
@@ -401,6 +714,7 @@ class PikraService : Service() {
         override fun onBeginningOfSpeech() {
             if (!running || !speechSessionActive) return
             lastSpeechCallbackAt = System.currentTimeMillis()
+            speechSessionHeardSpeech = true
             // 상태 문구는 바꾸지 않는다(말 듣는 중/인식 중 같은 표현이 깜빡이지 않게).
         }
 
@@ -427,6 +741,7 @@ class PikraService : Service() {
             lastSpeechCallbackAt = System.currentTimeMillis()
             speechSessionActive = false
             mainHandler.removeCallbacks(speechWatchdog)
+            stopAmplifiedSource()
             handleSpeechError(error)
         }
 
@@ -435,11 +750,18 @@ class PikraService : Service() {
             lastSpeechCallbackAt = System.currentTimeMillis()
             speechSessionActive = false
             mainHandler.removeCallbacks(speechWatchdog)
+            stopAmplifiedSource()
             val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             if (!candidates.isNullOrEmpty()) {
+                speechSessionHeardSpeech = true
                 // 실제로 말을 들은 세션 — 정상 흐름이므로 오류 카운터를 초기화한다.
                 consecutiveSpeechErrors = 0
                 speechErrorStatusShown = false
+                if (speechUsedAmplified) {
+                    // 증폭 파이프 경로로 말을 받아 적었다 — 실패 카운터·안내를 초기화한다.
+                    ampFailureCount = 0
+                    PikraState.amplifyNote = ""
+                }
             }
             handleSpeechCandidates(candidates, isFinal = true)
             if (System.currentTimeMillis() < pausedUntil) return // 호출 감지 → triggerPickleCall이 재시작을 예약하고 차임을 냄
@@ -455,6 +777,11 @@ class PikraService : Service() {
             if (!candidates.isNullOrEmpty()) {
                 speechErrorStatusShown = false
                 consecutiveSpeechErrors = 0
+                speechSessionHeardSpeech = true
+                if (speechUsedAmplified) {
+                    ampFailureCount = 0
+                    PikraState.amplifyNote = ""
+                }
             }
             handleSpeechCandidates(candidates, isFinal = false)
         }
@@ -480,6 +807,20 @@ class PikraService : Service() {
     }
 
     private fun handleSpeechError(error: Int) {
+        // 증폭 파이프를 이 기기의 구글 인식기가 받아주지 못하면(말을 한 번도 못 듣고 AUDIO/CLIENT/BUSY 오류)
+        // 서비스 전체를 멈추지 말고 기본 마이크 경로로 되돌린다.
+        if (speechUsedAmplified && !speechSessionHeardSpeech &&
+            (error == SpeechRecognizer.ERROR_AUDIO ||
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
+        ) {
+            unmuteRecognizerBeeps()
+            noteAmplifyFailure(speechErrorName(error))
+            destroySpeechRecognizer()
+            PikraState.setEngineStatus("호출어 증폭 경로 오류(${speechErrorName(error)}) — 기본 마이크 경로로 전환")
+            scheduleResume(800L)
+            return
+        }
         when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                 unmuteRecognizerBeeps()
@@ -504,6 +845,15 @@ class PikraService : Service() {
                     consecutiveSpeechErrors = 0
                 } else {
                     consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
+                }
+                if (speechUsedAmplified && !speechSessionHeardSpeech &&
+                    sessionMs < AMP_SHORT_SESSION_MS && consecutiveSpeechErrors >= 3
+                ) {
+                    // 증폭 파이프를 받아주지 않아 곧바로 빈 세션만 반복되는 경우 — 기본 마이크 경로로 되돌린다.
+                    noteAmplifyFailure("빈 세션 반복")
+                    destroySpeechRecognizer()
+                    scheduleResume(800L)
+                    return
                 }
                 scheduleResume(restartDelayWithBackoff())
             }
@@ -866,7 +1216,13 @@ class PikraService : Service() {
         val clickAt = PikraState.lastClickAt(this)
         if (clickAt > 0L && System.currentTimeMillis() - clickAt < IN_CALL_SETUP_GRACE_MS) return true
         return try {
-            am.activeRecordingConfigurations.any { !it.isClientSilenced }
+            val ownSession = ampSource?.record?.audioSessionId ?: 0
+            am.activeRecordingConfigurations.any { cfg ->
+                if (cfg.isClientSilenced) false
+                // 화면 꺼짐 증폭용으로 우리가 직접 연 마이크(AudioRecord)는 통화가 아니다.
+                else if (ownSession > 0 && cfg.clientAudioSessionId == ownSession) false
+                else true
+            }
         } catch (_: Exception) {
             false
         }
@@ -1062,6 +1418,7 @@ class PikraService : Service() {
 
     private fun stopCapture() {
         mainHandler.removeCallbacks(resumeRunnable)
+        stopAmplifiedSource()
         // 구글 SpeechRecognizer 세션 정지 — cancel()뒤 늦게 오는 onError는 speechSessionActive 가드로 무시된다.
         mainHandler.removeCallbacks(speechWatchdog)
         speechSessionActive = false
@@ -1230,6 +1587,14 @@ class PikraService : Service() {
         super.onDestroy()
     }
 
+    /** 화면 꺼짐용 증폭 파이프 세션 자원 묶음. 생성한 스레드가 PCM을 게인 적용해 out으로 써 넣는다. */
+    private class AmplifiedSource(
+        val record: AudioRecord,
+        val readEnd: ParcelFileDescriptor,
+        val out: OutputStream,
+        val flag: AtomicBoolean
+    )
+
     companion object {
         const val ACTION_START = "com.jarvis.pikra.action.START"
         const val ACTION_STOP = "com.jarvis.pikra.action.STOP"
@@ -1287,6 +1652,23 @@ class PikraService : Service() {
             "피크라", "비크라", "비켜라", "피켜라", "삐크라", "삐켜라",
             "피크리", "비크리", "피크라야", "피클", "피크라 불러", "피크라 시작"
         )
+
+        /** 화면 꺼짐 호출어 소리 증폭 파이프(16kHz mono PCM16, 20ms=320샘플 프레임). */
+        const val AMP_SAMPLE_RATE = 16000
+        const val AMP_FRAME_SAMPLES = 320
+        const val AMP_TARGET_RMS = 2800.0
+        const val AMP_MAX_GAIN = 8.0
+        const val AMP_MIN_INPUT_RMS = 28.0
+        const val AMP_SOFT_LIMIT = 32767.0 * 0.78
+        const val AMP_ATTACK_COEF = 0.5
+        const val AMP_RELEASE_COEF = 0.08
+        const val AMP_SHORT_SESSION_MS = 2_500L
+        const val AMP_SOURCE_NAME = "증폭 파이프(VOICE_RECOGNITION→SpeechRecognizer)"
+        const val AMP_MODE_ACTIVE = "증폭 경로 사용(화면 꺼짐)"
+        const val AMP_MODE_BASE_SCREEN_ON = "기본 마이크 경로(화면 켜짐)"
+        const val AMP_MODE_BASE_OFF = "기본 마이크 경로(증폭 설정 꺼짐)"
+        const val AMP_MODE_BASE_SDK = "기본 마이크 경로(Android 13 미만)"
+        const val AMP_MODE_BASE_FALLBACK = "기본 마이크 경로(증폭 실패 후 대기)"
 
         const val SAMPLE_RATE = 16000
         const val SAMPLES = 1600

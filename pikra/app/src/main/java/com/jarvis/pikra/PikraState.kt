@@ -120,6 +120,30 @@ object PikraState {
     @Volatile
     var lastKeyguardStatus: String = ""
 
+    /**
+     * 화면 꺼짐 호출어 소리 증폭(Android 13+ EXTRA_AUDIO_SOURCE 파이프) 진단 상태.
+     * MainActivity 진단 카드·로그에 한 줄로 보인다.
+     * amplifyMode 예: "증폭 경로 사용(화면 꺼짐)" / "기본 마이크 경로(화면 켜짐)"
+     */
+    @Volatile
+    var amplifyMode: String = ""
+
+    /** 최근 증폭 세션에서 적용한 평균 게인(배). */
+    @Volatile
+    var amplifyGain: Double = 0.0
+
+    /** 최근 증폭 세션의 입력 RMS(증폭 전, 16bit 선형). */
+    @Volatile
+    var amplifyInputRms: Double = 0.0
+
+    /** 최근 증폭 세션의 출력 RMS(증폭·리미팅 후, 16bit 선형). */
+    @Volatile
+    var amplifyOutputRms: Double = 0.0
+
+    /** 증폭 경로 실패·폴백 사유(짧은 한 줄). */
+    @Volatile
+    var amplifyNote: String = ""
+
     @Volatile
     private var pendingTarget: String? = null
 
@@ -215,5 +239,17 @@ object PikraState {
 
     fun setWakeToneEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_WAKE_TONE, enabled).apply()
+    }
+
+    // ---- 화면 꺼짐 호출어 소리 증폭 켜기/끄기 (기본 켜짐) ----
+    // 화면이 꺼져 있을 때만 앱이 마이크를 직접 읽어 소프트웨어로 키운 소리를 구글 인식기에 넘긴다.
+    // 진단용으로 끌 수 있게 토글을 둔다(끄면 화면 꺼짐에서도 기존 기본 마이크 경로).
+    private const val KEY_WAKE_AMPLIFY = "wake_amplify_enabled"
+
+    fun isWakeAmplifyEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_WAKE_AMPLIFY, true)
+
+    fun setWakeAmplifyEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_WAKE_AMPLIFY, enabled).apply()
     }
 }

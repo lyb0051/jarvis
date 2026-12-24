@@ -1534,7 +1534,12 @@ class PikraService : Service() {
     /** '통화 시작' 버튼을 누른 직후의 짧은 유예 시간인지. */
     private fun withinClickGrace(): Boolean {
         val clickAt = PikraState.lastClickAt(this)
-        return clickAt > 0L && System.currentTimeMillis() - clickAt < IN_CALL_SETUP_GRACE_MS
+        val now = System.currentTimeMillis()
+        if (clickAt <= 0L || now - clickAt >= IN_CALL_SETUP_GRACE_MS) return false
+        // 안경 버튼으로 통화 끊기를 요청한 뒤에는 시작 클릭 유예를 무시해 통화 종료를 바로 감지한다.
+        // (짧은 통화를 버튼으로 끊었을 때 20초 유예가 남아 통화 중으로 계속 잡히는 것을 막는다.)
+        if (PikraState.endCallRequestedAtMs > clickAt) return false
+        return true
     }
 
     /** 우리 앱이 지금 마이크를 잡고 있는지(인식기 세션·증폭 파이프·Vosk 캡처). */
@@ -2003,16 +2008,44 @@ class PikraService : Service() {
 
     /**
      * 안경 뒤쪽 터치 키가 눌렸을 때(0x59 프레임) 호출어 인식 없이 피클 통화를 연다.
-     * 통화 중·호출 직후 대기 중·쿨다운 중이면 무시하고, 0x59 스트림이 여러 패킷이어도 한 번만 발동한다.
+     *  · 통화 중에 다시 누르면: 접근성 서비스에 통화 종료 버튼 찾아 누르기를 요청한다(앱 코드에선 특정 라벨을 알 수 없으므로).
+     *  · 통화 여는 중(pending, 아직 통화 아님)·호출 직후 대기 중·쿨다운 중이면 지금처럼 무시한다.
+     *  · 0x59 스트림이 여러 패킷이어도 GlassesManager의 BUTTON_DEBOUNCE_MS(1.5초)로 한 번만 발동한다.
      */
     private fun handleGlassesButtonPressed() {
         if (!running) return
         val now = System.currentTimeMillis()
+        if (isInCall()) {
+            // 통화 중 재누름 — 이미 끊기 요청을 처리 중이면 중복 무시.
+            if (PikraState.isEndCallPending(now)) {
+                PikraState.lastGlassesButtonNote = "통화 끊기 처리 중 — 중복 무시"
+                return
+            }
+            val targetPkg = try {
+                resolvePicklePackage(Intent(Intent.ACTION_VIEW, Uri.parse(PICKLE_CALL_URI)))
+            } catch (_: Exception) {
+                null
+            } ?: PikraState.lastLaunchPkg(this).takeIf { it.isNotBlank() }
+            if (PikraState.beginEndCallRequest(targetPkg, now)) {
+                PikraState.lastGlassesButtonNote = "통화 끊기 시도"
+                if (!PikraAccessibilityService.kickEndCall()) {
+                    PikraState.finishEndCall("실패 — 접근성 서비스 연결 안 됨", null, null)
+                }
+            } else {
+                PikraState.lastGlassesButtonNote = "통화 끊기 직후 — 무시"
+            }
+            return
+        }
+        // 통화 여는 중(자동 클릭 창 살아 있음, 아직 통화 아님)에 눌린 것이면 지금처럼 무시한다.
+        if (PikraState.isPendingActive(now)) {
+            PikraState.lastGlassesButtonNote = "통화 여는 중 — 무시"
+            return
+        }
         if (now < cooldownUntil) return
         if (now < pausedUntil) return
-        if (isInCall()) return
         PikraState.lastMatchedText = "안경 버튼"
         PikraState.lastMatchedAt = now
+        PikraState.lastGlassesButtonNote = "피클 통화 열기"
         cooldownUntil = now + WAKE_COOLDOWN_MS
         triggerPickleCall()
     }

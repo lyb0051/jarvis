@@ -2,6 +2,9 @@ package com.jarvis.pikra
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 피크라 듣기 서비스와 접근성 서비스가 같은 프로세스에서 나눠 쓰는 상태.
@@ -211,6 +214,92 @@ object PikraState {
         launchHandledAt = launchAt
         return true
     }
+
+    // ---- 안경 버튼 재누름으로 통화 끊기 ----
+    // 통화 중 안경 뒤쪽 버튼(0x59)을 다시 누르면 접근성 서비스가 피클 통화 화면에서 '통화 종료' 버튼을 찾아 누른다.
+    // 요청 한 번당 [END_CALL_WINDOW_MS] 안에서만 150ms 간격으로 찾아 보고, 성공/실패/못 찾음을 진단 로그에 남긴다.
+    const val END_CALL_WINDOW_MS = 3_000L
+
+    @Volatile
+    private var endCallRequestedAt: Long = 0L
+
+    @Volatile
+    private var endCallUntil: Long = 0L
+
+    @Volatile
+    private var endCallTarget: String? = null
+
+    @Volatile
+    private var endCallOpen: Boolean = false
+
+    /** 마지막으로 통화 종료 버튼 클릭이 성공한 시각 — 같은 버튼 스트림의 후속 패킷이 또 끊기를 시도하지 않게 잠깐 무시한다. */
+    @Volatile
+    private var endCallSuccessAt: Long = 0L
+
+    /** 마지막으로 통화 끊기를 요청한 시각(0이면 없음). 시작 클릭 유예(withinClickGrace)를 무시할지 판단할 때도 쓴다. */
+    val endCallRequestedAtMs: Long
+        get() = endCallRequestedAt
+
+    /** 진단 로그 [기록]에 한 줄로 보이는 마지막 통화 끊기 결과. 예: "12월 24일 15:30:12 — 통화 종료 버튼 클릭 성공 ('통화 종료')" */
+    @Volatile
+    var lastEndCallNote: String = ""
+
+    /** 끊기 버튼을 못 찾았을 때 진단용으로 남기는 후보 라벨(짧은 클릭 가능 노드 글자). */
+    @Volatile
+    var lastEndCallCandidates: String = ""
+
+    /** 마지막 안경 버튼(0x59)이 한 일 — "피클 통화 열기", "통화 끊기 시도", "통화 여는 중 — 무시" 등. */
+    @Volatile
+    var lastGlassesButtonNote: String = ""
+
+    /** 통화 끊기 요청을 시작한다. 이미 처리 중인 요청(창 안)이 있으면 false를 돌려 중복 요청을 무시한다. */
+    @Synchronized
+    fun beginEndCallRequest(targetPackage: String?, now: Long = System.currentTimeMillis()): Boolean {
+        if (endCallOpen && now <= endCallUntil) return false
+        // 방금 성공한 뒤(4초 안) 들어오는 0x59 후속 패킷·연타로는 다시 끊기를 시도하지 않는다.
+        if (endCallSuccessAt > 0L && now - endCallSuccessAt in 0..END_CALL_SUCCESS_SUPPRESS_MS) return false
+        endCallRequestedAt = now
+        endCallUntil = now + END_CALL_WINDOW_MS
+        endCallTarget = targetPackage
+        endCallOpen = true
+        return true
+    }
+
+    /** 지금 통화 끊기 요청을 처리 중인지(요청 후 [END_CALL_WINDOW_MS] 안). */
+    @Synchronized
+    fun isEndCallPending(now: Long = System.currentTimeMillis()): Boolean =
+        endCallOpen && now <= endCallUntil
+
+    /** 아직 결과가 기록되지 않은 끊기 요청이 있는지(창이 지났으면 true → 호출 쪽에서 '못 찾음'으로 마무리). */
+    @Synchronized
+    fun isEndCallOpen(): Boolean = endCallOpen
+
+    @Synchronized
+    fun isEndCallAllowedPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank() || pkg == OWN_PACKAGE) return false
+        val target = endCallTarget
+        return target.isNullOrBlank() || pkg == target
+    }
+
+    /** 통화 끊기 요청을 결과(성공/실패/못 찾음)로 마무리하고 진단 기록을 남긴다. */
+    @Synchronized
+    fun finishEndCall(
+        result: String,
+        buttonLabel: String?,
+        candidates: String? = null,
+        success: Boolean = false
+    ): Boolean {
+        if (!endCallOpen) return false
+        endCallOpen = false
+        if (success) endCallSuccessAt = System.currentTimeMillis()
+        val time = SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date())
+        val labelPart = if (!buttonLabel.isNullOrBlank()) " ('$buttonLabel')" else ""
+        lastEndCallNote = "$time — $result$labelPart"
+        lastEndCallCandidates = candidates?.trim().orEmpty()
+        return true
+    }
+
+    private const val END_CALL_SUCCESS_SUPPRESS_MS = 4_000L
 
     private const val PREFS = "pikra_status"
 

@@ -24,11 +24,40 @@ import java.util.Locale
  * 2) 피클 앱 알림으로 오는 기계용 신호(pikra:photo / pikra:video-start / pikra:video-stop)를 감지해
  *    안경에 사진/동영상 BLE 명령을 보낸다. 통화 중에는 피크라가 마이크를 못 쓰므로 이 경로가 통화 중 촬영의 다리 역할을 한다.
  *    (알림 본문을 읽으므로 accessibility_service_config.xml의 eventTypes에 typeNotificationStateChanged 가 필요하다.)
+ *
+ * 3) 통화 중 안경 뒤쪽 버튼(0x59)을 다시 누르면([PikraState.isEndCallPending]) 통화 중일 때만·요청 직후 3초 창 안에서만
+ *    피클 화면 트리의 '통화 종료' 버튼을 찾아 누른다. 성공/실패/못 찾음과 후보 라벨을 진단 로그에 남긴다.
  */
 class PikraAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
+
+    /** 통화 끊기 버튼 찾기 폴링 상태와, 못 찾았을 때 진단 로그에 남길 후보 라벨 모음. */
+    private var endCallPolling = false
+    private val endCallCandidates = LinkedHashSet<String>()
+
+    private val endCallRunnable = object : Runnable {
+        override fun run() {
+            if (!PikraState.isEndCallOpen()) {
+                endCallPolling = false
+                return
+            }
+            if (!PikraState.isEndCallPending()) {
+                // 요청 후 3초 창 안에서 못 찾았다 — 진단 로그에 '못 찾음'과 후보 라벨을 남긴다.
+                endCallPolling = false
+                PikraState.finishEndCall("통화 종료 버튼 못 찾음", null, endCallCandidates.joinToString(" | "))
+                endCallCandidates.clear()
+                return
+            }
+            scanEndCallOnce()
+            if (PikraState.isEndCallPending()) {
+                handler.postDelayed(this, POLL_INTERVAL_MS)
+            } else {
+                endCallPolling = false
+            }
+        }
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -58,7 +87,10 @@ class PikraAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) instance = null
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(endCallRunnable)
         polling = false
+        endCallPolling = false
+        endCallCandidates.clear()
         super.onDestroy()
     }
 
@@ -70,6 +102,16 @@ class PikraAccessibilityService : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             handleNotificationSignal(event)
             return
+        }
+        // 안경 버튼으로 통화 끊기를 요청한 직후: 피클 창 이벤트가 올 때마다 종료 버튼을 찾아 누른다.
+        if (PikraState.isEndCallPending()) {
+            val endPkg = event.packageName?.toString()
+            if (endPkg == PikraState.OWN_PACKAGE) {
+                ensureEndCallPolling()
+            } else if (PikraState.isEndCallAllowedPackage(endPkg)) {
+                scanEndCallOnce()
+                ensureEndCallPolling()
+            }
         }
         if (!PikraState.isPendingActive()) return
         val pkg = event.packageName?.toString()
@@ -88,6 +130,13 @@ class PikraAccessibilityService : AccessibilityService() {
         if (polling) return
         polling = true
         handler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    /** 통화 종료 버튼 찾기 폴링 — 요청 창(3초)이 끝나면 스스로 멈춘다. */
+    private fun ensureEndCallPolling() {
+        if (endCallPolling) return
+        endCallPolling = true
+        handler.postDelayed(endCallRunnable, POLL_INTERVAL_MS)
     }
 
     // ---------------- 피클 채팅 신호(알림) → 안경 명령 ----------------
@@ -260,6 +309,118 @@ class PikraAccessibilityService : AccessibilityService() {
         return partial
     }
 
+    // ---------------- 안경 버튼 재누름 → 통화 끊기 ----------------
+
+    /**
+     * 통화 중일 때만 호출된다. 피클 화면 트리에서 '통화 종료' 버튼을 찾아 한 번 누른다.
+     *  · 클릭 성공/실패를 진단 기록으로 남기고 끝내고, 아직 못 찾았으면 폴링이 창 끝까지 이어서 다시 본다.
+     */
+    private fun scanEndCallOnce() {
+        if (!PikraState.isEndCallPending()) return
+        for (root in collectRoots()) {
+            val pkg = try {
+                root.packageName?.toString()
+            } catch (_: Exception) {
+                null
+            }
+            if (!PikraState.isEndCallAllowedPackage(pkg)) continue
+            val hit = findEndCallButton(root, endCallCandidates) ?: continue
+            val clicked = try {
+                hit.second.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Exception) {
+                false
+            }
+            if (clicked) {
+                PikraState.finishEndCall("통화 종료 버튼 클릭 성공", hit.first, null, success = true)
+            } else {
+                PikraState.finishEndCall(
+                    "통화 종료 버튼 클릭 실패",
+                    hit.first,
+                    endCallCandidates.joinToString(" | ")
+                )
+            }
+            endCallCandidates.clear()
+            endCallPolling = false
+            handler.removeCallbacks(endCallRunnable)
+            return
+        }
+    }
+
+    /**
+     * 화면 트리에서 통화 종료 버튼을 찾는다. 정확 일치를 먼저 고르고, 부분 일치는 '통화'+'종료/끊' 조합·영문 end call/hang up 계열만.
+     *  · '통화 시작' 계열 라벨은 절대 고르지 않는다.
+     *  · 실패 진단을 위해 짧은 클릭 가능 노드 라벨을 candidates에 모아 둔다(최대 15개).
+     */
+    private fun findEndCallButton(
+        root: AccessibilityNodeInfo,
+        candidates: MutableSet<String>
+    ): Pair<String, AccessibilityNodeInfo>? {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var partial: Pair<String, AccessibilityNodeInfo>? = null
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            val labels = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+            for (raw in labels) {
+                val label = raw.trim()
+                if (label.isEmpty()) continue
+                val compact = label.replace(WHITESPACE_REGEX, "").lowercase(Locale.ROOT)
+                if (compact.length <= MAX_CANDIDATE_LABEL_LEN && candidates.size < MAX_CANDIDATES &&
+                    isClickableOrInsideClickable(node)
+                ) {
+                    candidates.add(label)
+                }
+                if (isStartCallLabel(compact)) continue
+                if (compact in EXACT_END_CALL_LABELS) {
+                    return label to findClickable(node)
+                }
+                if (partial == null && isPartialEndCallLabel(compact)) {
+                    partial = label to findClickable(node)
+                }
+            }
+            if (depth < MAX_DEPTH) {
+                for (i in 0 until node.childCount) {
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    queue.add(child to (depth + 1))
+                }
+            }
+        }
+        return partial
+    }
+
+    private fun isStartCallLabel(compact: String): Boolean =
+        compact in EXACT_BUTTON_LABELS ||
+            (compact.contains("통화") && compact.contains("시작")) ||
+            compact.contains("startcall") || compact.contains("callstart")
+
+    private fun isPartialEndCallLabel(compact: String): Boolean {
+        if (compact.length > MAX_CANDIDATE_LABEL_LEN) return false
+        if (compact.contains("통화") && (compact.contains("종료") || compact.contains("끊"))) return true
+        if (compact.contains("endcall") || compact.contains("hangup")) return true
+        return false
+    }
+
+    private fun isClickableOrInsideClickable(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.isClickable) return true
+            current = try {
+                current.parent
+            } catch (_: Exception) {
+                null
+            }
+            depth++
+        }
+        return false
+    }
+
     /** 버튼 글자가 눌리는 노드 자체가 아니면 위로 올라가며 클릭 가능한 부모를 찾는다. */
     private fun findClickable(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
         var current: AccessibilityNodeInfo? = node
@@ -280,6 +441,15 @@ class PikraAccessibilityService : AccessibilityService() {
         private val EXACT_BUTTON_LABELS = setOf(
             "통화시작", "통화시작하기", "통화연결", "전화걸기", "통화걸기"
         )
+
+        /** 공백 제거·소문자 변환 후 정확 일치로 고르는 통화 종료 버튼 라벨. */
+        private val EXACT_END_CALL_LABELS = setOf(
+            "통화종료", "통화종료하기", "통화끊기", "끊기", "종료", "종료하기",
+            "endcall", "end", "hangup", "hangupcall"
+        )
+
+        private const val MAX_CANDIDATE_LABEL_LEN = 24
+        private const val MAX_CANDIDATES = 15
 
         /** 피클 채팅 신호 문구(소문자·공백 제거 후 부분 일치) → 안경 명령. */
         private val SIGNAL_TOKENS = listOf(
@@ -314,6 +484,26 @@ class PikraAccessibilityService : AccessibilityService() {
                 svc.scanOnce()
                 if (PikraState.isPendingActive()) svc.ensurePolling()
             }
+        }
+
+        /**
+         * 안경 버튼으로 통화 끊기를 요청한 직후 호출 — 접근성 서비스가 연결돼 있으면 바로 종료 버튼 찾기를 시작한다.
+         * 연결돼 있지 않으면 false를 돌려 호출 쪽(PikraService)이 '접근성 서비스 연결 안 됨'으로 기록하게 한다.
+         */
+        fun kickEndCall(): Boolean {
+            val svc = instance ?: return false
+            svc.handler.post {
+                if (!PikraState.isEndCallOpen()) return@post
+                svc.endCallCandidates.clear()
+                svc.scanEndCallOnce()
+                if (PikraState.isEndCallPending()) {
+                    svc.ensureEndCallPolling()
+                } else if (PikraState.isEndCallOpen()) {
+                    PikraState.finishEndCall("통화 종료 버튼 못 찾음", null, svc.endCallCandidates.joinToString(" | "))
+                    svc.endCallCandidates.clear()
+                }
+            }
+            return true
         }
     }
 }

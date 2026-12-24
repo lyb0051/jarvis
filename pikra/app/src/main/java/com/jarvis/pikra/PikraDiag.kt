@@ -101,7 +101,16 @@ object PikraDiag {
         val release = PikraState.lastCallReleaseNote
         if (release.isNotBlank()) lines.add("통화 전 마이크 반납: $release")
         val buttonAt = GlassesManager.lastButtonAt
-        if (buttonAt > 0L) lines.add("마지막 안경 버튼: ${formatTime(buttonAt)} — 피클 통화 열기")
+        if (buttonAt > 0L) {
+            val action = PikraState.lastGlassesButtonNote.ifBlank { "피클 통화 열기" }
+            lines.add("마지막 안경 버튼: ${formatTime(buttonAt)} — $action")
+        }
+        val endCallNote = PikraState.lastEndCallNote
+        if (endCallNote.isNotBlank()) {
+            lines.add("마지막 안경 버튼 끊기: $endCallNote")
+            val candidates = PikraState.lastEndCallCandidates
+            if (candidates.isNotBlank()) lines.add("끊기 버튼 후보: $candidates")
+        }
         val launchAt = PikraState.lastLaunchAt(context)
         if (launchAt > 0L) {
             val pkg = PikraState.lastLaunchPkg(context)
@@ -174,8 +183,9 @@ object PikraDiag {
         sb.appendLine("마지막 안경 명령: ${GlassesManager.lastActionText.ifBlank { "-" }} (${GlassesManager.lastTxName.ifBlank { "-" }}) ${GlassesManager.lastTxHex.ifBlank { "" }}")
         sb.appendLine("마지막 notify: ${GlassesManager.lastNotifyHex.ifBlank { "-" }} (${GlassesManager.lastNotifyAt})")
         val gbtnAt = GlassesManager.lastButtonAt
+        val gbtnAction = PikraState.lastGlassesButtonNote.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
         sb.appendLine(
-            "마지막 안경 버튼: " + (if (gbtnAt > 0L) "${formatTime(gbtnAt)} (0x59: ${GlassesManager.lastButtonHex.take(80)})" else "아직 없음")
+            "마지막 안경 버튼: " + (if (gbtnAt > 0L) "${formatTime(gbtnAt)} (0x59: ${GlassesManager.lastButtonHex.take(80)})$gbtnAction" else "아직 없음")
         )
         sb.appendLine("[안경 Wi-Fi 가져오기]")
         sb.appendLine("단계: ${GlassesWifi.stage} · 연결: ${if (GlassesWifi.wifiConnected) "연결됨(${GlassesWifi.wifiNetworkName})" else "끊김"}")

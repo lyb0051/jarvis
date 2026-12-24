@@ -87,12 +87,17 @@ class PikraService : Service() {
     private var consecutiveSpeechErrors = 0
 
     /**
-     * '띠룽' 시스템 효과음 억제용 — 우리가 직접 음소거한 STREAM_SYSTEM 만 기억해 원복한다.
-     * 설정('시스템 효과음 억제')을 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
-     * STREAM_MUSIC(블루투스 안경·음악·내비)·STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+     * '띠룽' 효과음 억제용 — 우리가 직접 음소거한 STREAM_SYSTEM 만 기억해 원복한다.
+     * 설정('시스템 효과음 억제')을 켰을 때만 듣는 동안 STREAM_SYSTEM 과 STREAM_NOTIFICATION 두 스트림을 음소거해 유지한다.
+     * (삼성 기기에서는 구글 음성인식 재시작 '띠룽'이 알림 스트림으로 나온다 — 실기 확인)
+     * STREAM_MUSIC(블루투스 안경·음악·내비)은 절대 건드리지 않는다.
      */
     @Volatile
     private var mutedSystemByUs = false
+
+    /** 우리가 직접 음소거한 STREAM_NOTIFICATION 만 기억해 원복한다(시스템과 따로). */
+    @Volatile
+    private var mutedNotificationByUs = false
 
     /** 통화 종료·호출 후 대기·오류 재시도에 공용으로 쓰는 '다시 듣기' 러너블(메인 스레드에서만 post/remove). */
     private val resumeRunnable = Runnable { if (running) resumeCapture() }
@@ -725,7 +730,7 @@ class PikraService : Service() {
         speechSessionHeardSpeech = false
         if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
 
-        // '띠룽' 시스템 효과음 억제(설정 기본 꺼짐): 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
+        // '띠룽' 효과음 억제(설정 기본 꺼짐): 켰을 때만 듣는 동안 STREAM_SYSTEM·STREAM_NOTIFICATION 두 스트림만 음소거해 유지한다.
         // 재시작마다 켰다 껐다 하지 않고, stopListening()/onDestroy()/통화 시작 때 한 번만 원복한다.
         suppressSystemBeepForSession()
 
@@ -1013,15 +1018,15 @@ class PikraService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // '띠룽' 시스템 효과음 억제 — 기본 꺼짐, 켰을 때만 STREAM_SYSTEM 하나
+    // '띠룽' 효과음 억제 — 기본 꺼짐, 켰을 때만 STREAM_SYSTEM·STREAM_NOTIFICATION
     // ------------------------------------------------------------------
 
     /**
-     * 설정('시스템 효과음 억제')이 켜져 있을 때만, 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
+     * 설정('시스템 효과음 억제')이 켜져 있을 때만, 듣는 동안 STREAM_SYSTEM 과 STREAM_NOTIFICATION 두 스트림만 음소거해 유지한다.
      *  · 기본 설정(꺼짐)에서는 어떤 스트림도 adjustStreamVolume 하지 않는다.
-     *  · STREAM_MUSIC(블루투스 안경·음악·내비)과 STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+     *  · STREAM_MUSIC(블루투스 안경·음악·내비)은 절대 건드리지 않는다.
      *  · 사용자가 직접 음소거해 둔 경우(isStreamMute=true)는 건드리지 않는다.
-     *  · 원복은 [unmuteRecognizerBeeps]가 stopListening()/onDestroy()/통화 시작 때 한 번만 한다.
+     *  · 스트림별로 따로 기억하고, 원복은 [unmuteRecognizerBeeps]가 stopListening()/onDestroy()/통화 시작 때 한 번만 한다.
      */
     private fun suppressSystemBeepForSession() {
         if (!PikraState.isMuteRecognizerBeepEnabled(this)) {
@@ -1029,42 +1034,79 @@ class PikraService : Service() {
             unmuteRecognizerBeeps()
             return
         }
+        mutedSystemByUs = suppressBeepStreamForSession(
+            AudioManager.STREAM_SYSTEM,
+            mutedSystemByUs,
+            PikraState.isSystemMutedByUs(this)
+        ) { PikraState.setSystemMutedByUs(this, it) }
+        mutedNotificationByUs = suppressBeepStreamForSession(
+            AudioManager.STREAM_NOTIFICATION,
+            mutedNotificationByUs,
+            PikraState.isNotificationMutedByUs(this)
+        ) { PikraState.setNotificationMutedByUs(this, it) }
+    }
+
+    /**
+     * 한 스트림을 필요할 때만 음소거하고, 이제 우리가 음소거한 상태인지 돌려준다.
+     *  · 이미 우리가 음소거해 둔 상태면 그대로 유지(3초마다 켰다 껐다 하지 않는다).
+     *  · 사용자가 직접 풀었으면 다시 음소거하지 않고 표시만 지운다.
+     *  · 원래 음소거 상태(사용자 설정)면 건드리지 않는다.
+     */
+    private fun suppressBeepStreamForSession(
+        stream: Int,
+        mutedByUs: Boolean,
+        persistedByUs: Boolean,
+        savePersisted: (Boolean) -> Unit
+    ): Boolean {
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             @Suppress("DEPRECATION")
-            val mutedNow = am.isStreamMute(AudioManager.STREAM_SYSTEM)
-            if (mutedSystemByUs) {
-                if (mutedNow) return
+            val mutedNow = am.isStreamMute(stream)
+            if (mutedByUs || persistedByUs) {
+                if (mutedNow) return true
                 // 우리가 음소거했는데 사용자가 직접 풀었다 — 다시 음소거하지 않고 표시만 지운다.
-                mutedSystemByUs = false
-                PikraState.setSystemMutedByUs(this, false)
-                return
+                savePersisted(false)
+                return false
             }
-            if (mutedNow) return // 원래 음소거 상태(사용자 설정) → 건드리지 않는다
-            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+            if (mutedNow) return false // 원래 음소거 상태(사용자 설정) → 건드리지 않는다
+            am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
             @Suppress("DEPRECATION")
-            if (am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
-                mutedSystemByUs = true
-                PikraState.setSystemMutedByUs(this, true)
+            if (am.isStreamMute(stream)) {
+                savePersisted(true)
+                return true
             }
+            return false
         } catch (_: Exception) {
+            return false
         }
     }
 
     /**
-     * 우리가 음소거한 STREAM_SYSTEM 만 원래대로 되돌린다. 원래 음소거였던 스트림은 그대로 둔다.
-     * 프로세스가 원복 전에 죽어도 저장해 둔 표시([PikraState.isSystemMutedByUs])로 다음 시작 때 되돌린다.
-     * 우리가 음소거한 적이 없으면(표시가 없으면) adjustStreamVolume 을 호출하지 않는다.
+     * 우리가 음소거한 STREAM_SYSTEM·STREAM_NOTIFICATION 만 각각 원래대로 되돌린다. 원래 음소거였던 스트림은 그대로 둔다.
+     * 프로세스가 원복 전에 죽어도 저장해 둔 표시([PikraState.isSystemMutedByUs]·[PikraState.isNotificationMutedByUs])로 다음 시작 때 되돌린다.
+     * 우리가 음소거한 적이 없으면(표시가 없으면) 해당 스트림의 adjustStreamVolume 을 호출하지 않는다.
      */
     private fun unmuteRecognizerBeeps() {
-        val persisted = PikraState.isSystemMutedByUs(this)
-        val mutedByUs = mutedSystemByUs || persisted
+        val systemPersisted = PikraState.isSystemMutedByUs(this)
+        val notificationPersisted = PikraState.isNotificationMutedByUs(this)
+        val systemByUs = mutedSystemByUs || systemPersisted
+        val notificationByUs = mutedNotificationByUs || notificationPersisted
         mutedSystemByUs = false
-        if (persisted) PikraState.setSystemMutedByUs(this, false)
-        if (!mutedByUs) return
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        mutedNotificationByUs = false
+        if (systemPersisted) PikraState.setSystemMutedByUs(this, false)
+        if (notificationPersisted) PikraState.setNotificationMutedByUs(this, false)
+        if (!systemByUs && !notificationByUs) return
+        val am = try {
+            getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        } catch (_: Exception) {
+            return
+        }
+        if (systemByUs) try {
             am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+        } catch (_: Exception) {
+        }
+        if (notificationByUs) try {
+            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
         } catch (_: Exception) {
         }
     }
@@ -1307,7 +1349,7 @@ class PikraService : Service() {
             callLatched = true
             callLatchedAt = now
             callNormalTicks = 0
-            // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM 을 원복한다.
+            // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM·STREAM_NOTIFICATION 을 원복한다.
             unmuteRecognizerBeeps()
         }
         return detected
@@ -1639,7 +1681,7 @@ class PikraService : Service() {
      */
     private fun triggerPickleCall() {
         PikraState.setEngineStatus(STATUS_OPENING_CALL)
-        // 통화를 여는 순간 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM 이 있으면 먼저 원복한다.
+        // 통화를 여는 순간 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM·STREAM_NOTIFICATION 이 있으면 먼저 원복한다.
         unmuteRecognizerBeeps()
         playWakeTone()
         val now = System.currentTimeMillis()
@@ -1784,7 +1826,7 @@ class PikraService : Service() {
         const val STATUS_IN_CALL = "통화 중이라 잠시 대기"
         const val STATUS_OPENING_CALL = "피클 통화 여는 중…"
 
-        /** '띠룽' 시스템 효과음 억제는 설정(기본 꺼짐)을 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거한다. */
+        /** '띠룽' 효과음 억제는 설정(기본 꺼짐)을 켰을 때만 듣는 동안 STREAM_SYSTEM·STREAM_NOTIFICATION 두 스트림만 음소거한다. */
 
         /** 증폭 경로가 ERROR_CLIENT 를 내면 이 듣기 세션 동안 재시도하지 않는다(기록된 코울다운 10분). */
         const val AMP_ERROR_CLIENT_COOLDOWN_MS = 10 * 60_000L

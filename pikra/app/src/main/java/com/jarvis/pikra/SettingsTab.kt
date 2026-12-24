@@ -89,13 +89,13 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         soundCard.addView(ui.divider())
         beepMuteRow = toggleRow(
             "시스템 효과음(띠룽) 억제",
-            "켜면 듣는 동안 시스템 효과음만 조용히 해요 · 미디어/알림 볼륨은 건드리지 않아요"
+            "켜면 듣는 동안 시스템·알림 효과음만 조용히 해요 · 미디어/블루투스 볼륨은 건드리지 않아요"
         ) {
             val next = !PikraState.isMuteRecognizerBeepEnabled(activity)
             PikraState.setMuteRecognizerBeepEnabled(activity, next)
             activity.toast(
-                if (next) "시스템 효과음 억제를 켰어요 (듣는 동안 시스템 효과음만 조용히)"
-                else "시스템 효과음 억제를 껐어요 (볼륨을 건드리지 않아요)"
+                if (next) "효과음 억제를 켰어요 (듣는 동안 시스템·알림 효과음만 조용히)"
+                else "효과음 억제를 껐어요 (볼륨을 건드리지 않아요)"
             )
             refresh()
         }

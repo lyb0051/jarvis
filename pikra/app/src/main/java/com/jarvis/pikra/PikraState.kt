@@ -251,9 +251,10 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_WAKE_TONE, enabled).apply()
     }
 
-    // ---- 구글 음성인식 재시작 '띠룽' 시스템 효과음 억제 (기본 꺼짐) ----
-    // 2026-12-24 결정: 기본 꺼짐. 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 조용히 유지하고,
-    // STREAM_MUSIC(블루투스 안경·음악·내비)·STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+    // ---- 구글 음성인식 재시작 '띠룽' 효과음 억제 (기본 꺼짐) ----
+    // 2026-12-24 결정: 기본 꺼짐. 켰을 때만 듣는 동안 STREAM_SYSTEM 과 STREAM_NOTIFICATION 두 스트림만 조용히 유지하고,
+    // STREAM_MUSIC(블루투스 안경·음악·내비)은 절대 건드리지 않는다.
+    // (실기 확인: 삼성 기기에서 구글 음성인식 재시작 '띠룽'은 알림 스트림으로 나온다.)
     // 꺼짐(기본)에서는 어떤 스트림도 adjustStreamVolume 하지 않는다.
     private const val KEY_MUTE_RECOGNIZER_BEEP = "mute_recognizer_beep_enabled"
 
@@ -274,6 +275,16 @@ object PikraState {
 
     fun setSystemMutedByUs(context: Context, muted: Boolean) {
         prefs(context).edit().putBoolean(KEY_SYSTEM_MUTED_BY_US, muted).apply()
+    }
+
+    // ---- 우리가 직접 음소거한 STREAM_NOTIFICATION 표시 (시스템과 따로 기억한다) ----
+    private const val KEY_NOTIFICATION_MUTED_BY_US = "notification_muted_by_us"
+
+    fun isNotificationMutedByUs(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NOTIFICATION_MUTED_BY_US, false)
+
+    fun setNotificationMutedByUs(context: Context, muted: Boolean) {
+        prefs(context).edit().putBoolean(KEY_NOTIFICATION_MUTED_BY_US, muted).apply()
     }
 
     // ---- 화면 꺼짐 호출어 소리 증폭 켜기/끄기 (기본 꺼짐) ----

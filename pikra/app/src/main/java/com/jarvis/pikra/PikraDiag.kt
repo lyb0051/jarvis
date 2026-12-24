@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
 import android.widget.Toast
@@ -132,7 +133,8 @@ object PikraDiag {
         sb.appendLine("문자(SEND_SMS): ${if (PikraPerms.hasSms(context)) "허용" else "꺼짐"}")
         sb.appendLine("안경 Wi-Fi 권한: ${if (PikraPerms.hasWifiPermissions(context)) "허용" else "꺼짐"}")
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
-        sb.appendLine("시스템 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine(muteStreamsLine(context))
         sb.appendLine("호출어 소리 증폭(화면 꺼짐): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")
@@ -188,6 +190,21 @@ object PikraDiag {
 
     fun formatTime(epochMs: Long): String =
         SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date(epochMs))
+
+    /** 듣기 동안 음소거하는 두 스트림(시스템·알림)의 현재 음소거 상태를 한 줄로 보여 준다. */
+    private fun muteStreamsLine(context: Context): String {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            val sys = am.isStreamMute(AudioManager.STREAM_SYSTEM)
+            @Suppress("DEPRECATION")
+            val noti = am.isStreamMute(AudioManager.STREAM_NOTIFICATION)
+            "볼륨 스트림: 시스템=${if (sys) "음소거" else "켜짐"} · 알림=${if (noti) "음소거" else "켜짐"}" +
+                " (우리가 음소거: 시스템=${if (PikraState.isSystemMutedByUs(context)) "예" else "아니오"}, 알림=${if (PikraState.isNotificationMutedByUs(context)) "예" else "아니오"})"
+        } catch (_: Exception) {
+            "볼륨 스트림: 확인 못 함"
+        }
+    }
 
     private fun agoText(ms: Long): String = when {
         ms < 1_500L -> "방금"

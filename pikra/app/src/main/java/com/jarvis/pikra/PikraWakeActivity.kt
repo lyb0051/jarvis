@@ -22,6 +22,10 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,6 +84,7 @@ class PikraWakeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyEdgeToEdge()
         showOverLockScreen()
         handleWake(fromNewIntent = false)
     }
@@ -140,7 +145,9 @@ class PikraWakeActivity : Activity() {
 
         if (lockedDevice) {
             if (!uiBuilt) {
-                setContentView(buildOverlayUi())
+                val overlayRoot = buildOverlayUi()
+                setContentView(overlayRoot)
+                ViewCompat.requestApplyInsets(overlayRoot)
                 uiBuilt = true
             } else {
                 statusView.text = "피클 통화 여는 중…"
@@ -214,6 +221,22 @@ class PikraWakeActivity : Activity() {
     private fun formatTime(epochMs: Long): String =
         SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date(epochMs))
 
+    /** 투명 오버레이도 Android 15+ edge-to-edge에 맞춰 바 뒤까지 그리고, 카드가 시스템 바에 가리지 않게 한다. */
+    private fun applyEdgeToEdge() {
+        try {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = false
+                @Suppress("DEPRECATION") window.isStatusBarContrastEnforced = false
+            }
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun showOverLockScreen() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -233,6 +256,14 @@ class PikraWakeActivity : Activity() {
     private fun buildOverlayUi(): View {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
+        }
+        // 카드가 상태바·컷아웃·내비게이션 바 뒤로 파고들지 않도록 루트에 인셋 패딩을 준다.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

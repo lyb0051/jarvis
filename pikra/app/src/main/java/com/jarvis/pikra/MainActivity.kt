@@ -5,18 +5,24 @@ import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 /**
  * 피크라 첫 화면 — 토스 앱 스타일 4탭(홈·안경·일기·설정).
@@ -56,7 +62,9 @@ class MainActivity : Activity() {
         applySystemBars()
         PikraNotify.ensureChannels(this)
         GlassesManager.init(this)
-        setContentView(buildUi())
+        val root = buildUi()
+        setContentView(root)
+        applyInsets(root)
     }
 
     override fun onResume() {
@@ -77,21 +85,75 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    /**
+     * Android 10~16 공통 edge-to-edge.
+     * - targetSdk 35라 Android 15+에서는 강제로 내용이 시스템 바 뒤까지 그려진다(Android 16은 더 엄격).
+     *   그래서 창 자체는 바 뒤까지 꽉 채우고, 실제 여백은 [applyInsets]에서 인셋만큼 준다.
+     * - 상태바/내비게이션 바는 투명으로 두어 앱 배경(ui.bg)과 하단 탭 바 표면색이 화면 끝까지 이어지게 한다.
+     * - 아이콘 색은 라이트/다크 테마(values-night)에 맞춰 어둡게/밝게 바꾼다.
+     */
     private fun applySystemBars() {
         try {
             val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                 Configuration.UI_MODE_NIGHT_YES
-            window.statusBarColor = ui.bg
-            window.navigationBarColor = ui.bg
-            var flags = window.decorView.systemUiVisibility
-            flags = if (night) {
-                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-            } else {
-                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // 3버튼 내비게이션 위에 반투명 스크림이 덧칠되지 않게
+                window.isNavigationBarContrastEnforced = false
+                @Suppress("DEPRECATION") window.isStatusBarContrastEnforced = false
             }
-            window.decorView.systemUiVisibility = flags
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !night
+                isAppearanceLightNavigationBars = !night
+            }
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * 시스템 바 인셋을 실제 여백으로 옮긴다.
+     * - 상단(상태바 + 노치/컷아웃): 본문 영역(contentHost) 위쪽 패딩
+     * - 하단(3버튼 내비게이션 바 / 제스처 바): 하단 탭 바(bottomBar)의 paddingBottom에 "기준값 + 인셋"
+     *   배경색은 그 패딩까지 그대로 칠해져 화면 맨 아래 끝까지 이어진다.
+     * - 좌우(가로 모드 내비게이션 바·컷아웃): 본문과 하단 탭 바 양쪽 여백
+     * 기준값은 처음에 저장해 두고 매번 "기준 + 인셋"으로 다시 계산하므로 인셋이 여러 번 와도 누적되지 않는다.
+     * 키보드(IME)를 쓰는 입력 필드가 없어 IME 인셋은 별도로 다루지 않는다.
+     */
+    private fun applyInsets(root: View) {
+        val barBaseLeft = bottomBar.paddingLeft
+        val barBaseTop = bottomBar.paddingTop
+        val barBaseRight = bottomBar.paddingRight
+        val barBaseBottom = bottomBar.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            contentHost.setPadding(bars.left, bars.top, bars.right, 0)
+            bottomBar.setPadding(
+                barBaseLeft + bars.left,
+                barBaseTop,
+                barBaseRight + bars.right,
+                barBaseBottom + bars.bottom
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun buildUi(): View {

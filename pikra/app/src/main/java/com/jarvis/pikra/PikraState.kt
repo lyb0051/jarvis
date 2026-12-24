@@ -242,7 +242,6 @@ object PikraState {
 
     // ---- 호출 확인음(띵) 켜기/끄기 (기본 꺼짐) ----
     // 23:55 영빈님 결정: "그냥 일단 효과음 다 꺼주자" → 기본 OFF, 앱 화면 토글에서 켤 수 있다.
-    // 구글 음성인식 재시작 '띠룽' 시스템음 억제는 이 설정과 무관하게 항상 동작한다.
     private const val KEY_WAKE_TONE = "wake_tone_enabled"
 
     fun isWakeToneEnabled(context: Context): Boolean =
@@ -252,13 +251,39 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_WAKE_TONE, enabled).apply()
     }
 
-    // ---- 화면 꺼짐 호출어 소리 증폭 켜기/끄기 (기본 켜짐) ----
+    // ---- 구글 음성인식 재시작 '띠룽' 시스템 효과음 억제 (기본 꺼짐) ----
+    // 2026-12-24 결정: 기본 꺼짐. 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 조용히 유지하고,
+    // STREAM_MUSIC(블루투스 안경·음악·내비)·STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+    // 꺼짐(기본)에서는 어떤 스트림도 adjustStreamVolume 하지 않는다.
+    private const val KEY_MUTE_RECOGNIZER_BEEP = "mute_recognizer_beep_enabled"
+
+    fun isMuteRecognizerBeepEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MUTE_RECOGNIZER_BEEP, false)
+
+    fun setMuteRecognizerBeepEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_MUTE_RECOGNIZER_BEEP, enabled).apply()
+    }
+
+    // ---- 우리가 직접 음소거한 STREAM_SYSTEM 표시 ----
+    // 프로세스가 원복 전에 죽어도 다음 시작 때 우리가 음소거한 것만 되돌릴 수 있게 저장한다.
+    // (저장된 표시가 없으면 절대 건드리지 않으므로 사용자가 직접 음소거해 둔 스트림은 그대로 둔다.)
+    private const val KEY_SYSTEM_MUTED_BY_US = "system_muted_by_us"
+
+    fun isSystemMutedByUs(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SYSTEM_MUTED_BY_US, false)
+
+    fun setSystemMutedByUs(context: Context, muted: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SYSTEM_MUTED_BY_US, muted).apply()
+    }
+
+    // ---- 화면 꺼짐 호출어 소리 증폭 켜기/끄기 (기본 꺼짐) ----
     // 화면이 꺼져 있을 때만 앱이 마이크를 직접 읽어 소프트웨어로 키운 소리를 구글 인식기에 넘긴다.
-    // 진단용으로 끌 수 있게 토글을 둔다(끄면 화면 꺼짐에서도 기존 기본 마이크 경로).
-    private const val KEY_WAKE_AMPLIFY = "wake_amplify_enabled"
+    // 2026-12-24: 삼성 Android 16(SDK 36) 구글 인식기가 EXTRA_AUDIO_SOURCE 파이프를 거부(ERROR_CLIENT)해
+    // 기본값을 꺼짐으로 바꿨다. 이전 빌드에서 true로 저장된 값이 이어지지 않도록 새 키(wake_amplify_v2_enabled)를 쓴다.
+    private const val KEY_WAKE_AMPLIFY = "wake_amplify_v2_enabled"
 
     fun isWakeAmplifyEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WAKE_AMPLIFY, true)
+        prefs(context).getBoolean(KEY_WAKE_AMPLIFY, false)
 
     fun setWakeAmplifyEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_WAKE_AMPLIFY, enabled).apply()

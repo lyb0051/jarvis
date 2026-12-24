@@ -12,6 +12,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
 
     private val ui = activity.ui
     private lateinit var wakeToneRow: LinearLayout
+    private lateinit var beepMuteRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
     private lateinit var versionView: TextView
 
@@ -85,6 +86,20 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             refresh()
         }
         soundCard.addView(wakeToneRow)
+        soundCard.addView(ui.divider())
+        beepMuteRow = toggleRow(
+            "시스템 효과음(띠룽) 억제",
+            "켜면 듣는 동안 시스템 효과음만 조용히 해요 · 미디어/알림 볼륨은 건드리지 않아요"
+        ) {
+            val next = !PikraState.isMuteRecognizerBeepEnabled(activity)
+            PikraState.setMuteRecognizerBeepEnabled(activity, next)
+            activity.toast(
+                if (next) "시스템 효과음 억제를 켰어요 (듣는 동안 시스템 효과음만 조용히)"
+                else "시스템 효과음 억제를 껐어요 (볼륨을 건드리지 않아요)"
+            )
+            refresh()
+        }
+        soundCard.addView(beepMuteRow)
         soundCard.addView(ui.divider())
         amplifyRow = toggleRow("화면 꺼짐 호출어 증폭", "화면이 꺼졌을 때 작은 소리도 키워서 인식") {
             val next = !PikraState.isWakeAmplifyEnabled(activity)
@@ -176,6 +191,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (tone) "켜짐" else "꺼짐"
             it.setTextColor(if (tone) ui.ok else ui.sub)
             it.background = ui.rounded(if (tone) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val beepMute = PikraState.isMuteRecognizerBeepEnabled(activity)
+        (beepMuteRow.tag as? TextView)?.let {
+            it.text = if (beepMute) "켜짐" else "꺼짐"
+            it.setTextColor(if (beepMute) ui.ok else ui.sub)
+            it.background = ui.rounded(if (beepMute) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
         val amp = PikraState.isWakeAmplifyEnabled(activity)
         (amplifyRow.tag as? TextView)?.let {

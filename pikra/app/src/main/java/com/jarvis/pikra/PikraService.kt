@@ -2,7 +2,6 @@ package com.jarvis.pikra
 
 import android.Manifest
 import android.app.Notification
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -87,15 +86,13 @@ class PikraService : Service() {
     /** 같은 종류의 인식 오류가 연달아 난 횟수 — 한두 번은 상태를 바꾸지 않고, 반복될 때만 문구로 알린다. */
     private var consecutiveSpeechErrors = 0
 
-    /** 음성인식 재시작 때 삼성 One UI가 내는 '띠룽' 시스템음 억제용 — 우리가 직접 음소거한 스트림만 기억해 원복한다. */
-    private var mutedSystemByUs = false
-    private var mutedNotificationByUs = false
-    private var mutedMusicByUs = false
-    private val unmuteBeepRunnable = Runnable { unmuteRecognizerBeeps() }
-
-    /** 호출 확인음(띵)을 재생한 뒤 잠시 이 시간까지는 STREAM_MUSIC을 음소거하지 않는다(차임을 자르지 않게). */
+    /**
+     * '띠룽' 시스템 효과음 억제용 — 우리가 직접 음소거한 STREAM_SYSTEM 만 기억해 원복한다.
+     * 설정('시스템 효과음 억제')을 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
+     * STREAM_MUSIC(블루투스 안경·음악·내비)·STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+     */
     @Volatile
-    private var wakeToneGuardUntil = 0L
+    private var mutedSystemByUs = false
 
     /** 통화 종료·호출 후 대기·오류 재시도에 공용으로 쓰는 '다시 듣기' 러너블(메인 스레드에서만 post/remove). */
     private val resumeRunnable = Runnable { if (running) resumeCapture() }
@@ -134,6 +131,9 @@ class PikraService : Service() {
     /** 증폭 경로가 실패한 뒤 이 시각까지는 기존 기본 마이크 경로로만 돈다. */
     @Volatile
     private var ampDisabledUntil = 0L
+    /** 이번 듣기 세션 동안은 증폭을 다시 시도하지 않는다(ERROR_CLIENT 확인 후). 새 듣기를 시작할 때 초기화한다. */
+    @Volatile
+    private var ampDisabledForSession = false
     /** 연속 실패 횟수 — 반복될수록 기본 경로 유지 시간을 늘린다. */
     private var ampFailureCount = 0
     /** 이번 음성인식 세션이 증폭 파이프로 시작됐는지 / 증폭 세션에서 말소리를 실제로 받았는지. */
@@ -212,6 +212,12 @@ class PikraService : Service() {
         running = true
         keepStatusOnDestroy = false
         PikraState.isListening = true
+        // 지난번 프로세스가 원복 전에 끝났더라도, 우리가 음소거해 둔 표시가 남아 있으면 먼저 되돌린다.
+        unmuteRecognizerBeeps()
+        // 새 듣기 세션 — 증폭 파이프 실패 기록을 초기화한다.
+        ampDisabledForSession = false
+        ampDisabledUntil = 0L
+        ampFailureCount = 0
         PikraState.setEngineStatus("서비스 시작 중…")
         try {
             ServiceCompat.startForeground(
@@ -310,6 +316,7 @@ class PikraService : Service() {
             if (block == BLOCK_IN_CALL) {
                 inCallSinceLaunch = true
                 destroySpeechRecognizer()
+                unmuteRecognizerBeeps()
                 PikraState.setEngineStatus(STATUS_IN_CALL)
             } else {
                 PikraState.setEngineStatus(STATUS_OPENING_CALL)
@@ -417,6 +424,7 @@ class PikraService : Service() {
     private fun shouldUseAmplifiedSource(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         if (!PikraState.isWakeAmplifyEnabled(this)) return false
+        if (ampDisabledForSession) return false
         if (System.currentTimeMillis() < ampDisabledUntil) return false
         return try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -430,13 +438,25 @@ class PikraService : Service() {
     private fun amplifySkipReason(): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return AMP_MODE_BASE_SDK
         if (!PikraState.isWakeAmplifyEnabled(this)) return AMP_MODE_BASE_OFF
+        if (ampDisabledForSession) return AMP_MODE_BASE_SESSION_OFF
         if (System.currentTimeMillis() < ampDisabledUntil) return AMP_MODE_BASE_FALLBACK
         return AMP_MODE_BASE_SCREEN_ON
     }
 
-    /** 증폭 경로 실패를 기록하고 한동안(1분→2분→10분) 기본 마이크 경로로만 돌게 한다. */
+    /**
+     * 증폭 경로 실패를 기록한다.
+     *  · ERROR_CLIENT: 이 기기의 구글 인식기가 증폭 파이프를 거부한 것 — 그 듣기 세션 동안은 증폭을 다시 시도하지 않는다.
+     *  · 그 밖의 실패: 1분→2분→10분 순으로 기본 마이크 경로 유지 시간을 늘린다.
+     */
     private fun noteAmplifyFailure(reason: String) {
         ampFailureCount++
+        if (reason == "ERROR_CLIENT") {
+            ampDisabledForSession = true
+            ampDisabledUntil = System.currentTimeMillis() + AMP_ERROR_CLIENT_COOLDOWN_MS
+            PikraState.amplifyMode = AMP_MODE_BASE_SESSION_OFF
+            PikraState.amplifyNote = "증폭 실패($reason) — 이번 듣기 동안 증폭 재시도 안 함"
+            return
+        }
         val cooldownMs = when {
             ampFailureCount >= 3 -> 10 * 60_000L
             ampFailureCount == 2 -> 2 * 60_000L
@@ -705,6 +725,10 @@ class PikraService : Service() {
         speechSessionHeardSpeech = false
         if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
 
+        // '띠룽' 시스템 효과음 억제(설정 기본 꺼짐): 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
+        // 재시작마다 켰다 껐다 하지 않고, stopListening()/onDestroy()/통화 시작 때 한 번만 원복한다.
+        suppressSystemBeepForSession()
+
         // 화면이 꺼져 있으면(호출어 감도가 떨어지는 조건) 앱이 직접 마이크를 읽어 소프트웨어로 증폭한 PCM을
         // EXTRA_AUDIO_SOURCE 파이프로 구글 인식기에 넘긴다. 화면이 켜져 있거나 실패하면 기존 기본 마이크 경로.
         if (shouldUseAmplifiedSource()) {
@@ -712,7 +736,6 @@ class PikraService : Service() {
             if (amp != null) {
                 PikraState.audioSourceName = AMP_SOURCE_NAME
                 try {
-                    holdBeepMuted(BEEP_MUTE_START_WINDOW_MS)
                     recognizer.startListening(buildSpeechIntent(amp.readEnd))
                     closeQuietly(amp.readEnd) // 인식 서비스가 사본을 받아 갔으니 우리 쪽 읽기 끝은 닫는다.
                     speechUsedAmplified = true
@@ -723,7 +746,6 @@ class PikraService : Service() {
                 } catch (e: Exception) {
                     speechSessionActive = false
                     stopAmplifiedSource()
-                    unmuteRecognizerBeeps()
                     noteAmplifyFailure("시작 예외 ${e.javaClass.simpleName}")
                     PikraState.setEngineStatus("호출어 증폭 시작 실패 — 기본 경로로 다시 시도")
                     destroySpeechRecognizer()
@@ -741,14 +763,12 @@ class PikraService : Service() {
         PikraState.amplifyMode = amplifySkipReason()
         PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
         try {
-            holdBeepMuted(BEEP_MUTE_START_WINDOW_MS)
             recognizer.startListening(buildSpeechIntent())
             mainHandler.removeCallbacks(speechWatchdog)
             mainHandler.postDelayed(speechWatchdog, SPEECH_SESSION_TIMEOUT_MS)
         } catch (e: Exception) {
             speechSessionActive = false
             speechErrorStatusShown = true
-            unmuteRecognizerBeeps()
             PikraState.setEngineStatus("음성인식 시작 실패 — 다시 시도 중")
             destroySpeechRecognizer()
             scheduleResume(2_000L)
@@ -762,8 +782,6 @@ class PikraService : Service() {
             speechErrorStatusShown = false
             consecutiveSpeechErrors = 0
             PikraState.setEngineStatus(STATUS_LISTENING)
-            // 인식 시작 비프가 울린 뒤 잠시 후 음소거를 푼다.
-            scheduleBeepUnmute(BEEP_MUTE_AFTER_READY_MS)
         }
 
         override fun onBeginningOfSpeech() {
@@ -820,7 +838,6 @@ class PikraService : Service() {
             }
             handleSpeechCandidates(candidates, isFinal = true)
             if (System.currentTimeMillis() < pausedUntil) return // 호출 감지 → triggerPickleCall이 재시작을 예약하고 차임을 냄
-            holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
             PikraState.setEngineStatus(STATUS_LISTENING)
             scheduleResume(SPEECH_RESTART_DELAY_MS)
         }
@@ -910,7 +927,6 @@ class PikraService : Service() {
                 error == SpeechRecognizer.ERROR_CLIENT ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
         ) {
-            unmuteRecognizerBeeps()
             noteAmplifyFailure(speechErrorName(error))
             destroySpeechRecognizer()
             PikraState.setEngineStatus("호출어 증폭 경로 오류(${speechErrorName(error)}) — 기본 마이크 경로로 전환")
@@ -919,23 +935,19 @@ class PikraService : Service() {
         }
         when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                unmuteRecognizerBeeps()
                 stopWithError("마이크 권한이 없어 인식할 수 없어요 (ERROR_INSUFFICIENT_PERMISSIONS)")
             }
             SpeechRecognizer.ERROR_CLIENT -> {
-                unmuteRecognizerBeeps()
                 stopWithError("음성인식 연결 오류 (ERROR_CLIENT) — 앱에서 '듣기 시작'을 다시 눌러 주세요")
             }
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                unmuteRecognizerBeeps()
                 stopWithError("한국어 음성인식(ko-KR)을 쓸 수 없어요 (${speechErrorName(error)})")
             }
             SpeechRecognizer.ERROR_NO_MATCH,
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 // 침묵이라 결과가 없었을 뿐이다 — 상태 문구는 "듣는 중" 그대로 두고 조용히 다시 시작한다.
                 // 아주 짧은 빈 세션이 연달아 반복될 때만 재시작 간격을 조금씩 늘린다(백오프).
-                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 val sessionMs = System.currentTimeMillis() - speechSessionStartedAt
                 if (sessionMs >= SPEECH_HEALTHY_SESSION_MS) {
                     consecutiveSpeechErrors = 0
@@ -955,7 +967,6 @@ class PikraService : Service() {
             }
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                 // 상태 문구는 그대로 둔다. 인식기만 새로 만들고 잠시 뒤 다시 시작.
-                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 destroySpeechRecognizer()
                 scheduleResume(SPEECH_BUSY_DELAY_MS)
             }
@@ -964,7 +975,6 @@ class PikraService : Service() {
             SpeechRecognizer.ERROR_SERVER,
             SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
             SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> {
-                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
                 if (consecutiveSpeechErrors >= 2) {
                     // 같은 오류가 되풀이될 때만 문구를 바꾼다(한 번은 조용히 다시 시도).
@@ -974,7 +984,6 @@ class PikraService : Service() {
                 scheduleResume(SPEECH_NETWORK_RETRY_MS)
             }
             SpeechRecognizer.ERROR_AUDIO -> {
-                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
                 if (consecutiveSpeechErrors >= 2) {
                     speechErrorStatusShown = true
@@ -984,7 +993,6 @@ class PikraService : Service() {
                 scheduleResume(1_500L)
             }
             else -> {
-                holdBeepMuted(BEEP_MUTE_END_WINDOW_MS)
                 consecutiveSpeechErrors = (consecutiveSpeechErrors + 1).coerceAtMost(MAX_SPEECH_BACKOFF_STEPS)
                 if (consecutiveSpeechErrors >= 3) {
                     speechErrorStatusShown = true
@@ -1005,93 +1013,59 @@ class PikraService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // '띠룽' 시스템 효과음 억제
+    // '띠룽' 시스템 효과음 억제 — 기본 꺼짐, 켰을 때만 STREAM_SYSTEM 하나
     // ------------------------------------------------------------------
 
     /**
-     * 음성인식 시작·종료 순간에 삼성 One UI 등이 내는 '띠룽' 효과음을 줄이기 위해 잠시 스트림을 음소거한다.
-     * STREAM_SYSTEM·STREAM_NOTIFICATION(방해 금지 모드 액세스가 허용됐을 때)을 먼저 음소거하고,
-     * 짧은 재시작 창에 한해 STREAM_MUSIC도 잠시 음소거한다(호출 차임 직후·통화 중에는 건드리지 않는다).
-     * 원래 이미 음소거였던 스트림은 건드리지 않고, 우리가 음소거한 스트림만 [unmuteRecognizerBeeps]로 되돌린다.
-     * [windowMs]가 지나면 자동으로 원복되므로 어떤 경로로 끝나도 계속 음소거된 채 남지 않는다.
+     * 설정('시스템 효과음 억제')이 켜져 있을 때만, 듣는 동안 STREAM_SYSTEM 하나만 음소거해 유지한다.
+     *  · 기본 설정(꺼짐)에서는 어떤 스트림도 adjustStreamVolume 하지 않는다.
+     *  · STREAM_MUSIC(블루투스 안경·음악·내비)과 STREAM_NOTIFICATION(카톡·문자)은 절대 건드리지 않는다.
+     *  · 사용자가 직접 음소거해 둔 경우(isStreamMute=true)는 건드리지 않는다.
+     *  · 원복은 [unmuteRecognizerBeeps]가 stopListening()/onDestroy()/통화 시작 때 한 번만 한다.
      */
-    private fun holdBeepMuted(windowMs: Long) {
-        muteBeepStreams()
-        mainHandler.removeCallbacks(unmuteBeepRunnable)
-        mainHandler.postDelayed(unmuteBeepRunnable, windowMs)
-    }
-
-    private fun scheduleBeepUnmute(delayMs: Long) {
-        mainHandler.removeCallbacks(unmuteBeepRunnable)
-        mainHandler.postDelayed(unmuteBeepRunnable, delayMs)
-    }
-
-    private fun muteBeepStreams() {
+    private fun suppressSystemBeepForSession() {
+        if (!PikraState.isMuteRecognizerBeepEnabled(this)) {
+            // 설정을 껐으면, 우리가 음소거해 둔 게 있을 때만 바로 되돌린다(없으면 아무 것도 하지 않는다).
+            unmuteRecognizerBeeps()
+            return
+        }
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            mutedSystemByUs = muteStreamIfNeeded(am, AudioManager.STREAM_SYSTEM, mutedSystemByUs)
-            val policyOk = try {
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .isNotificationPolicyAccessGranted()
-            } catch (_: Exception) {
-                false
-            }
-            if (policyOk) {
-                mutedNotificationByUs =
-                    muteStreamIfNeeded(am, AudioManager.STREAM_NOTIFICATION, mutedNotificationByUs)
-            }
-            // STREAM_MUSIC: 호출 차임(띵) 재생 직후이거나 통화 중이면 건드리지 않는다.
-            val musicAllowed = System.currentTimeMillis() >= wakeToneGuardUntil && !isInCall()
-            if (musicAllowed) {
-                mutedMusicByUs = muteStreamIfNeeded(am, AudioManager.STREAM_MUSIC, mutedMusicByUs)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun muteStreamIfNeeded(am: AudioManager, stream: Int, alreadyMutedByUs: Boolean): Boolean {
-        if (alreadyMutedByUs) return true
-        return try {
             @Suppress("DEPRECATION")
-            if (am.isStreamMute(stream)) return false // 원래 음소거 상태 → 건드리지 않는다
-            am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
-            @Suppress("DEPRECATION")
-            return am.isStreamMute(stream)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    /** 우리가 음소거한 스트림만 원래대로 되돌린다. 원래 음소거였던 스트림은 그대로 둔다. */
-    private fun unmuteRecognizerBeeps() {
-        mainHandler.removeCallbacks(unmuteBeepRunnable)
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val mutedNow = am.isStreamMute(AudioManager.STREAM_SYSTEM)
             if (mutedSystemByUs) {
-                try {
-                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
-                } catch (_: Exception) {
-                }
+                if (mutedNow) return
+                // 우리가 음소거했는데 사용자가 직접 풀었다 — 다시 음소거하지 않고 표시만 지운다.
                 mutedSystemByUs = false
+                PikraState.setSystemMutedByUs(this, false)
+                return
             }
-            if (mutedNotificationByUs) {
-                try {
-                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
-                } catch (_: Exception) {
-                }
-                mutedNotificationByUs = false
-            }
-            if (mutedMusicByUs) {
-                try {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-                } catch (_: Exception) {
-                }
-                mutedMusicByUs = false
+            if (mutedNow) return // 원래 음소거 상태(사용자 설정) → 건드리지 않는다
+            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+            @Suppress("DEPRECATION")
+            if (am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                mutedSystemByUs = true
+                PikraState.setSystemMutedByUs(this, true)
             }
         } catch (_: Exception) {
-            mutedSystemByUs = false
-            mutedNotificationByUs = false
-            mutedMusicByUs = false
+        }
+    }
+
+    /**
+     * 우리가 음소거한 STREAM_SYSTEM 만 원래대로 되돌린다. 원래 음소거였던 스트림은 그대로 둔다.
+     * 프로세스가 원복 전에 죽어도 저장해 둔 표시([PikraState.isSystemMutedByUs])로 다음 시작 때 되돌린다.
+     * 우리가 음소거한 적이 없으면(표시가 없으면) adjustStreamVolume 을 호출하지 않는다.
+     */
+    private fun unmuteRecognizerBeeps() {
+        val persisted = PikraState.isSystemMutedByUs(this)
+        val mutedByUs = mutedSystemByUs || persisted
+        mutedSystemByUs = false
+        if (persisted) PikraState.setSystemMutedByUs(this, false)
+        if (!mutedByUs) return
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+        } catch (_: Exception) {
         }
     }
 
@@ -1226,7 +1200,6 @@ class PikraService : Service() {
 
     private fun playWakeTone() {
         if (!PikraState.isWakeToneEnabled(this)) return
-        wakeToneGuardUntil = System.currentTimeMillis() + WAKE_TONE_GUARD_MS
         // 1순위: 합성 차임(C6→E6). 미리 만들어 둔 트랙이라 호출 즉시 소리가 난다.
         try {
             val track = wakeTrack ?: createWakeTrack()?.also { wakeTrack = it }
@@ -1334,6 +1307,8 @@ class PikraService : Service() {
             callLatched = true
             callLatchedAt = now
             callNormalTicks = 0
+            // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM 을 원복한다.
+            unmuteRecognizerBeeps()
         }
         return detected
     }
@@ -1650,6 +1625,7 @@ class PikraService : Service() {
      */
     private fun releaseAudioForCall() {
         val usedAmp = speechUsedAmplified || PikraState.audioSourceName == AMP_SOURCE_NAME
+        unmuteRecognizerBeeps()
         stopCapture()
         destroySpeechRecognizer()
         PikraState.lastRms = 0.0
@@ -1663,7 +1639,7 @@ class PikraService : Service() {
      */
     private fun triggerPickleCall() {
         PikraState.setEngineStatus(STATUS_OPENING_CALL)
-        // 호출 확인음(띵)은 앱 설정에서 켰을 때만 낸다(기본 꺼짐). 차임이 음소거 창에 걸리지 않게 먼저 원복한다.
+        // 통화를 여는 순간 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM 이 있으면 먼저 원복한다.
         unmuteRecognizerBeeps()
         playWakeTone()
         val now = System.currentTimeMillis()
@@ -1808,13 +1784,10 @@ class PikraService : Service() {
         const val STATUS_IN_CALL = "통화 중이라 잠시 대기"
         const val STATUS_OPENING_CALL = "피클 통화 여는 중…"
 
-        /** 인식 재시작 순간 효과음 음소거 창(ms). 어떤 경로로 끝나도 자동으로 원복된다. */
-        const val BEEP_MUTE_START_WINDOW_MS = 2_500L
-        const val BEEP_MUTE_END_WINDOW_MS = 1_000L
-        const val BEEP_MUTE_AFTER_READY_MS = 500L
+        /** '띠룽' 시스템 효과음 억제는 설정(기본 꺼짐)을 켰을 때만 듣는 동안 STREAM_SYSTEM 하나만 음소거한다. */
 
-        /** 호출 차임(띵)을 재생한 직후 이 시간 동안은 STREAM_MUSIC을 음소거하지 않는다. */
-        const val WAKE_TONE_GUARD_MS = 1_500L
+        /** 증폭 경로가 ERROR_CLIENT 를 내면 이 듣기 세션 동안 재시도하지 않는다(기록된 코울다운 10분). */
+        const val AMP_ERROR_CLIENT_COOLDOWN_MS = 10 * 60_000L
 
         /** '통화 시작' 버튼을 누른 뒤 통화가 붙는 동안은 통화 중으로 봐 주는 유예 시간. */
         const val IN_CALL_SETUP_GRACE_MS = 20_000L
@@ -1873,6 +1846,7 @@ class PikraService : Service() {
         const val AMP_MODE_BASE_OFF = "기본 마이크 경로(증폭 설정 꺼짐)"
         const val AMP_MODE_BASE_SDK = "기본 마이크 경로(Android 13 미만)"
         const val AMP_MODE_BASE_FALLBACK = "기본 마이크 경로(증폭 실패 후 대기)"
+        const val AMP_MODE_BASE_SESSION_OFF = "기본 마이크 경로(증폭 사용 안 함 — 이번 듣기)"
 
         const val SAMPLE_RATE = 16000
         const val SAMPLES = 1600

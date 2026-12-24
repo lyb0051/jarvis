@@ -132,6 +132,7 @@ object PikraDiag {
         sb.appendLine("문자(SEND_SMS): ${if (PikraPerms.hasSms(context)) "허용" else "꺼짐"}")
         sb.appendLine("안경 Wi-Fi 권한: ${if (PikraPerms.hasWifiPermissions(context)) "허용" else "꺼짐"}")
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("시스템 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("호출어 소리 증폭(화면 꺼짐): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")

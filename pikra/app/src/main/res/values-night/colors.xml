@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="toss_bg">#17171C</color>
+    <color name="toss_surface">#212227</color>
+    <color name="toss_card">#212227</color>
+    <color name="toss_text">#F2F4F6</color>
+    <color name="toss_text_sub">#8B95A1</color>
+    <color name="toss_primary">#4593FC</color>
+    <color name="toss_primary_weak">#1C3350</color>
+    <color name="toss_line">#2E2F36</color>
+    <color name="toss_ok">#2ED47A</color>
+    <color name="toss_warn">#FF6B6B</color>
+    <color name="toss_secondary">#2A2B31</color>
+</resources>

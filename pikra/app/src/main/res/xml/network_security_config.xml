@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 안경 Wi-Fi(안경 AP/P2P)에서 오는 평문 HTTP 파일을 받아 오기 위해 평문 HTTP를 허용한다.
+     주소는 앱 코드(GlassesWifi.isPrivateIp)에서 사설 IP(192.168.x, 10.x, 172.16~31.x, 169.254.x)만 쓰도록 제한한다. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -1,0 +1,195 @@
+package com.jarvis.pikra
+
+import android.graphics.Typeface
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/** 설정 탭 — 권한·잠금 화면·배터리·호출음·증폭·문자·진단 로그·앱 정보를 토스식 섹션 목록으로. */
+class SettingsTab(private val activity: MainActivity) : PikraTab {
+
+    private val ui = activity.ui
+    private lateinit var wakeToneRow: LinearLayout
+    private lateinit var amplifyRow: LinearLayout
+    private lateinit var versionView: TextView
+
+    override val view: View by lazy { build() }
+
+    private fun build(): View {
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ui.bg)
+            setPadding(ui.dp(20), ui.dp(28), ui.dp(20), ui.dp(28))
+        }
+        content.addView(ui.screenTitle("설정"))
+        content.addView(ui.screenSubtitle("권한과 알림, 진단 도구"))
+
+        // ---- 잠금 화면·알림 ----
+        content.addView(ui.sectionLabel("잠금 화면 · 알림"))
+        val lockCard = ui.card(padV = 6)
+        addRow(lockCard, "전체 화면 알림", { PikraPerms.hasFullScreenIntent(activity) }, "허용됨", "꺼짐 — 잠금 화면 통화에 필요") {
+            PikraPerms.openFullScreenIntentSettings(activity)
+        }
+        lockCard.addView(ui.divider())
+        addRow(lockCard, "다른 앱 위에 표시", { PikraPerms.canDrawOverlays(activity) }, "허용됨", "꺼짐 — 화면 꺼짐·다른 앱 사용 중 바로 열기") {
+            PikraPerms.openOverlaySettings(activity)
+        }
+        lockCard.addView(ui.divider())
+        addRow(lockCard, "방해 금지 모드 액세스", { PikraPerms.hasDndAccess(activity) }, "허용됨", "꺼짐 — 선택(알림음까지 조용히)") {
+            PikraPerms.openDndAccessSettings(activity)
+        }
+        lockCard.addView(ui.divider())
+        addRow(lockCard, "배터리 최적화 예외", { PikraPerms.isIgnoringBatteryOptimizations(activity) }, "적용됨", "꺼짐 — 화면 꺼져도 계속 듣기") {
+            PikraPerms.requestBatteryExemption(activity)
+        }
+        content.addView(lockCard)
+
+        // ---- 권한 ----
+        content.addView(ui.sectionLabel("권한"))
+        val permCard = ui.card(padV = 6)
+        addRow(permCard, "마이크", { PikraPerms.hasMic(activity) }, "허용됨", "꺼짐 — 허용이 필요해요") {
+            if (PikraPerms.hasMic(activity)) PikraPerms.openAppDetails(activity) else activity.requestMicPermission()
+        }
+        permCard.addView(ui.divider())
+        addRow(permCard, "알림", { PikraPerms.hasNotification(activity) }, "허용됨", "꺼짐 — 알림이 필요해요") {
+            if (PikraPerms.hasNotification(activity)) PikraPerms.openNotificationSettings(activity)
+            else activity.requestNotificationPermission()
+        }
+        permCard.addView(ui.divider())
+        addRow(permCard, "접근성 서비스 (자동 클릭·채팅 신호)", { PikraPerms.isAccessibilityEnabled(activity) }, "켜짐", "꺼짐 — 설정에서 피크라를 켜 주세요") {
+            PikraPerms.openAccessibilitySettings(activity)
+        }
+        permCard.addView(ui.divider())
+        addRow(permCard, "문자 보내기 (SMS)", { PikraPerms.hasSms(activity) }, "허용됨", "꺼짐 — 문자 신호에 필요") {
+            if (PikraPerms.hasSms(activity)) PikraPerms.openAppDetails(activity) else activity.requestSmsPermission()
+        }
+        permCard.addView(ui.divider())
+        addRow(permCard, "안경 Wi-Fi (근처 Wi-Fi 기기)", { PikraPerms.hasWifiPermissions(activity) }, "허용됨", "꺼짐 — 안경 사진 가져오기에 필요") {
+            activity.requestWifiPermissions()
+        }
+        permCard.addView(ui.divider())
+        addRow(permCard, "블루투스", { GlassesManager.hasBlePermissions(activity) }, "허용됨", "꺼짐 — 안경 연결에 필요") {
+            activity.requestBlePermissions { activity.toast("블루투스 권한을 허용했어요") }
+        }
+        content.addView(permCard)
+
+        // ---- 소리 ----
+        content.addView(ui.sectionLabel("소리"))
+        val soundCard = ui.card(padV = 6)
+        wakeToneRow = toggleRow("호출 확인음(띵)", "호출어를 들었을 때 짧은 소리") {
+            val next = !PikraState.isWakeToneEnabled(activity)
+            PikraState.setWakeToneEnabled(activity, next)
+            activity.toast(if (next) "호출 확인음을 켰어요" else "호출 확인음을 껐어요")
+            refresh()
+        }
+        soundCard.addView(wakeToneRow)
+        soundCard.addView(ui.divider())
+        amplifyRow = toggleRow("화면 꺼짐 호출어 증폭", "화면이 꺼졌을 때 작은 소리도 키워서 인식") {
+            val next = !PikraState.isWakeAmplifyEnabled(activity)
+            PikraState.setWakeAmplifyEnabled(activity, next)
+            activity.toast(if (next) "호출어 증폭을 켰어요 (다음 인식부터)" else "호출어 증폭을 껐어요")
+            refresh()
+        }
+        soundCard.addView(amplifyRow)
+        content.addView(soundCard)
+
+        // ---- 진단 ----
+        content.addView(ui.sectionLabel("진단"))
+        val diagCard = ui.card(padV = 6)
+        diagCard.addView(ui.listRow("진단 로그 복사", "권한·안경·Wi-Fi·문자 기록을 한 번에", actionLabel = "복사") {
+            PikraDiag.copy(activity)
+        })
+        diagCard.addView(ui.divider())
+        diagCard.addView(ui.listRow("진단 로그 공유", "다른 앱으로 바로 보내기", actionLabel = "공유") {
+            PikraDiag.share(activity)
+        })
+        diagCard.addView(ui.divider())
+        diagCard.addView(ui.listRow("지금 피클 통화 열기", "접근성 자동 클릭 테스트", actionLabel = "열기") {
+            try {
+                PikraService.testLaunch(activity)
+            } catch (_: Exception) {
+                activity.toast("피클 통화를 열지 못했어요")
+            }
+        })
+        content.addView(diagCard)
+
+        // ---- 앱 정보 ----
+        content.addView(ui.sectionLabel("앱 정보"))
+        val infoCard = ui.card()
+        infoCard.addView(ui.body("피크라", 17f).apply { typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) })
+        versionView = TextView(activity).apply {
+            textSize = 13f
+            setTextColor(ui.sub)
+            setPadding(0, ui.dp(6), 0, 0)
+            setLineSpacing(ui.dp(3).toFloat(), 1f)
+        }
+        infoCard.addView(versionView)
+        infoCard.addView(ui.hint("'피크라'라고 부르면 피클 통화를 열고 '통화 시작'을 대신 눌러요. 안경 뒤쪽 버튼(0x59)으로도 열 수 있어요."))
+        content.addView(infoCard)
+
+        content.addView(ui.spacer(24))
+        return ScrollView(activity).apply {
+            setBackgroundColor(ui.bg)
+            isFillViewport = true
+            addView(content)
+        }
+    }
+
+    private fun addRow(
+        parent: LinearLayout,
+        title: String,
+        okProvider: () -> Boolean,
+        okText: String,
+        offText: String,
+        onClick: () -> Unit
+    ) {
+        val row = ui.listRow(title, "확인 중…", actionLabel = "설정", onClick = onClick)
+        parent.addView(row)
+        // 값 텍스트를 직접 갱신하기 위해 뷰 참조를 보관한다.
+        val col = row.getChildAt(0) as LinearLayout
+        val valueView = col.getChildAt(1) as TextView
+        row.tag = valueView
+        rowStatus.add { applyRow(row, valueView, okProvider(), okText, offText) }
+        applyRow(row, valueView, okProvider(), okText, offText)
+    }
+
+    private fun applyRow(row: View, valueView: TextView, ok: Boolean, okText: String, offText: String) {
+        valueView.text = if (ok) okText else offText
+        valueView.setTextColor(if (ok) ui.ok else ui.warn)
+    }
+
+    private fun toggleRow(title: String, description: String, onClick: () -> Unit): LinearLayout {
+        val row = ui.listRow(title, description, actionLabel = null, onClick = onClick)
+        val stateView = ui.badge("꺼짐", false)
+        row.addView(stateView)
+        row.tag = stateView
+        return row
+    }
+
+    override fun refresh() {
+        if (!::versionView.isInitialized) return
+        for (f in rowStatus) f()
+        val tone = PikraState.isWakeToneEnabled(activity)
+        (wakeToneRow.tag as? TextView)?.let {
+            it.text = if (tone) "켜짐" else "꺼짐"
+            it.setTextColor(if (tone) ui.ok else ui.sub)
+            it.background = ui.rounded(if (tone) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val amp = PikraState.isWakeAmplifyEnabled(activity)
+        (amplifyRow.tag as? TextView)?.let {
+            it.text = if (amp) "켜짐" else "꺼짐"
+            it.setTextColor(if (amp) ui.ok else ui.sub)
+            it.background = ui.rounded(if (amp) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val versionName = try {
+            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName
+        } catch (_: Exception) {
+            "?"
+        }
+        versionView.text = "v$versionName · ${activity.packageName}\nAndroid ${android.os.Build.VERSION.RELEASE}"
+    }
+
+    private val rowStatus = ArrayList<() -> Unit>()
+}

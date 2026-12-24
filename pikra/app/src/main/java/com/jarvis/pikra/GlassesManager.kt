@@ -18,20 +18,27 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 /**
- * 피크라의 스마트 안경(HeyCyan 계열) BLE 연결 관리.
+ * 피크라의 스마트 안경 BLE 연결 관리 (HeyCyan 계열 + EyeVue 계열 후보 모두 지원).
  *
- * 목적: HeyCyan 동반 앱 대신 피크라가 안경에 BLE로 붙어 있는다.
+ * 목적: 동반 앱 대신 피크라가 안경에 BLE로 붙어 있는다.
  * 안경 설명서: "앱에 연결되지 않은 상태가 3분 지속되면 자동으로 꺼진다" → BLE 연결을 유지해 자동 꺼짐이 막히는지 실기 확인.
  *
  * - 연결은 PikraService(포그라운드 서비스) 수명 동안 유지되고, Activity를 닫아도 끊기지 않는다.
  * - 끊기면 2→5→10→20→30초 간격으로 자동 재연결한다.
- * - HeyCyan 명령 채널(de5bf728 / write de5bf72a / notify de5bf729)이 보이면:
- *     · notify(de5bf729) 구독, 배터리 조회(BC 42 00 00 FF FF) 전송, 응답 [percent, charging] 파싱
- *     · 20초마다 하트비트(BC 45 00 00 FF FF), 60초마다 배터리 재조회
- *   계열이 다르면 연결만 유지하고 상태·서비스 목록을 진단 로그에 남긴다.
+ * - 두 계열 후보를 모두 시도한다:
+ *     · HeyCyan: de5bf728 / write de5bf72a / notify de5bf729. 프레임 [BC][cmd][len LE16][crc LE16][payload].
+ *     · EyeVue: aa12 / write aa13 / notify aa14. 프레임 [AB 55][len BE16][cmd][payload][crc].
+ *   GATT 서비스 탐색에서 어느 쪽이 보이는지로 계열을 고르고, 보이지 않으면 명령 채널이 있을 때 두 계열 프레임을 차례로 시도한다.
+ * - 배터리: HeyCyan 0x42 프레임 / EyeVue 0x17·0x53 응답, 표준 0x2A19 읽기.
+ * - 사진/동영상/삭제 명령: 음성 명령·피클 채팅 신호(pikra:photo 등)에서 호출된다.
+ * - Wi-Fi 전송: BLE로 Wi-Fi 정보를 요청(HeyCyan 0x41 모드 04 / EyeVue 0x39 AP)하고 응답(SSID·비번·IP)을 GlassesWifi에 넘긴다.
  * - 음량(0x51) 제어는 페이로드 형식이 연구 노트에서 확인되지 않아 넣지 않았다.
  */
 object GlassesManager {
@@ -40,10 +47,15 @@ object GlassesManager {
     private const val KEY_MAC = "auto_mac"
     private const val KEY_NAME = "auto_name"
     private const val KEY_AUTO = "auto_connect"
+    private const val KEY_LAST_ACTION = "last_action"
+    private const val KEY_LAST_ACTION_AT = "last_action_at"
 
     private const val UUID_HC_SERVICE = "de5bf728-d711-4e47-af26-65e3012a5dc7"
     private const val UUID_HC_WRITE = "de5bf72a-d711-4e47-af26-65e3012a5dc7"
     private const val UUID_HC_NOTIFY = "de5bf729-d711-4e47-af26-65e3012a5dc7"
+    private const val UUID_EV_SERVICE = "0000aa12-0000-1000-8000-00805f9b34fb"
+    private const val UUID_EV_WRITE = "0000aa13-0000-1000-8000-00805f9b34fb"
+    private const val UUID_EV_NOTIFY = "0000aa14-0000-1000-8000-00805f9b34fb"
     private const val UUID_BATT_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
     private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
@@ -55,17 +67,29 @@ object GlassesManager {
     private const val BATTERY_POLL_INTERVAL_MS = 60_000L
     private val RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
 
+    const val FAMILY_HEYCYAN = "heycyan"
+    const val FAMILY_EYEVUE = "eyevue"
+    const val FAMILY_UNKNOWN = "unknown"
+
     /** HeyCyan 배터리 조회(0x42) 프레임. 응답 payload는 [percent, charging] 후보(연구 노트 A-2). */
     private val FRAME_BATTERY = byteArrayOf(0xBC.toByte(), 0x42, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())
 
     /** HeyCyan 하트비트(0x45) 프레임. */
     private val FRAME_HEARTBEAT = byteArrayOf(0xBC.toByte(), 0x45, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())
 
+    /** 안경에 보내는 명령 종류(음성·채팅 신호 공용). */
+    enum class GlassesCommand(val label: String, val signal: String) {
+        PHOTO("사진 찍는 중…", "pikra:photo"),
+        VIDEO_START("동영상 찍는 중…", "pikra:video-start"),
+        VIDEO_STOP("정지했어요", "pikra:video-stop")
+    }
+
     data class FoundDevice(
         val name: String,
         val mac: String,
         val rssi: Int,
         val heycyanAdvertised: Boolean,
+        val eyevueAdvertised: Boolean,
         val lastSeenMs: Long
     )
 
@@ -83,6 +107,9 @@ object GlassesManager {
     @Volatile var familyText: String = ""
     @Volatile var serviceListText: String = ""
 
+    /** "heycyan" / "eyevue" / "unknown" / "" (아직 탐색 전) */
+    @Volatile var family: String = ""
+
     /** 배터리 %(0~100). -1이면 아직 확인 전. */
     @Volatile var batteryPercent: Int = -1
     @Volatile var batteryCharging: Boolean = false
@@ -93,6 +120,24 @@ object GlassesManager {
 
     @Volatile var lastNotifyHex: String = ""
     @Volatile var lastNotifyAt: Long = 0L
+
+    /** 마지막으로 보낸 명령 프레임(진단 로그용). */
+    @Volatile var lastTxHex: String = ""
+    @Volatile var lastTxName: String = ""
+    @Volatile var lastTxAt: Long = 0L
+
+    /** 마지막 안경 명령 결과 문구(화면 표시용: "동영상 찍는 중…", "정지했어요", 실패 안내 등). */
+    @Volatile var lastActionText: String = ""
+    @Volatile var lastActionAt: Long = 0L
+
+    /** 음성으로 동영상 녹화를 시작한 뒤 '그만/정지' 단독 말을 정지로 받아 줄지 판단하는 플래그. */
+    @Volatile var videoActive: Boolean = false
+
+    /** BLE Wi-Fi 정보 응답(SSID/비번/IP) — GlassesWifi가 콜백을 걸고 기다린다. */
+    @Volatile var onWifiInfo: ((ssid: String, pass: String, ip: String) -> Unit)? = null
+    @Volatile var wifiSsid: String = ""
+    @Volatile var wifiPass: String = ""
+    @Volatile var wifiIp: String = ""
 
     /**
      * 안경 뒤쪽 터치 키(0x59 GPT_UPLOAD 프레임) 콜백 — PikraService가 등록해 피클 통화를 연다.
@@ -112,11 +157,27 @@ object GlassesManager {
     @Volatile var savedName: String = ""
     @Volatile var autoConnect: Boolean = false
 
+    // ---- 짧은 진단 로그(안경 명령·응답) ----
+    private val logLines = ArrayDeque<String>()
+    private const val MAX_LOG_LINES = 60
+
+    fun appendLog(line: String) {
+        synchronized(logLines) {
+            logLines.addLast(line)
+            while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
+        }
+    }
+
+    fun logSnapshot(): List<String> = synchronized(logLines) { logLines.toList() }
+
+    private fun nowTime(ms: Long = System.currentTimeMillis()): String =
+        SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date(ms))
+
     private val foundDevices = ArrayList<FoundDevice>()
 
     fun snapshotDevices(): List<FoundDevice> = synchronized(foundDevices) {
         foundDevices.sortedWith(
-            compareByDescending<FoundDevice> { it.heycyanAdvertised }
+            compareByDescending<FoundDevice> { it.heycyanAdvertised || it.eyevueAdvertised }
                 .thenByDescending { it.name.isNotBlank() }
                 .thenByDescending { it.rssi }
         )
@@ -145,6 +206,8 @@ object GlassesManager {
     @Volatile private var subscribed = false
     @Volatile private var writeCharUuid: String? = null
     @Volatile private var notifyCharUuid: String? = null
+    @Volatile private var hcWriteCharUuid: String? = null
+    @Volatile private var evWriteCharUuid: String? = null
 
     private sealed class Op {
         data class Write(val charUuid: String, val bytes: ByteArray, val writeType: Int) : Op()
@@ -205,6 +268,10 @@ object GlassesManager {
         autoConnect = p.getBoolean(KEY_AUTO, false)
         if (savedMac.isNotBlank()) activeMac = savedMac
         if (savedName.isNotBlank()) activeName = savedName
+        if (lastActionText.isBlank()) {
+            lastActionText = p.getString(KEY_LAST_ACTION, "") ?: ""
+            lastActionAt = p.getLong(KEY_LAST_ACTION_AT, 0L)
+        }
     }
 
     private fun savePrefs(mac: String, name: String, auto: Boolean) {
@@ -217,6 +284,17 @@ object GlassesManager {
             .putString(KEY_NAME, name)
             .putBoolean(KEY_AUTO, auto)
             .apply()
+    }
+
+    private fun saveLastAction(text: String, at: Long) {
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAST_ACTION, text)
+                .putLong(KEY_LAST_ACTION_AT, at)
+                .apply()
+        } catch (_: Exception) {
+        }
     }
 
     private fun adapter() = try {
@@ -249,6 +327,70 @@ object GlassesManager {
     }
 
     fun isSupported(): Boolean = adapter() != null
+
+    // ---------------- 프레임 빌더 (연구 노트의 형식만 사용) ----------------
+
+    /** CRC16/MODBUS — 다항식 0xA001(반사), init 0xFFFF. 연구 노트 HeyCyan 예시(02 01 01 → 0x5010)와 일치. */
+    fun crc16Modbus(data: ByteArray): Int {
+        var crc = 0xFFFF
+        for (b in data) {
+            crc = crc xor (b.toInt() and 0xFF)
+            repeat(8) {
+                crc = if ((crc and 1) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
+            }
+        }
+        return crc and 0xFFFF
+    }
+
+    /** HeyCyan 프레임: [0xBC][cmd][len_lo][len_hi][crc_lo][crc_hi][payload...]. payload 없으면 CRC=FF FF. */
+    fun buildHeyCyanFrame(cmd: Int, payload: ByteArray): ByteArray {
+        val out = ByteArray(6 + payload.size)
+        out[0] = 0xBC.toByte()
+        out[1] = (cmd and 0xFF).toByte()
+        out[2] = (payload.size and 0xFF).toByte()
+        out[3] = ((payload.size ushr 8) and 0xFF).toByte()
+        if (payload.isEmpty()) {
+            out[4] = 0xFF.toByte()
+            out[5] = 0xFF.toByte()
+        } else {
+            val crc = crc16Modbus(payload)
+            out[4] = (crc and 0xFF).toByte()
+            out[5] = ((crc ushr 8) and 0xFF).toByte()
+        }
+        System.arraycopy(payload, 0, out, 6, payload.size)
+        return out
+    }
+
+    /** EyeVue 프레임: [AB 55][len_hi][len_lo][cmd][payload...][crc]. len = payload.size + 2, crc = (cmd + sum(payload)) & 0xFF. */
+    fun buildEyeVueFrame(cmd: Int, payload: ByteArray): ByteArray {
+        val len = payload.size + 2
+        val out = ByteArray(5 + payload.size + 1)
+        out[0] = 0xAB.toByte()
+        out[1] = 0x55
+        out[2] = ((len ushr 8) and 0xFF).toByte()
+        out[3] = (len and 0xFF).toByte()
+        out[4] = (cmd and 0xFF).toByte()
+        System.arraycopy(payload, 0, out, 5, payload.size)
+        var sum = cmd and 0xFF
+        for (b in payload) sum += (b.toInt() and 0xFF)
+        out[5 + payload.size] = (sum and 0xFF).toByte()
+        return out
+    }
+
+    /** 명령 종류별 프레임 — HeyCyan은 0x41 모드 01/02/03(연구 노트 243행), EyeVue는 0x22/0x23/0x24. */
+    fun frameFor(kind: GlassesCommand, fam: String): ByteArray? = when (fam) {
+        FAMILY_HEYCYAN -> when (kind) {
+            GlassesCommand.PHOTO -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x01))
+            GlassesCommand.VIDEO_START -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x02))
+            GlassesCommand.VIDEO_STOP -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x03))
+        }
+        FAMILY_EYEVUE -> when (kind) {
+            GlassesCommand.PHOTO -> buildEyeVueFrame(0x22, byteArrayOf(0x31))
+            GlassesCommand.VIDEO_START -> buildEyeVueFrame(0x23, byteArrayOf(0x00))
+            GlassesCommand.VIDEO_STOP -> buildEyeVueFrame(0x24, byteArrayOf(0x00))
+        }
+        else -> null
+    }
 
     // ---------------- 스캔 ----------------
 
@@ -295,14 +437,16 @@ object GlassesManager {
         }
         val uuids = result.scanRecord?.serviceUuids?.map { it.uuid.toString().lowercase() } ?: emptyList()
         val hey = uuids.any { it.startsWith("de5bf728") || it.startsWith("de5bf729") || it.startsWith("de5bf72a") }
-        val entry = FoundDevice(name.trim(), mac, result.rssi, hey, SystemClock.elapsedRealtime())
+        val ev = uuids.any { it.startsWith("0000aa12") || it.startsWith("0000aa13") || it.startsWith("0000aa14") }
+        val entry = FoundDevice(name.trim(), mac, result.rssi, hey, ev, SystemClock.elapsedRealtime())
         synchronized(foundDevices) {
             val idx = foundDevices.indexOfFirst { it.mac == mac }
             if (idx >= 0) {
                 val old = foundDevices[idx]
                 foundDevices[idx] = entry.copy(
                     name = entry.name.ifBlank { old.name },
-                    heycyanAdvertised = old.heycyanAdvertised || entry.heycyanAdvertised
+                    heycyanAdvertised = old.heycyanAdvertised || entry.heycyanAdvertised,
+                    eyevueAdvertised = old.eyevueAdvertised || entry.eyevueAdvertised
                 )
             } else if (foundDevices.size < 60) {
                 foundDevices.add(entry)
@@ -402,7 +546,7 @@ object GlassesManager {
         bleHandler?.post { disconnectInternal("연결 해제됨 (수동)") }
     }
 
-    /** '배터리 확인' 버튼: 지금 연결돼 있으면 배터리 조회 프레임(0x42)을 보낸다. */
+    /** '배터리 확인' 버튼: 지금 연결돼 있으면 계열에 맞는 배터리 조회 프레임을 보낸다. */
     fun requestBattery(context: Context) {
         init(context)
         if (!connected) {
@@ -414,7 +558,10 @@ object GlassesManager {
             statusText = "연결됨 (${familyText.ifBlank { "명령 채널 없음" }} · 배터리 항목 없음)"
             return
         }
-        enqueueOp(Op.Write(w, FRAME_BATTERY, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+        when (family) {
+            FAMILY_EYEVUE -> sendFrameToChar(w, buildEyeVueFrame(0x17, byteArrayOf(0x00)), "배터리 조회(EyeVue)")
+            else -> sendFrameToChar(w, FRAME_BATTERY, "배터리 조회(HeyCyan)")
+        }
     }
 
     /** PikraService 시작 시: 감시 루프를 켜고, 자동 연결 설정이면 저장된 안경에 붙는다. */
@@ -473,7 +620,8 @@ object GlassesManager {
             }
         }
         if (connected) {
-            if (subscribed && now >= nextHeartbeatAt) {
+            val fam = family
+            if (subscribed && fam == FAMILY_HEYCYAN && now >= nextHeartbeatAt) {
                 nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
                 val w = writeCharUuid
                 if (w != null) enqueueOp(Op.Write(w, FRAME_HEARTBEAT, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
@@ -481,7 +629,13 @@ object GlassesManager {
             if (subscribed && now >= nextBatteryPollAt) {
                 nextBatteryPollAt = now + BATTERY_POLL_INTERVAL_MS
                 val w = writeCharUuid
-                if (w != null) enqueueOp(Op.Write(w, FRAME_BATTERY, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+                if (w != null) {
+                    if (fam == FAMILY_EYEVUE) {
+                        enqueueOp(Op.Write(w, buildEyeVueFrame(0x17, byteArrayOf(0x00)), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+                    } else {
+                        enqueueOp(Op.Write(w, FRAME_BATTERY, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+                    }
+                }
             }
         }
     }
@@ -505,8 +659,11 @@ object GlassesManager {
         subscribed = false
         writeCharUuid = null
         notifyCharUuid = null
+        hcWriteCharUuid = null
+        evWriteCharUuid = null
         serviceListText = ""
         familyText = ""
+        family = ""
         try {
             val device = adapter()?.getRemoteDevice(mac)
             if (device == null) {
@@ -552,6 +709,9 @@ object GlassesManager {
         subscribed = false
         writeCharUuid = null
         notifyCharUuid = null
+        hcWriteCharUuid = null
+        evWriteCharUuid = null
+        videoActive = false
         opQueue.clear()
         opInFlight = null
         val g = gatt
@@ -621,6 +781,9 @@ object GlassesManager {
                     subscribed = false
                     writeCharUuid = null
                     notifyCharUuid = null
+                    hcWriteCharUuid = null
+                    evWriteCharUuid = null
+                    videoActive = false
                     opQueue.clear()
                     opInFlight = null
                     bleHandler?.removeCallbacks(opTimeoutRunnable)
@@ -653,14 +816,26 @@ object GlassesManager {
                 serviceListText = shortList.joinToString(", ")
                 val hasHc = services.any { it.uuid.toString().equals(UUID_HC_SERVICE, true) }
                 val hasEyeVue = services.any { it.uuid.toString().lowercase().startsWith("0000aa12") }
+                hcWriteCharUuid = if (hasHc) findChar(g, UUID_HC_WRITE)?.uuid?.toString()?.lowercase() else null
+                evWriteCharUuid = if (hasEyeVue) findChar(g, UUID_EV_WRITE)?.uuid?.toString()?.lowercase() else null
+                family = when {
+                    hasHc -> FAMILY_HEYCYAN
+                    hasEyeVue -> FAMILY_EYEVUE
+                    else -> FAMILY_UNKNOWN
+                }
                 familyText = when {
+                    hasHc && hasEyeVue -> "HeyCyan(DE5BF728)+EyeVue(AA12) 계열"
                     hasHc -> "HeyCyan(DE5BF728) 계열"
-                    hasEyeVue -> "EyeVue(AA12) 계열 — HeyCyan 명령 채널 없음"
+                    hasEyeVue -> "EyeVue(AA12) 계열"
                     else -> "계열 미확인"
                 }
+                appendLog("${nowTime()} GATT 서비스: $serviceListText · 계열: $familyText")
                 if (hasHc) {
-                    writeCharUuid = findChar(g, UUID_HC_WRITE)?.uuid?.toString()?.lowercase()
+                    writeCharUuid = hcWriteCharUuid
                     notifyCharUuid = findChar(g, UUID_HC_NOTIFY)?.uuid?.toString()?.lowercase()
+                } else if (hasEyeVue) {
+                    writeCharUuid = evWriteCharUuid
+                    notifyCharUuid = findChar(g, UUID_EV_NOTIFY)?.uuid?.toString()?.lowercase()
                 }
                 val battChar = findChar(g, UUID_BATT_LEVEL)
                 if (battChar != null) {
@@ -719,7 +894,12 @@ object GlassesManager {
                         nextBatteryPollAt = now + BATTERY_POLL_INTERVAL_MS
                         val w = writeCharUuid
                         if (w != null) {
-                            enqueueOp(Op.Write(w, FRAME_BATTERY, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+                            val frame = if (family == FAMILY_EYEVUE) {
+                                buildEyeVueFrame(0x17, byteArrayOf(0x00))
+                            } else {
+                                FRAME_BATTERY
+                            }
+                            enqueueOp(Op.Write(w, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
                         }
                     } else {
                         statusText = "연결됨 ($familyText · 알림 구독 실패 status=$status)"
@@ -735,7 +915,13 @@ object GlassesManager {
         lastNotifyHex = hex
         lastNotifyAt = System.currentTimeMillis()
         bleHandler?.post {
-            parseHeyCyanFrame(value, hex)
+            if (value.isEmpty()) return@post
+            val b0 = value[0].toInt() and 0xFF
+            when {
+                b0 == 0xBC -> parseHeyCyanFrame(value, hex)
+                b0 == 0xAC && value.size >= 2 && (value[1].toInt() and 0xFF) == 0x55 -> parseEyeVueFrame(value, hex)
+                else -> appendLog("${nowTime()} 알 수 없는 notify: ${hex.take(120)}")
+            }
         }
     }
 
@@ -761,7 +947,7 @@ object GlassesManager {
     /**
      * HeyCyan notify 프레임 해석: [0xBC][cmd][len LE16][crc LE16][payload...]
      * 0x42 배터리 응답 payload [percent, charging] 후보(연구 노트 2.2) — 0~100 범위일 때만 % 표시,
-     * 그 밖의 응답·파싱 실패는 원문 hex만 진단 로그에 남긴다.
+     * 0x41 응답: payload [02][dataType][...] — dataType 1 = 모드/에러(Wi-Fi 전송이면 이어서 SSID/비번), 3 = IP 4바이트, 4 = 미디어 개수.
      */
     private fun parseHeyCyanFrame(value: ByteArray, hex: String) {
         if (value.size < 6) return
@@ -795,17 +981,249 @@ object GlassesManager {
                     if (connected && subscribed) statusText = connectedStatusText()
                 }
             }
+            return
         }
+        if (cmd == 0x41) {
+            appendLog("${nowTime()} 수신 0x41: ${hex.take(140)}")
+            if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x02) {
+                val dataType = payload[1].toInt() and 0xFF
+                when (dataType) {
+                    0x01 -> {
+                        if (payload.size >= 4) {
+                            val mode = payload[2].toInt() and 0xFF
+                            val status = payload[3].toInt() and 0xFF
+                            if (mode == 0x04 && status == 0x01 && payload.size >= 8) {
+                                val ssidLen = (payload[4].toInt() and 0xFF) or ((payload[5].toInt() and 0xFF) shl 8)
+                                val passLen = (payload[6].toInt() and 0xFF) or ((payload[7].toInt() and 0xFF) shl 8)
+                                val ssidStart = 8
+                                val passStart = ssidStart + ssidLen
+                                if (ssidLen in 1..64 && passLen in 0..64 && payload.size >= passStart + passLen) {
+                                    val ssid = String(payload, ssidStart, ssidLen, Charsets.UTF_8)
+                                    val pass = String(payload, passStart, passLen, Charsets.UTF_8)
+                                    wifiSsid = ssid
+                                    wifiPass = pass
+                                    appendLog("${nowTime()} Wi-Fi 정보(HeyCyan): SSID=$ssid · 비번 ${if (pass.isEmpty()) "없음" else "받음"}")
+                                    onWifiInfo?.invoke(ssid, pass, wifiIp)
+                                } else {
+                                    appendLog("${nowTime()} 0x41 Wi-Fi 응답 길이 이상: $hex")
+                                }
+                            } else {
+                                appendLog("${nowTime()} 0x41 모드 응답: mode=0x${"%02X".format(mode)} status=0x${"%02X".format(status)}")
+                            }
+                        }
+                    }
+                    0x03 -> {
+                        if (payload.size >= 6) {
+                            val ip = (2..5).joinToString(".") { (payload[it].toInt() and 0xFF).toString() }
+                            wifiIp = ip
+                            appendLog("${nowTime()} Wi-Fi IP(HeyCyan): $ip")
+                            if (wifiSsid.isNotBlank()) onWifiInfo?.invoke(wifiSsid, wifiPass, wifiIp)
+                        }
+                    }
+                    0x04 -> appendLog("${nowTime()} 미디어 개수 응답: ${hex.take(100)}")
+                    else -> appendLog("${nowTime()} 0x41 응답 dataType=$dataType: ${hex.take(100)}")
+                }
+            }
+            return
+        }
+        appendLog("${nowTime()} 수신 0x${"%02X".format(cmd)}: ${hex.take(120)}")
+    }
+
+    /**
+     * EyeVue notify 프레임 해석: [AC 55][len_hi][len_lo][cmd][payload...][crc]
+     * 0x25 = Wi-Fi SSID 문자열, 0x53 = 배터리 [charging, percent], 0x17 = 배터리 [p0, p1, charging].
+     */
+    private fun parseEyeVueFrame(value: ByteArray, hex: String) {
+        if (value.size < 6) return
+        val cmd = value[4].toInt() and 0xFF
+        val payload = if (value.size > 6) value.copyOfRange(5, value.size - 1) else ByteArray(0)
+        appendLog("${nowTime()} 수신 EyeVue 0x${"%02X".format(cmd)}: ${hex.take(140)}")
+        when (cmd) {
+            0x25 -> {
+                val ssid = String(payload, Charsets.UTF_8).trim { it <= ' ' || it == '\u0000' }
+                if (ssid.isNotEmpty()) {
+                    wifiSsid = ssid
+                    if (wifiPass.isBlank()) wifiPass = "12345678" // 연구 노트: EyeVue E09 AP 기본 비번(하드코딩, 미검증)
+                    if (wifiIp.isBlank()) wifiIp = "192.168.169.1"
+                    appendLog("${nowTime()} Wi-Fi 정보(EyeVue): SSID=$ssid · IP=$wifiIp")
+                    onWifiInfo?.invoke(wifiSsid, wifiPass, wifiIp)
+                }
+            }
+            0x53 -> {
+                if (payload.size >= 2) {
+                    val charging = (payload[0].toInt() and 0xFF) == 1
+                    val pct = payload[1].toInt() and 0xFF
+                    if (pct in 0..100) applyEyeVueBattery(pct, charging, hex)
+                }
+            }
+            0x17 -> {
+                if (payload.size >= 3) {
+                    val pct = (payload[0].toInt() and 0x0F) * 10 + (payload[1].toInt() and 0x0F)
+                    val charging = (payload[2].toInt() and 0xFF) == 1
+                    if (pct in 0..100) applyEyeVueBattery(pct, charging, hex)
+                }
+            }
+        }
+    }
+
+    private fun applyEyeVueBattery(pct: Int, charging: Boolean, hex: String) {
+        batteryPercent = pct
+        batteryCharging = charging
+        batteryRawHex = hex
+        batteryUpdatedAt = System.currentTimeMillis()
+        if (connected && subscribed) statusText = connectedStatusText()
     }
 
     /** 연결된 상태 문구 — 배터리 %가 받아졌으면 상태 줄에도 '배터리 46%'처럼 보여 준다. */
     private fun connectedStatusText(): String {
-        val family = familyText.ifBlank { "연결 유지" }
+        val fam = familyText.ifBlank { "연결 유지" }
         val bp = batteryPercent
         return if (bp >= 0) {
-            "연결됨 ($family · 배터리 $bp%" + (if (batteryCharging) " 충전 중" else "") + ")"
+            "연결됨 ($fam · 배터리 $bp%" + (if (batteryCharging) " 충전 중" else "") + ")"
         } else {
-            "연결됨 ($family) · 배터리 확인 중…"
+            "연결됨 ($fam) · 배터리 확인 중…"
+        }
+    }
+
+    // ---------------- 명령 전송 (음성·채팅 신호) ----------------
+
+    private fun sendFrameToChar(charUuid: String, frame: ByteArray, name: String) {
+        val now = System.currentTimeMillis()
+        lastTxHex = toHex(frame)
+        lastTxName = name
+        lastTxAt = now
+        appendLog("${nowTime(now)} TX [$name] → $charUuid: ${lastTxHex}")
+        enqueueOp(Op.Write(charUuid, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+    }
+
+    /**
+     * 안경에 사진/동영상 명령을 보낸다. 음성 명령(PikraService)과 피클 채팅 신호(PikraAccessibilityService)가 함께 쓴다.
+     * 안경이 연결돼 있지 않으면 알림으로 알리고 false.
+     */
+    fun runCommand(context: Context, kind: GlassesCommand, source: String): Boolean {
+        init(context)
+        val now = System.currentTimeMillis()
+        val w = writeCharUuid
+        if (!connected || w == null) {
+            val msg = "안경이 연결돼 있지 않아요"
+            lastActionText = msg
+            lastActionAt = now
+            saveLastAction(msg, now)
+            appendLog("${nowTime(now)} $source 명령 [${kind.signal}] 실패: $msg")
+            PikraNotify.postAlert(context, msg)
+            return false
+        }
+        val fam = family.ifBlank { FAMILY_HEYCYAN }
+        val frame = frameFor(kind, fam)
+        if (frame == null) {
+            val msg = "안경 계열을 몰라 명령을 보낼 수 없어요"
+            lastActionText = msg
+            lastActionAt = now
+            saveLastAction(msg, now)
+            appendLog("${nowTime(now)} $source 명령 [${kind.signal}] 실패: $msg (family=$fam)")
+            PikraNotify.postAlert(context, msg)
+            return false
+        }
+        sendFrameToChar(w, frame, "${kind.label} ($source · ${kind.signal})")
+        videoActive = when (kind) {
+            GlassesCommand.VIDEO_START -> true
+            GlassesCommand.VIDEO_STOP -> false
+            GlassesCommand.PHOTO -> videoActive
+        }
+        lastActionText = kind.label
+        lastActionAt = now
+        saveLastAction(kind.label, now)
+        appendLog("${nowTime(now)} $source 신호 수신: ${kind.signal} → ${kind.label} (${toHex(frame)})")
+        try {
+            val ctx = appContext
+            if (ctx != null) {
+                mainHandler.post {
+                    try {
+                        Toast.makeText(ctx, kind.label, Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (source == "채팅 신호") PikraNotify.postAlert(context, kind.label)
+        return true
+    }
+
+    /**
+     * Wi-Fi 정보 요청. 계열별로 다른 프레임을 쓰며, family를 지정해 두 계열을 차례로 시도할 수 있다.
+     * HeyCyan: 0x41 payload 02 01 04 / EyeVue: 0x39 payload 30(AP 모드).
+     */
+    fun requestWifiTransferFamily(context: Context, fam: String): Boolean {
+        init(context)
+        if (!connected) return false
+        val charUuid = when (fam) {
+            FAMILY_EYEVUE -> evWriteCharUuid ?: writeCharUuid
+            else -> hcWriteCharUuid ?: writeCharUuid
+        } ?: return false
+        val frame = when (fam) {
+            FAMILY_EYEVUE -> buildEyeVueFrame(0x39, byteArrayOf(0x30))
+            else -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x04))
+        }
+        sendFrameToChar(charUuid, frame, "Wi-Fi 전송 요청($fam)")
+        return true
+    }
+
+    /** 대안 계열로도 보낼 수 있는 명령 채널이 있는지(두 계열 후보를 모두 시도할 때 사용). */
+    fun hasChannelForFamily(fam: String): Boolean = when (fam) {
+        FAMILY_EYEVUE -> (evWriteCharUuid ?: writeCharUuid) != null
+        else -> (hcWriteCharUuid ?: writeCharUuid) != null
+    }
+
+    fun clearWifiInfo() {
+        wifiSsid = ""
+        wifiPass = ""
+        wifiIp = ""
+    }
+
+    /** 안경 파일 삭제(0x44 + [0x30, 0x00], 연구 노트 기준 — EyeVue 문서값, HeyCyan은 시험용·미검증). 반드시 사용자 확인 뒤에만 보낸다. */
+    fun sendDeleteCommand(context: Context): String? {
+        init(context)
+        val now = System.currentTimeMillis()
+        val w = writeCharUuid
+        if (!connected || w == null) {
+            val msg = "안경이 연결돼 있지 않아요"
+            lastActionText = msg
+            lastActionAt = now
+            saveLastAction(msg, now)
+            appendLog("${nowTime(now)} 삭제 명령 실패: $msg")
+            PikraNotify.postAlert(context, msg)
+            return null
+        }
+        val fam = family.ifBlank { FAMILY_HEYCYAN }
+        val frame = if (fam == FAMILY_EYEVUE) {
+            buildEyeVueFrame(0x44, byteArrayOf(0x30, 0x00))
+        } else {
+            buildHeyCyanFrame(0x44, byteArrayOf(0x30, 0x00))
+        }
+        lastTxHex = toHex(frame)
+        lastTxName = "삭제(시험용·미검증 · $fam)"
+        lastTxAt = now
+        appendLog("${nowTime(now)} 삭제 명령(시험용·미검증 · $fam) 전송 프레임: ${lastTxHex}")
+        enqueueOp(Op.Write(w, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+        val msg = "삭제 명령을 보냈어요 (시험용·미검증)"
+        lastActionText = msg
+        lastActionAt = now
+        saveLastAction(msg, now)
+        return lastTxHex
+    }
+
+    /** Wi-Fi 전송 정지(HeyCyan 0x41 모드 09 / EyeVue는 문서상 정지 명령 없음 — 기록만). */
+    fun stopWifiTransfer(context: Context): Boolean {
+        init(context)
+        if (!connected) return false
+        val w = writeCharUuid ?: return false
+        return if (family == FAMILY_EYEVUE) {
+            appendLog("${nowTime()} Wi-Fi 전송 정지: EyeVue 계열은 문서상 정지 명령이 없어 보내지 않음")
+            false
+        } else {
+            sendFrameToChar(w, buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x09)), "Wi-Fi 전송 정지(HeyCyan)")
+            true
         }
     }
 
@@ -907,7 +1325,7 @@ object GlassesManager {
 
     private const val BUTTON_DEBOUNCE_MS = 1_500L
 
-    private fun toHex(bytes: ByteArray): String {
+    fun toHex(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
         val sb = StringBuilder(bytes.size * 3)
         for (i in bytes.indices) {

@@ -1,20 +1,29 @@
 package com.jarvis.pikra
 
 import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 
 /**
- * '피크라' 호출로 pickle://call 을 쏜 직후([PikraState.isPendingActive])에만 동작하는
- * 접근성 서비스. 피클 앱 화면에서 '통화 시작' 버튼을 찾으면 바로 한 번 눌러 준다.
- * 호출 건당 클릭은 1회뿐이고, 20초가 지나면 스스로 아무것도 하지 않는다.
+ * 두 가지 일을 하는 접근성 서비스.
  *
- * 새 빌드: 잠금 화면 상태에서는 피클 화면이 잠금 화면 뒤에 있을 수 있어, 활성 창(rootInActiveWindow)뿐 아니라
- * 접근 가능한 모든 창(windows)을 훑어 '통화 시작' 버튼을 찾는다. PikraWakeActivity가 피클을 열면
- * [kickPolling]으로 즉시 폴링을 시작한다(창 이벤트가 오지 않아도 동작).
+ * 1) '피크라' 호출로 pickle://call 을 쏜 직후([PikraState.isPendingActive])에만 피클 앱 화면에서
+ *    '통화 시작' 버튼을 찾아 한 번 눌러 준다. 호출 건당 클릭은 1회뿐이고, 20초가 지나면 스스로 아무것도 하지 않는다.
+ *    잠금 화면 상태에서는 피클 화면이 잠금 화면 뒤에 있을 수 있어, 활성 창뿐 아니라 접근 가능한 모든 창(windows)을 훑는다.
+ *
+ * 2) 피클 앱 알림으로 오는 기계용 신호(pikra:photo / pikra:video-start / pikra:video-stop)를 감지해
+ *    안경에 사진/동영상 BLE 명령을 보낸다. 통화 중에는 피크라가 마이크를 못 쓰므로 이 경로가 통화 중 촬영의 다리 역할을 한다.
+ *    (알림 본문을 읽으므로 accessibility_service_config.xml의 eventTypes에 typeNotificationStateChanged 가 필요하다.)
  */
 class PikraAccessibilityService : AccessibilityService() {
 
@@ -40,6 +49,10 @@ class PikraAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         PikraNotify.ensureChannels(this)
+        GlassesManager.init(this)
+        GlassesManager.appendLog(
+            "${SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date())} 접근성 서비스 연결됨 (알림 신호 수신 준비)"
+        )
     }
 
     override fun onDestroy() {
@@ -53,6 +66,11 @@ class PikraAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        // 피클 채팅 신호 알림 — 통화 중에도 이 경로로 안경 명령을 보낸다.
+        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            handleNotificationSignal(event)
+            return
+        }
         if (!PikraState.isPendingActive()) return
         val pkg = event.packageName?.toString()
         if (pkg == PikraState.OWN_PACKAGE) {
@@ -70,6 +88,93 @@ class PikraAccessibilityService : AccessibilityService() {
         if (polling) return
         polling = true
         handler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    // ---------------- 피클 채팅 신호(알림) → 안경 명령 ----------------
+
+    /**
+     * 피클 앱 알림의 제목·본문에서 기계용 신호 문구를 찾아 안경에 사진/동영상 명령을 보낸다.
+     *  · pikra:photo → 사진 촬영
+     *  · pikra:video-start → 동영상 녹화 시작
+     *  · pikra:video-stop → 동영상 녹화 정지
+     * 대소문자·공백은 무시한다. 알림 패키지가 피클(또는 피크라 자신)이 아니면 무시하고,
+     * 같은 신호가 알림 갱신으로 연달아 와도 1.5초 안에는 한 번만 처리한다.
+     */
+    private fun handleNotificationSignal(event: AccessibilityEvent) {
+        val texts = ArrayList<String>()
+        try {
+            for (t in event.text) {
+                if (t != null) texts.add(t.toString())
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val n = event.parcelableData as? Notification
+            val ex = n?.extras
+            if (ex != null) {
+                for (key in NOTIFICATION_TEXT_KEYS) {
+                    val v = ex.getCharSequence(key)?.toString()
+                    if (!v.isNullOrBlank()) texts.add(v)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (texts.isEmpty()) return
+        val pkg = event.packageName?.toString().orEmpty()
+        val picklePkg0 = resolvePicklePackage() ?: PikraState.lastLaunchPkg(this).takeIf { it.isNotBlank() }
+        val fromPickle = picklePkg0 == null || pkg == picklePkg0 || pkg == PikraState.OWN_PACKAGE
+
+        // 1) 문자 발송 신호 — pikra:sms:<번호>|<내용>
+        val sms = PikraSms.parse(texts)
+        if (sms != null) {
+            if (!fromPickle) {
+                GlassesManager.appendLog("${nowText()} 문자 신호처럼 보이는 알림이지만 피클 알림이 아니어서 무시: $pkg")
+                return
+            }
+            val now = System.currentTimeMillis()
+            synchronized(signalLock) {
+                if (SMS_TOKEN == lastSignalToken && now - lastSignalAt < SIGNAL_COOLDOWN_MS) return
+                lastSignalToken = SMS_TOKEN
+                lastSignalAt = now
+            }
+            GlassesManager.appendLog("${nowText(now)} 채팅 신호 수신: ${PikraSms.PREFIX}${sms.number} (알림 패키지=$pkg)")
+            PikraSms.send(this, sms, "채팅 신호")
+            return
+        }
+
+        // 2) 안경 사진·동영상 신호 — pikra:photo / pikra:video-start / pikra:video-stop
+        val combined = texts.joinToString(" \n ")
+        val compact = combined.lowercase().replace(WHITESPACE_REGEX, "")
+        val hit = SIGNAL_TOKENS.firstOrNull { compact.contains(it.first) } ?: return
+        if (!fromPickle) {
+            GlassesManager.appendLog(
+                "${nowText()} 신호처럼 보이는 알림이지만 피클 알림이 아니어서 무시: $pkg (${hit.first})"
+            )
+            return
+        }
+        val now = System.currentTimeMillis()
+        synchronized(signalLock) {
+            if (hit.first == lastSignalToken && now - lastSignalAt < SIGNAL_COOLDOWN_MS) return
+            lastSignalToken = hit.first
+            lastSignalAt = now
+        }
+        GlassesManager.appendLog(
+            "${nowText(now)} 채팅 신호 수신: ${hit.first} (알림 패키지=$pkg)"
+        )
+        GlassesManager.runCommand(this, hit.second, "채팅 신호")
+    }
+
+    private fun nowText(ms: Long = System.currentTimeMillis()): String =
+        SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date(ms))
+
+    /** pickle://call 을 처리할 수 있는 앱(피클)의 패키지 이름. */
+    private fun resolvePicklePackage(): String? = try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("pickle://call"))
+        val matches = packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        (matches.firstOrNull() ?: packageManager.queryIntentActivities(intent, 0).firstOrNull())
+            ?.activityInfo?.packageName
+    } catch (_: Exception) {
+        null
     }
 
     private fun scanOnce() {
@@ -175,6 +280,28 @@ class PikraAccessibilityService : AccessibilityService() {
         private val EXACT_BUTTON_LABELS = setOf(
             "통화시작", "통화시작하기", "통화연결", "전화걸기", "통화걸기"
         )
+
+        /** 피클 채팅 신호 문구(소문자·공백 제거 후 부분 일치) → 안경 명령. */
+        private val SIGNAL_TOKENS = listOf(
+            "pikra:video-start" to GlassesManager.GlassesCommand.VIDEO_START,
+            "pikra:video-stop" to GlassesManager.GlassesCommand.VIDEO_STOP,
+            "pikra:photo" to GlassesManager.GlassesCommand.PHOTO
+        )
+
+        private val NOTIFICATION_TEXT_KEYS = arrayOf(
+            Notification.EXTRA_TITLE,
+            Notification.EXTRA_TEXT,
+            Notification.EXTRA_BIG_TEXT,
+            Notification.EXTRA_SUMMARY_TEXT,
+            Notification.EXTRA_SUB_TEXT,
+            Notification.EXTRA_INFO_TEXT
+        )
+
+        private const val SIGNAL_COOLDOWN_MS = 1_500L
+        private const val SMS_TOKEN = "pikra:sms:"
+        private val signalLock = Any()
+        private var lastSignalToken: String = ""
+        private var lastSignalAt: Long = 0L
 
         @Volatile
         private var instance: PikraAccessibilityService? = null

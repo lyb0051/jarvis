@@ -121,6 +121,17 @@ object PikraState {
     var lastKeyguardStatus: String = ""
 
     /**
+     * 최근 통화 열기 직전 마이크 반납 기록. PikraService.releaseAudioForCall이 남긴다.
+     * 예: "12월 24일 09:21:03 · 통화 전 마이크 반납: stopCapture + recognizer destroy (증폭 경로=사용)"
+     */
+    @Volatile
+    var lastCallReleaseNote: String = ""
+
+    /** 마이크 인터락 상태 한 줄(진단·홈 화면 표시). 예: "통화 중 — 마이크 사용 안 함" / "마이크 사용 가능". */
+    @Volatile
+    var micInterlockText: String = ""
+
+    /**
      * 화면 꺼짐 호출어 소리 증폭(Android 13+ EXTRA_AUDIO_SOURCE 파이프) 진단 상태.
      * MainActivity 진단 카드·로그에 한 줄로 보인다.
      * amplifyMode 예: "증폭 경로 사용(화면 꺼짐)" / "기본 마이크 경로(화면 켜짐)"

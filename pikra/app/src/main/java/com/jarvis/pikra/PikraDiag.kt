@@ -1,0 +1,197 @@
+package com.jarvis.pikra
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 진단 화면·진단 로그 한 곳. 홈 탭 카드와 설정 탭의 '진단 로그 복사/공유'가 같은 내용을 쓴다.
+ * 안경(BLE) 명령·Wi-Fi 가져오기·문자 신호·마이크 인터락 상태를 함께 담아 한 장으로 원인을 볼 수 있게 한다.
+ */
+object PikraDiag {
+
+    fun stateLines(context: Context): List<String> {
+        val now = System.currentTimeMillis()
+        val listening = PikraState.isListening
+        val rawStatus = PikraState.displayEngineStatus()
+        val status = if (rawStatus.isNotBlank()) rawStatus else if (listening) "듣는 중" else "듣기 꺼짐"
+        val rms = PikraState.lastRms
+        val heardAt = PikraState.lastHeardAt
+        val heard = if (heardAt > 0L && PikraState.lastHeardText.isNotBlank()) {
+            "\"${PikraState.lastHeardText}\" (${agoText(now - heardAt)})"
+        } else "(아직 없음)"
+        val matchedAt = PikraState.lastMatchedAt
+        val matched = if (matchedAt > 0L) {
+            "\"${PikraState.lastMatchedText}\" (${formatTime(matchedAt)})"
+        } else "아직 없음"
+        val source = PikraState.audioSourceName.takeIf { it.isNotBlank() } ?: "-"
+        val engine = PikraState.engineName.takeIf { it.isNotBlank() } ?: "-"
+        val rmsLine = if (PikraState.rmsIsDb) {
+            String.format(Locale.US, "마이크 소리(dB): %.1f (0~10, 클수록 큼)", rms)
+        } else {
+            String.format(Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f)", rms, PikraService.MIC_GATE_RMS)
+        }
+        return listOf(
+            "상태: $status",
+            rmsLine,
+            "방금 들은 말: $heard",
+            "호출어·명령 매칭: $matched",
+            "인식 엔진: $engine",
+            "마이크 소스: $source",
+            amplifyDiagLine(context),
+            "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}"
+        )
+    }
+
+    fun amplifyDiagLine(context: Context): String {
+        val enabled = PikraState.isWakeAmplifyEnabled(context)
+        val screenOn = try {
+            (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        } catch (_: Exception) {
+            true
+        }
+        val mode = PikraState.amplifyMode.takeIf { it.isNotBlank() } ?: "-"
+        val gain = if (PikraState.amplifyGain > 0.0) {
+            String.format(Locale.US, "%.1f배", PikraState.amplifyGain)
+        } else "-"
+        val inRms = String.format(Locale.US, "%.0f", PikraState.amplifyInputRms)
+        val outRms = String.format(Locale.US, "%.0f", PikraState.amplifyOutputRms)
+        val note = PikraState.amplifyNote.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+        return "호출어 증폭: ${if (enabled) "켜짐(화면 꺼짐만)" else "꺼짐"}" +
+            " · 화면 ${if (screenOn) "켜짐" else "꺼짐"}" +
+            " · 최근 경로: $mode" +
+            " · 평균 게인 $gain · 입력RMS $inRms → 출력RMS $outRms$note"
+    }
+
+    fun recentRecords(context: Context): String {
+        val lines = mutableListOf<String>()
+        val kgStatus = PikraState.lastKeyguardStatus
+        if (kgStatus.isNotBlank()) lines.add("최근 잠금 상태: $kgStatus")
+        val release = PikraState.lastCallReleaseNote
+        if (release.isNotBlank()) lines.add("통화 전 마이크 반납: $release")
+        val buttonAt = GlassesManager.lastButtonAt
+        if (buttonAt > 0L) lines.add("마지막 안경 버튼: ${formatTime(buttonAt)} — 피클 통화 열기")
+        val launchAt = PikraState.lastLaunchAt(context)
+        if (launchAt > 0L) {
+            val pkg = PikraState.lastLaunchPkg(context)
+            lines.add("마지막 피클 통화 열기: ${formatTime(launchAt)}" + if (pkg.isNotBlank()) " ($pkg)" else "")
+        }
+        val clickAt = PikraState.lastClickAt(context)
+        if (clickAt > 0L) {
+            val label = PikraState.lastClickText(context)
+            lines.add(
+                "마지막 자동 클릭: ${formatTime(clickAt)} — " +
+                    (if (PikraState.lastClickOk(context)) "성공" else "실패") +
+                    if (label.isNotBlank()) " ('$label')" else ""
+            )
+        }
+        val unavailableAt = PikraState.lastUnavailableAt(context)
+        if (unavailableAt > 0L) {
+            lines.add("마지막 문제: ${formatTime(unavailableAt)} — ${PikraState.lastUnavailableReason(context)}")
+        }
+        if (lines.isEmpty()) lines.add("아직 호출 기록이 없어요.")
+        return lines.joinToString("\n")
+    }
+
+    fun buildText(context: Context): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== 피크라 진단 로그 ===")
+        sb.appendLine("시각: ${formatTime(System.currentTimeMillis())}")
+        val versionName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Exception) {
+            "?"
+        }
+        val versionCode = try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+        } catch (_: Exception) {
+            -1
+        }
+        sb.appendLine("앱: 피크라 v$versionName (code $versionCode)")
+        sb.appendLine("기기: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("듣기: ${if (PikraState.isListening) "켜짐" else "꺼짐"}")
+        sb.appendLine("[실시간 진단]")
+        for (line in stateLines(context)) sb.appendLine(line)
+        sb.appendLine("[기록]")
+        sb.appendLine(recentRecords(context))
+        sb.appendLine("[권한]")
+        sb.appendLine("마이크: ${if (PikraPerms.hasMic(context)) "허용" else "꺼짐"}")
+        sb.appendLine("알림: ${if (PikraPerms.hasNotification(context)) "허용" else "꺼짐"}")
+        sb.appendLine("접근성 서비스: ${if (PikraPerms.isAccessibilityEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("다른 앱 위에 표시: ${if (PikraPerms.canDrawOverlays(context)) "허용" else "꺼짐"}")
+        sb.appendLine("전체 화면 알림: ${if (PikraPerms.hasFullScreenIntent(context)) "허용" else "꺼짐"}")
+        sb.appendLine("방해 금지 모드 액세스: ${if (PikraPerms.hasDndAccess(context)) "허용" else "꺼짐"}")
+        sb.appendLine("문자(SEND_SMS): ${if (PikraPerms.hasSms(context)) "허용" else "꺼짐"}")
+        sb.appendLine("안경 Wi-Fi 권한: ${if (PikraPerms.hasWifiPermissions(context)) "허용" else "꺼짐"}")
+        sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("호출어 소리 증폭(화면 꺼짐): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
+        sb.appendLine("[안경 (BLE)]")
+        sb.appendLine("상태: ${GlassesManager.statusText}")
+        sb.appendLine(
+            "연결: ${GlassesManager.connectionState} · 기기: ${GlassesManager.activeName.ifBlank { "-" }}" +
+                " (${GlassesManager.activeMac.ifBlank { "-" }})"
+        )
+        sb.appendLine("계열: ${GlassesManager.familyText.ifBlank { "-" }} · 서비스: ${GlassesManager.serviceListText.ifBlank { "-" }}")
+        val gbp = GlassesManager.batteryPercent
+        val gbatt = if (gbp >= 0) "$gbp%" + (if (GlassesManager.batteryCharging) " (충전 중)" else "") else "확인 전"
+        sb.appendLine("배터리: $gbatt · 원문: ${GlassesManager.batteryRawHex.ifBlank { "-" }}")
+        sb.appendLine("마지막 안경 명령: ${GlassesManager.lastActionText.ifBlank { "-" }} (${GlassesManager.lastTxName.ifBlank { "-" }}) ${GlassesManager.lastTxHex.ifBlank { "" }}")
+        sb.appendLine("마지막 notify: ${GlassesManager.lastNotifyHex.ifBlank { "-" }} (${GlassesManager.lastNotifyAt})")
+        val gbtnAt = GlassesManager.lastButtonAt
+        sb.appendLine(
+            "마지막 안경 버튼: " + (if (gbtnAt > 0L) "${formatTime(gbtnAt)} (0x59: ${GlassesManager.lastButtonHex.take(80)})" else "아직 없음")
+        )
+        sb.appendLine("[안경 Wi-Fi 가져오기]")
+        sb.appendLine("단계: ${GlassesWifi.stage} · 연결: ${if (GlassesWifi.wifiConnected) "연결됨(${GlassesWifi.wifiNetworkName})" else "끊김"}")
+        sb.appendLine("목록 경로: ${GlassesWifi.listPath.ifBlank { "-" }} · 파일 ${GlassesWifi.files.size}개")
+        sb.appendLine("다운로드: ${GlassesWifi.downloadText.ifBlank { "-" }}")
+        if (GlassesWifi.lastError.isNotBlank()) sb.appendLine("오류: ${GlassesWifi.lastError}")
+        sb.appendLine("[안경·문자 로그]")
+        for (line in GlassesManager.logSnapshot().takeLast(40)) sb.appendLine(line)
+        sb.appendLine("[Wi-Fi 로그]")
+        for (line in GlassesWifi.logSnapshot().takeLast(30)) sb.appendLine(line)
+        return sb.toString().trimEnd()
+    }
+
+    fun copy(context: Context) {
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("피크라 진단 로그", buildText(context)))
+            Toast.makeText(context, "진단 로그를 복사했어요", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(context, "복사하지 못했어요", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun share(context: Context) {
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "피크라 진단 로그")
+                putExtra(Intent.EXTRA_TEXT, buildText(context))
+            }
+            context.startActivity(Intent.createChooser(send, "피크라 진단 로그 공유"))
+        } catch (_: Exception) {
+            copy(context)
+        }
+    }
+
+    fun formatTime(epochMs: Long): String =
+        SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date(epochMs))
+
+    private fun agoText(ms: Long): String = when {
+        ms < 1_500L -> "방금"
+        ms < 60_000L -> "${ms / 1000}초 전"
+        ms < 3_600_000L -> "${ms / 60_000}분 전"
+        else -> "${ms / 3_600_000L}시간 전"
+    }
+}

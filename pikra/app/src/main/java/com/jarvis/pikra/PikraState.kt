@@ -166,6 +166,28 @@ object PikraState {
     @Volatile
     var screenOffVoskGain: Double = 0.0
 
+    /** 최근 Vosk 문법 상태 — "문법 적용 성공(...)" 또는 "문법 실패 → 자유 인식 폴백(...)". */
+    @Volatile
+    var voskGrammarState: String = ""
+
+    /** Vosk가 최근에 받아 적은 비-[unk] 후보(문법 결과/부분 결과). */
+    @Volatile
+    var voskLastCandidate: String = ""
+
+    @Volatile
+    var voskLastCandidateAt: Long = 0L
+
+    /** 이번 Vosk 세션에서 [unk]/<UNK> 토큰을 받은 횟수. */
+    @Volatile
+    var voskUnkCount: Int = 0
+
+    /** 마지막으로 무시한 Vosk 확정 후보와 사유(예: "\"네\" — 호출어 아님", "\"피크 라\" — conf 0.42 < 0.60 → 미발동"). */
+    @Volatile
+    var voskLastIgnored: String = ""
+
+    @Volatile
+    var voskLastIgnoredAt: Long = 0L
+
     @Volatile
     private var pendingTarget: String? = null
 
@@ -311,5 +333,19 @@ object PikraState {
 
     fun setWakeAmplifyEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_WAKE_AMPLIFY, enabled).apply()
+    }
+
+    // ---- 상시 오프라인 호출어 대기(기본 켜짐) ----
+    // 2026-12-24 영빈님 승인("해보자 그렇게"): 화면이 켜져 있든 꺼져 있든 구글 SpeechRecognizer 대신
+    // Vosk 오프라인 증폭 호출어 감지로만 '피크라'를 감시한다 → 재시작 없음, 초록 마이크 깜빡임 없음, '띠룽' 없음.
+    // 이 모드에서는 '동영상 찍어' 같은 대기 음성 명령은 듣지 않고 호출어만 감시한다.
+    // 끄면 예전처럼 화면 켜짐은 구글 인식기, 화면 꺼짐은 '화면 꺼짐 호출어 증폭' 설정대로 동작한다.
+    private const val KEY_ALWAYS_OFFLINE_WAKE = "always_offline_wake_v1_enabled"
+
+    fun isAlwaysOfflineWakeEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ALWAYS_OFFLINE_WAKE, true)
+
+    fun setAlwaysOfflineWakeEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_ALWAYS_OFFLINE_WAKE, enabled).apply()
     }
 }

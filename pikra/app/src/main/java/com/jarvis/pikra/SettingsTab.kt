@@ -13,6 +13,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private val ui = activity.ui
     private lateinit var wakeToneRow: LinearLayout
     private lateinit var beepMuteRow: LinearLayout
+    private lateinit var alwaysOfflineRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
     private lateinit var versionView: TextView
 
@@ -101,9 +102,24 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         }
         soundCard.addView(beepMuteRow)
         soundCard.addView(ui.divider())
+        alwaysOfflineRow = toggleRow(
+            "상시 오프라인 호출어 대기 (띠롱 없음)",
+            "켜면 화면 켜짐·꺼짐 모두 구글 인식 없이 오프라인 Vosk로 '피크라'만 감시해요 · 재시작 없음, 초록 마이크 깜빡임·띠롱 없음 · 이 모드에선 '동영상 찍어' 같은 대기 음성 명령은 안 들어요"
+        ) {
+            val next = !PikraState.isAlwaysOfflineWakeEnabled(activity)
+            PikraState.setAlwaysOfflineWakeEnabled(activity, next)
+            activity.toast(
+                if (next) "상시 오프라인 대기를 켰어요 (화면 켜짐·꺼짐 모두 Vosk로 호출어만 감시)"
+                else "상시 오프라인 대기를 껐어요 (화면 켜짐엔 구글 음성인식으로 들어요)"
+            )
+            PikraService.reapplyPath(activity)
+            refresh()
+        }
+        soundCard.addView(alwaysOfflineRow)
+        soundCard.addView(ui.divider())
         amplifyRow = toggleRow(
             "화면 꺼짐 호출어 증폭",
-            "화면이 꺼져 있을 때 작은 소리도 키워서 호출어를 인식해요(구글 인식 대신 오프라인 호출어 감지)"
+            "상시 오프라인 대기를 끈 상태에서, 화면이 꺼져 있을 때만 작은 소리도 키워 오프라인 Vosk로 호출어를 감지해요(구글 인식 대신)"
         ) {
             val next = !PikraState.isWakeAmplifyEnabled(activity)
             PikraState.setWakeAmplifyEnabled(activity, next)
@@ -111,6 +127,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
                 if (next) "화면 꺼짐 호출어 증폭을 켰어요 (화면 꺼짐·잠금 시 오프라인 감지)"
                 else "화면 꺼짐 호출어 증폭을 껐어요 (화면 꺼짐에도 구글 인식으로 들어요)"
             )
+            PikraService.reapplyPath(activity)
             refresh()
         }
         soundCard.addView(amplifyRow)
@@ -203,6 +220,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (beepMute) "켜짐" else "꺼짐"
             it.setTextColor(if (beepMute) ui.ok else ui.sub)
             it.background = ui.rounded(if (beepMute) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val alwaysOffline = PikraState.isAlwaysOfflineWakeEnabled(activity)
+        (alwaysOfflineRow.tag as? TextView)?.let {
+            it.text = if (alwaysOffline) "켜짐" else "꺼짐"
+            it.setTextColor(if (alwaysOffline) ui.ok else ui.sub)
+            it.background = ui.rounded(if (alwaysOffline) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
         val amp = PikraState.isWakeAmplifyEnabled(activity)
         (amplifyRow.tag as? TextView)?.let {

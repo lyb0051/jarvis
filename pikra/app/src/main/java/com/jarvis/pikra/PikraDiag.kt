@@ -48,11 +48,25 @@ object PikraDiag {
             "인식 엔진: $engine",
             "마이크 소스: $source",
             amplifyDiagLine(context),
+            "Vosk 문법 상태: ${PikraState.voskGrammarState.ifBlank { "(아직 없음)" }}",
+            voskHeardLine(now),
             "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}"
         )
     }
 
+    /** 오프라인 Vosk가 최근에 들은 비-UNK 말, [unk] 횟수, 마지막 무시된 후보(사유) 한 줄. */
+    private fun voskHeardLine(now: Long): String {
+        val cand = if (PikraState.voskLastCandidateAt > 0L && PikraState.voskLastCandidate.isNotBlank()) {
+            "\"${PikraState.voskLastCandidate}\" (${agoText(now - PikraState.voskLastCandidateAt)})"
+        } else "(아직 없음)"
+        val ignored = if (PikraState.voskLastIgnoredAt > 0L && PikraState.voskLastIgnored.isNotBlank()) {
+            "${PikraState.voskLastIgnored} (${agoText(now - PikraState.voskLastIgnoredAt)})"
+        } else "(없음)"
+        return "Vosk 최근 비-UNK 말: $cand · [unk] ${PikraState.voskUnkCount}회 · 마지막 무시된 후보: $ignored"
+    }
+
     fun amplifyDiagLine(context: Context): String {
+        val alwaysOffline = PikraState.isAlwaysOfflineWakeEnabled(context)
         val enabled = PikraState.isWakeAmplifyEnabled(context)
         val screenOffOrLocked = try {
             val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -63,9 +77,10 @@ object PikraDiag {
             false
         }
         val stateText = when {
-            PikraState.screenOffVoskActive -> "사용 중"
-            !enabled -> "꺼짐(설정 꺼짐)"
+            PikraState.screenOffVoskActive -> if (alwaysOffline) "사용 중(상시 오프라인 대기)" else "사용 중(화면 꺼짐)"
             !PikraState.isListening -> "꺼짐(듣기 꺼짐)"
+            alwaysOffline -> "꺼짐(전환 대기)"
+            !enabled -> "꺼짐(설정 꺼짐)"
             !screenOffOrLocked -> "꺼짐(화면 켜짐)"
             else -> "꺼짐(전환 대기)"
         }
@@ -75,7 +90,7 @@ object PikraDiag {
         val inRms = String.format(Locale.US, "%.0f", PikraState.screenOffVoskInputRms)
         val outRms = String.format(Locale.US, "%.0f", PikraState.amplifyOutputRms)
         val note = PikraState.amplifyNote.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
-        return "화면 꺼짐 증폭 감지: $stateText" +
+        return "오프라인 호출어 감지: $stateText" +
             " · Vosk 입력 RMS $inRms → 증폭 $outRms (게인 $gain)$note"
     }
 
@@ -143,6 +158,7 @@ object PikraDiag {
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine(muteStreamsLine(context))
+        sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("화면 꺼짐 호출어 증폭(Vosk 오프라인 감지): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")

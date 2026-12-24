@@ -198,6 +198,10 @@ class PikraService : Service() {
     @Volatile
     private var pausedUntil = 0L
 
+    /** 통화 종료 후 유예(POST_CALL_COOLDOWN_MS)가 끝나는 시각 — 종료음·버튼 딸깍 소리로 재호출되지 않게. */
+    @Volatile
+    private var postCallCooldownUntil = 0L
+
     /** 통화 상태 래치 — 통화 중에는 어떤 경로로도 인식기·마이크를 다시 잡지 않는다. */
     @Volatile
     private var callLatched = false
@@ -239,6 +243,11 @@ class PikraService : Service() {
             ACTION_TEST_LAUNCH -> {
                 if (!running) startListening()
                 triggerPickleCall()
+                return START_STICKY
+            }
+            ACTION_REAPPLY_PATH -> {
+                // 설정(상시 오프라인 대기·화면 꺼짐 호출어 증폭)을 바꾼 직후 듣기 경로를 바로 맞춘다.
+                if (running) mainHandler.post { if (running) applyScreenStatePath() }
                 return START_STICKY
             }
             else -> {
@@ -288,9 +297,9 @@ class PikraService : Service() {
         screenOffVoskModelFailedAt = 0L
         if (shouldUseScreenOffVosk()) {
             // 화면 꺼짐·잠금 + 설정 켜짐: 구글 인식기 대신 Vosk 오프라인 증폭 호출어 경로로 시작한다.
-            PikraState.engineName = ENGINE_NAME_VOSK_SCREEN_OFF
+            PikraState.engineName = if (PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
             PikraState.rmsIsDb = false
-            PikraState.setEngineStatus("화면 꺼짐 호출어 준비 중…")
+            PikraState.setEngineStatus("오프라인 호출어 준비 중…")
             startScreenOffVoskPath()
         } else if (useGoogleEngine) {
             PikraState.engineName = ENGINE_NAME_GOOGLE
@@ -366,6 +375,9 @@ class PikraService : Service() {
                 stopCapture()
                 unmuteRecognizerBeeps()
                 PikraState.setEngineStatus(STATUS_IN_CALL)
+            } else if (System.currentTimeMillis() < postCallCooldownUntil) {
+                PikraState.setEngineStatus(STATUS_AFTER_CALL)
+                PikraState.micInterlockText = "통화 종료 유예 — 8초 뒤 다시 듣기"
             } else {
                 PikraState.setEngineStatus(STATUS_OPENING_CALL)
             }
@@ -397,12 +409,16 @@ class PikraService : Service() {
     }
 
     /**
-     * 화면 꺼짐·잠금일 때 설정 '화면 꺼짐 호출어 증폭'(기본 켜짐)이 켜져 있으면
-     * 구글 SpeechRecognizer 대신 앱이 직접 읽어 증폭한 PCM을 Vosk 오프라인 모델로 판정한다.
+     * 오프라인 Vosk 호출어 경로를 쓸지 정한다.
+     *  · 상시 오프라인 호출어 대기(설정 기본 켜짐, always_offline_wake_v1_enabled): 화면 켜짐·꺼짐과 무관하게
+     *    구글 SpeechRecognizer를 안 쓰고 Vosk 오프라인 증폭 호출어 감지로만 '피크라'를 감시한다
+     *    (재시작 없음 · 초록 마이크 깜빡임 없음 · '띠룽' 없음. 이 모드에서는 '동영상 찍어' 같은 대기 음성 명령은 안 듣는다).
+     *  · 상시 대기를 끈 경우: 예전처럼 화면 꺼짐·잠금 + 설정 '화면 꺼짐 호출어 증폭'(기본 켜짐)일 때만 Vosk 경로.
      */
     private fun shouldUseScreenOffVosk(): Boolean {
-        if (!PikraState.isWakeAmplifyEnabled(this)) return false
         if (System.currentTimeMillis() - screenOffVoskModelFailedAt < SCREEN_OFF_VOSK_FAIL_BACKOFF_MS) return false
+        if (PikraState.isAlwaysOfflineWakeEnabled(this)) return true
+        if (!PikraState.isWakeAmplifyEnabled(this)) return false
         return isScreenOffOrLocked()
     }
 
@@ -418,7 +434,7 @@ class PikraService : Service() {
         }
         if (voskLoading) return // 압축 해제가 끝나면 아래 완료 콜백에서 시작한다.
         voskLoading = true
-        PikraState.setEngineStatus("화면 꺼짐 호출어 모델 준비 중…")
+        PikraState.setEngineStatus("오프라인 호출어 모델 준비 중…")
         StorageService.unpack(
             this,
             "model-ko",
@@ -443,7 +459,7 @@ class PikraService : Service() {
                 mainHandler.post {
                     voskLoading = false
                     screenOffVoskModelFailedAt = System.currentTimeMillis()
-                    PikraState.amplifyNote = "화면 꺼짐 Vosk 모델 로드 실패($reason) — 기존 경로로 듣기"
+                    PikraState.amplifyNote = "오프라인 Vosk 모델 로드 실패($reason) — 기존 경로로 듣기"
                     if (!running) return@post
                     if (useGoogleEngine) startSpeechRecognition() else startCapture()
                 }
@@ -840,7 +856,9 @@ class PikraService : Service() {
                 PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
                 unmuteRecognizerBeeps()
             } else {
-                PikraState.setEngineStatus(STATUS_OPENING_CALL)
+                PikraState.setEngineStatus(
+                    if (System.currentTimeMillis() < postCallCooldownUntil) STATUS_AFTER_CALL else STATUS_OPENING_CALL
+                )
                 PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
             }
             scheduleResume(1_000L)
@@ -848,9 +866,13 @@ class PikraService : Service() {
         }
         PikraState.micInterlockText = "마이크 사용 가능"
         if (inCallSinceLaunch) {
-            // 통화가 끝났다 — 호출 후 대기 시간이 남아 있어도 바로 다시 듣는다.
+            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(8초) 쉰 뒤 다시 듣는다.
             inCallSinceLaunch = false
-            pausedUntil = 0L
+            pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
+            postCallCooldownUntil = pausedUntil
+            PikraState.setEngineStatus(STATUS_AFTER_CALL)
+            scheduleResume(POST_CALL_COOLDOWN_MS + 200L)
+            return
         }
         if (speechSessionActive) {
             if (!speechErrorStatusShown) PikraState.setEngineStatus(STATUS_LISTENING)
@@ -1559,14 +1581,19 @@ class PikraService : Service() {
             return
         }
         if (inCallSinceLaunch) {
-            // 통화가 끝났다 — 호출 후 대기 시간이 남아 있어도 바로 다시 듣는다.
+            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(8초) 쉰 뒤 다시 듣는다.
             inCallSinceLaunch = false
-            pausedUntil = 0L
+            pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
+            postCallCooldownUntil = pausedUntil
+            PikraState.setEngineStatus(STATUS_AFTER_CALL)
+            mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, POST_CALL_COOLDOWN_MS + 200L)
+            return
         }
         val now = System.currentTimeMillis()
         if (now < pausedUntil || PikraState.isPendingActive()) {
-            PikraState.setEngineStatus(STATUS_OPENING_CALL)
-            PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
+            val postCall = now < postCallCooldownUntil
+            PikraState.setEngineStatus(if (postCall) STATUS_AFTER_CALL else STATUS_OPENING_CALL)
+            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — 8초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 1_000L)
             return
         }
@@ -1580,7 +1607,7 @@ class PikraService : Service() {
         } else {
             stopCapture()
         }
-        if (screenOffVosk) PikraState.setEngineStatus("화면 꺼짐 호출어 마이크 준비 중…")
+        if (screenOffVosk) PikraState.setEngineStatus("오프라인 호출어 마이크 준비 중…")
         val record = createAudioRecord()
         if (record == null) {
             PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
@@ -1594,10 +1621,15 @@ class PikraService : Service() {
                     Recognizer(model, SAMPLE_RATE.toFloat(), VOSK_WAKE_GRAMMAR).also {
                         it.setWords(true)
                         PikraState.amplifyNote = ""
+                        PikraState.voskGrammarState =
+                            "문법 적용 성공(호출어 구 ${VOSK_WAKE_PHRASES.size}개 + 흡수 단어 ${VOSK_WAKE_DISTRACTORS.size}개 + [unk]/<UNK>)"
                     }
-                } catch (_: Exception) {
-                    // 모델이 문법 제한을 받지 않으면 자유 인식으로 내려간다(대신 보수적 확인으로 오탐을 줄인다).
+                } catch (e: Exception) {
+                    // 모델이 문법 제한을 받지 않으면 자유 인식으로 내려간다
+                    // (대신 확정 결과 + 신뢰도 VOSK_WAKE_MIN_CONF 이상인 허용 호출어만 열어 보수적으로 확인).
                     PikraState.amplifyNote = "Vosk 문법 제한을 못 씀 — 자유 인식 + 보수적 호출어 확인"
+                    PikraState.voskGrammarState =
+                        "문법 실패 → 자유 인식 폴백(${e.message ?: e.javaClass.simpleName})"
                     Recognizer(model, SAMPLE_RATE.toFloat()).also { it.setWords(true) }
                 }
             } else {
@@ -1633,11 +1665,16 @@ class PikraService : Service() {
         screenOffVoskRunning = screenOffVosk
         PikraState.screenOffVoskActive = screenOffVosk
         if (screenOffVosk) {
-            PikraState.engineName = ENGINE_NAME_VOSK_SCREEN_OFF
+            PikraState.engineName = if (PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
             PikraState.rmsIsDb = false
             PikraState.amplifyMode = AMP_MODE_VOSK_ACTIVE
             PikraState.screenOffVoskInputRms = 0.0
             PikraState.screenOffVoskGain = 0.0
+            PikraState.voskUnkCount = 0
+            PikraState.voskLastCandidate = ""
+            PikraState.voskLastCandidateAt = 0L
+            PikraState.voskLastIgnored = ""
+            PikraState.voskLastIgnoredAt = 0L
         }
         captureThread = Thread(
             { captureLoop(recognition, record, flag, screenOffVosk) },
@@ -1697,11 +1734,10 @@ class PikraService : Service() {
         val bytes = ByteArray(SAMPLES * 2)
         var lastRmsPostedAt = 0L
         var lastCallCheckAt = 0L
-        // 화면 꺼짐 Vosk 증폭 경로용 상태: 가변 게인, 최근 말소리 시각, 보수적 호출어 확인 카운트
+        // 오프라인 Vosk 증폭 경로용 상태: 가변 게인, 최근 말소리 시각, [unk]/<UNK> 받은 횟수
         var gain = 1.0
         var lastSpeechLikeAt = 0L
-        var pendingWake: String? = null
-        var pendingWakeCount = 0
+        var unkCount = 0
         try {
             while (flag.get() && running) {
                 val read = record.read(samples, 0, samples.size)
@@ -1730,7 +1766,7 @@ class PikraService : Service() {
                 val inRms = Math.sqrt(sumInSq / read)
                 var outRms = inRms
                 if (screenOffVosk) {
-                    // 조용한 입력일수록 더 키우는 가변 게인(최대 12배) + 소프트 리미터로 클리핑 방지.
+                    // 조용한 입력일수록 더 키우는 가변 게인(최대 VOSK_AMP_MAX_GAIN=10배) + 소프트 리미터로 클리핑 방지.
                     val silent = inRms < AMP_MIN_INPUT_RMS
                     val desired = if (silent) 1.0 else (AMP_TARGET_RMS / inRms).coerceIn(1.0, VOSK_AMP_MAX_GAIN)
                     gain += (desired - gain) *
@@ -1776,35 +1812,64 @@ class PikraService : Service() {
                 val json = if (finished) recognition.result else recognition.partialResult
                 val text = heardText(json, finished)
                 if (screenOffVosk) {
-                    // 화면 꺼짐 Vosk는 호출어만 판정한다. 오인식으로 통화가 열리지 않도록 보수적으로 확인한다:
-                    //  · 최근(VOSK_WAKE_SPEECH_WINDOW_MS)에 말소리 크기의 입력이 있었고
-                    //  · 같은 후보가 연속 VOSK_WAKE_CONFIRM_PARTIALS회(부분 결과) 유지되거나
-                    //  · 확정 결과에서 단어 신뢰도가 VOSK_WAKE_MIN_CONF 이상이어야 한다.
+                    // 오프라인 Vosk는 호출어만 판정한다. 2026-12-24 실기 오탐('피크리'로 주변 소음이 무한 강제 디코딩)
+                    // 재발을 막기 위해 아래 조건을 모두 만족하는 최종 확정 결과만 인정한다:
+                    //  · 최종 확정 결과(finished)만 인정 — 부분 결과(partial)로는 절대 열지 않는다.
+                    //  · [unk]/<UNK> 토큰이 섞이면 호출어가 아니다.
+                    //  · 공백 제거 문구가 정확히 허용 호출어(피크라·피클아·피클라·비켜라)일 때만(VOSK_WAKE_REGEX).
+                    //    '피크리'·'피클'·'비크리' 같은 사전 단어나 흡수 단어는 절대 handleHeard로 보내지 않는다.
+                    //  · 단어 평균 신뢰도(conf)가 VOSK_WAKE_MIN_CONF(0.60) 이상이어야 하고, conf 정보가 없으면 열지 않는다.
+                    //  · 최근(VOSK_WAKE_SPEECH_WINDOW_MS)에 말소리 크기(VOSK_WAKE_MIN_SPEECH_RMS=45) 이상의 입력이 있었어야 한다.
                     if (text.isNotEmpty()) {
                         PikraState.lastHeardText = text
                         PikraState.lastHeardAt = nowMs
-                        val compact = text.replace(WHITESPACE_REGEX, "")
-                        if (WAKE_REGEX.containsMatchIn(compact)) {
-                            pendingWakeCount = if (pendingWake == text) pendingWakeCount + 1 else 1
-                            pendingWake = text
-                            val speechRecent = nowMs - lastSpeechLikeAt <= VOSK_WAKE_SPEECH_WINDOW_MS
-                            val finalConf = if (finished) voskResultConfidence(json) else -1.0
-                            val confirmedByFinal = finished && (finalConf < 0.0 || finalConf >= VOSK_WAKE_MIN_CONF)
-                            val confirmedByPartial = pendingWakeCount >= VOSK_WAKE_CONFIRM_PARTIALS
-                            if (speechRecent && (confirmedByFinal || confirmedByPartial)) {
-                                pendingWake = null
-                                pendingWakeCount = 0
-                                mainHandler.post {
-                                    if (flag.get() && running) handleHeard(text)
-                                }
+                        if (isVoskUnknownText(text)) {
+                            unkCount++
+                            PikraState.voskUnkCount = unkCount
+                            if (finished) {
+                                PikraState.voskLastIgnored = "\"$text\" — [unk]/<UNK> 포함"
+                                PikraState.voskLastIgnoredAt = nowMs
                             }
                         } else {
-                            pendingWake = null
-                            pendingWakeCount = 0
+                            PikraState.voskLastCandidate = text
+                            PikraState.voskLastCandidateAt = nowMs
+                            if (finished) {
+                                val compact = text.replace(WHITESPACE_REGEX, "")
+                                if (!VOSK_WAKE_REGEX.matches(compact)) {
+                                    // 흡수용 일상 단어·기타 — 호출어 아님. handleHeard로 보내지 않는다.
+                                    PikraState.voskLastIgnored = "\"$text\" — 호출어 아님"
+                                    PikraState.voskLastIgnoredAt = nowMs
+                                } else {
+                                    val conf = voskResultConfidence(json)
+                                    val speechRecent = nowMs - lastSpeechLikeAt <= VOSK_WAKE_SPEECH_WINDOW_MS
+                                    when {
+                                        conf < 0.0 -> {
+                                            PikraState.voskLastIgnored =
+                                                "\"$text\" — 신뢰도(conf) 없음(모델이 conf를 안 보냄) → 미발동"
+                                            PikraState.voskLastIgnoredAt = nowMs
+                                        }
+                                        conf < VOSK_WAKE_MIN_CONF -> {
+                                            PikraState.voskLastIgnored = String.format(
+                                                Locale.US,
+                                                "\"%s\" — conf %.2f < %.2f → 미발동",
+                                                text, conf, VOSK_WAKE_MIN_CONF
+                                            )
+                                            PikraState.voskLastIgnoredAt = nowMs
+                                        }
+                                        !speechRecent -> {
+                                            PikraState.voskLastIgnored =
+                                                "\"$text\" — 최근 말소리 크기 부족(입력 RMS < ${VOSK_WAKE_MIN_SPEECH_RMS.toInt()}) → 미발동"
+                                            PikraState.voskLastIgnoredAt = nowMs
+                                        }
+                                        else -> {
+                                            mainHandler.post {
+                                                if (flag.get() && running) handleHeard(text)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    } else if (finished) {
-                        pendingWake = null
-                        pendingWakeCount = 0
                     }
                 } else if (text.isNotEmpty()) {
                     PikraState.lastHeardText = text
@@ -1871,6 +1936,17 @@ class PikraService : Service() {
             if (n == 0) -1.0 else sum / n
         } catch (_: Exception) {
             -1.0
+        }
+    }
+
+    /** Vosk 결과에 [unk]/<UNK> 같은 미확인 토큰이 들어 있는지. 하나라도 있으면 호출어로 보지 않는다. */
+    private fun isVoskUnknownText(text: String): Boolean {
+        val tokens = text.trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return true
+        return tokens.any { tok ->
+            val t = tok.trim('.', ',', '!', '?')
+            t.equals("[unk]", ignoreCase = true) || t.equals("<unk>", ignoreCase = true) ||
+                t.contains("unk", ignoreCase = true)
         }
     }
 
@@ -1985,6 +2061,7 @@ class PikraService : Service() {
         playWakeTone()
         val now = System.currentTimeMillis()
         pausedUntil = now + PAUSE_AFTER_LAUNCH_MS
+        postCallCooldownUntil = 0L
         inCallSinceLaunch = false
 
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PICKLE_CALL_URI)).apply {
@@ -2095,6 +2172,7 @@ class PikraService : Service() {
         const val ACTION_START = "com.jarvis.pikra.action.START"
         const val ACTION_STOP = "com.jarvis.pikra.action.STOP"
         const val ACTION_TEST_LAUNCH = "com.jarvis.pikra.action.TEST_LAUNCH"
+        const val ACTION_REAPPLY_PATH = "com.jarvis.pikra.action.REAPPLY_PATH"
         const val NOTIFICATION_ID = 3001
 
         const val PICKLE_CALL_URI = "pickle://call"
@@ -2126,25 +2204,43 @@ class PikraService : Service() {
         /** 화면에 보여 주는 안정된 상태 문구. 잦은 전환(다시 듣기·대기 중…) 없이 이 값들을 유지한다. */
         const val STATUS_LISTENING = "듣는 중 (구글 음성인식)"
         const val STATUS_LISTENING_VOSK = "듣는 중 (마이크 준비됨)"
-        const val STATUS_LISTENING_VOSK_OFF = "듣는 중 (화면 꺼짐 호출어 감지)"
+        const val STATUS_LISTENING_VOSK_OFF = "듣는 중 (오프라인 호출어 대기)"
         const val STATUS_IN_CALL = "통화 중이라 잠시 대기"
         const val STATUS_OPENING_CALL = "피클 통화 여는 중…"
+        const val STATUS_AFTER_CALL = "통화 종료 — 잠시 뒤 다시 듣기"
 
-        /** 화면 꺼짐·잠금 시 구글 대신 쓰는 Vosk 오프라인 증폭 호출어 경로. */
+        /** 오프라인 Vosk 호출어 경로 표시 이름(상시 대기 / 화면 꺼짐 전용). */
         const val ENGINE_NAME_VOSK_SCREEN_OFF = "Vosk 오프라인(화면 꺼짐 증폭) 호출어"
+        const val ENGINE_NAME_VOSK_ALWAYS = "Vosk 오프라인(상시 대기) 호출어"
         const val VOSK_AMP_SOURCE_NAME = "증폭 마이크(VOICE_RECOGNITION→Vosk)"
-        const val AMP_MODE_VOSK_ACTIVE = "화면 꺼짐 Vosk 증폭 감지 사용 중"
+        const val AMP_MODE_VOSK_ACTIVE = "오프라인 Vosk 증폭 감지 사용 중"
 
-        /** 화면 꺼짐 Vosk 문법 제한 단어 목록(오인식 줄이기). 모델이 문법 제한을 못 받으면 자유 인식으로 내려간다. */
-        const val VOSK_WAKE_GRAMMAR =
-            "[\"피크라\", \"피크라.\", \"비크라\", \"비켜라\", \"피켜라\", \"삐크라\", \"삐켜라\", \"피크리\", \"피클라\", \"비크리\", \"피카라\", \"[unk]\"]"
+        /**
+         * Vosk 호출어 문법 — model-ko/graph/Gr.fst 사전에 실제로 존재하는(exact>0) 토큰만으로 구성한다.
+         *  · 2026-12-24 실기 오탐: 6d7f698 문법에서 사전에 있던 '피크리' 하나로 주변 소음이 전부 그 단어로 강제 디코딩되어
+         *    가짜 통화가 반복 발사됐다. '피크리'·'비크리'·'피클'·'피크'·'비켜'·'자비스' 같은 사전 단어는 문법에 넣지 않는다.
+         *  · 호출어 구(2~3음절, 단독 토큰 금지): "피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라"
+         *    → 공백 제거 후 각각 피크라·피클아·피클라·비켜라 (VOSK_WAKE_REGEX가 이 네 문구만 정확히 인정)
+         *  · 흡수용 일상 단어(distractor/sink): 주변 소음·대화가 호출어 구로 쏠리지 않게 빠져나갈 곳. 모두 Gr.fst exact>0 확인.
+         *    흡수 단어는 VOSK_WAKE_REGEX에 걸리지 않으므로 절대 handleHeard로 보내지 않는다.
+         *  · [unk]: Vosk 문법 표준 표기(한국어 모델 사전에는 없어 경고 후 무시).
+         *    <UNK>: 이 모델 Gr.fst에 실제로 있는 미확인(unknown) 토큰. 둘 다 결과에 나오면 호출어로 보지 않는다.
+         */
+        private val VOSK_WAKE_PHRASES = listOf("피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라")
+        private val VOSK_WAKE_DISTRACTORS = listOf(
+            "네", "아니", "응", "어", "아", "그", "뭐", "지금", "오늘", "그래", "알았어", "잠깐",
+            "여보세요", "안녕", "종료", "전화", "여기", "저기", "그거", "이거", "하나", "둘", "셋",
+            "괜찮아", "고마워", "맞아"
+        )
+        val VOSK_WAKE_GRAMMAR: String =
+            (VOSK_WAKE_PHRASES + VOSK_WAKE_DISTRACTORS + listOf("[unk]", "<UNK>"))
+                .joinToString(prefix = "[", postfix = "]", separator = ", ") { "\"$it\"" }
 
-        /** 화면 꺼짐 Vosk 증폭: 최대 게인 12배, 최근 말소리 기준 RMS, 보수적 확인 조건. */
-        const val VOSK_AMP_MAX_GAIN = 12.0
-        const val VOSK_WAKE_MIN_SPEECH_RMS = 40.0
+        /** 오프라인 Vosk 판정 수치(2026-12-24 실기 오탐 반영 — 보수적으로). */
+        const val VOSK_AMP_MAX_GAIN = 10.0
+        const val VOSK_WAKE_MIN_SPEECH_RMS = 45.0
         const val VOSK_WAKE_SPEECH_WINDOW_MS = 2_000L
-        const val VOSK_WAKE_CONFIRM_PARTIALS = 3
-        const val VOSK_WAKE_MIN_CONF = 0.55
+        const val VOSK_WAKE_MIN_CONF = 0.60
         const val SCREEN_OFF_VOSK_FAIL_BACKOFF_MS = 60_000L
 
         /** '띠룽' 효과음 억제는 설정(기본 꺼짐)을 켰을 때만 듣는 동안 STREAM_SYSTEM·STREAM_NOTIFICATION 두 스트림만 음소거한다. */
@@ -2158,10 +2254,10 @@ class PikraService : Service() {
         /** 한 세션에서 콜백이 이보다 오래 없으면 멈춘 것으로 보고 다시 시작한다. */
         const val SPEECH_SESSION_TIMEOUT_MS = 15_000L
 
-        /** Android 13+ EXTRA_BIASING_STRINGS에 넣는 '피크라' 쪽 힌트(실기 오인식 '비크라'·'비켜라' 포함). */
+        /** Android 13+ EXTRA_BIASING_STRINGS에 넣는 '피크라' 쪽 힌트(실기 오인식 '비켜라' 포함). 사전 단어 '피크리'·'비크리'·'피클'은 넣지 않는다. */
         private val BIASING_STRINGS = arrayListOf(
             "피크라", "비크라", "비켜라", "피켜라", "삐크라", "삐켜라",
-            "피크리", "비크리", "피크라야", "피클", "피크라 불러", "피크라 시작",
+            "피크라야", "피크라 불러", "피크라 시작",
             // 안경 음성 명령 쪽 힌트
             "사진 찍어", "동영상 찍어", "영상 찍어", "녹화 시작", "녹화 그만", "영상 정지"
         )
@@ -2198,7 +2294,7 @@ class PikraService : Service() {
         const val AMP_FRAME_SAMPLES = 320
         const val AMP_TARGET_RMS = 2800.0
         const val AMP_MAX_GAIN = 8.0
-        const val AMP_MIN_INPUT_RMS = 28.0
+        const val AMP_MIN_INPUT_RMS = 25.0
         const val AMP_SOFT_LIMIT = 32767.0 * 0.78
         const val AMP_ATTACK_COEF = 0.5
         const val AMP_RELEASE_COEF = 0.08
@@ -2229,8 +2325,11 @@ class PikraService : Service() {
         @Volatile
         private var CHIME_PCM: ShortArray? = null
 
-        /** 연달아 같은 호출어를 다시 잡지 않도록 하는 최소 간격. */
-        const val WAKE_COOLDOWN_MS = 8_000L
+        /** 호출어 발동 뒤 재발동 방지(15초) — 연속 오발사 방지. */
+        const val WAKE_COOLDOWN_MS = 15_000L
+
+        /** 통화가 끝난 뒤 다시 듣기 전 유예(8초) — 종료음·버튼 딸깍 소리로 재호출되지 않게. */
+        const val POST_CALL_COOLDOWN_MS = 8_000L
 
         /** 호출 직후 피클 통화가 뜰 시간 동안 마이크를 비켜주는 시간. 통화 상태가 보이면 끝나는 즉시 다시 듣는다. */
         const val PAUSE_AFTER_LAUNCH_MS = 8_000L
@@ -2243,19 +2342,24 @@ class PikraService : Service() {
         const val MIC_GATE_RMS = 50.0
 
         /**
-         * '피크라' 호출어 변형(자비스 0.5.0의 피크라 갈래 확장 + 구글 SpeechRecognizer 실기 오인식 대응).
-         * 3음절 기본형: 피/비/삐/히/티/띠 + 크/클/켜/케/게/겨/그/끄/꺼/큐/커/쿠/카/트/키 + 라/아/러/나/야/람/란/랄/리
-         *   → 피크라, 비크라, 비켜라, 피켜라, 피크리, 비크리, 삐켜라, 피클라, 피그라, 피카라, 티크라, 삐크라, 히크라, 피크랄 등
-         * 실기(SM-S908N, Android 16)에서 "피크라"가 "비크라"·"비켜라"로 받아 적힌 사례를 반영해 '켜/케/게/겨/끄/꺼' 계열과 '리' 끝을 추가했다.
+         * '피크라' 호출어 변형(구글 SpeechRecognizer 실기 오인식 대응).
+         * 3음절 기본형: 피/비/삐/히/티/띠 + 크/클/켜/케/게/겨/그/끄/꺼/큐/커/쿠/카/트/키 + 라/아/러/나/야/람/란/랄
+         *   → 피크라, 비크라, 비켜라, 피켜라, 삐켜라, 피클라, 피그라, 피카라, 티크라, 삐크라, 히크라, 피크랄 등
+         * 실기(SM-S908N, Android 16)에서 "피크라"가 "비크라"·"비켜라"로 받아 적힌 사례를 반영해 '켜/케/게/겨/끄/꺼' 계열을 둔다.
          * '가'는 '피가 나'·'티가 나' 같은 일상어와 자주 겹쳐 가운데 음절에서 뺐다(일상어 오탐 줄임).
          * '이 크라'처럼 첫 음절이 '이'로 바뀐 변형도 잡는다.
-         * '피클'/'피크'는 2음절이라 일상 단어와 겹칠 수 있어 문장 전체가 그 말일 때만 잡는다.
+         * 2026-12-24: 사전 단어 '피크리'가 Vosk 오인식으로 통화를 열어(실기 오탐) '리' 끝과 2음절 단독(피크/피클) 호출어를 뺐다.
          */
         private val WAKE_REGEX = Regex(
-            "(?:피|비|삐|히|티|띠)\\s*(?:크|클|켜|케|게|겨|그|끄|꺼|큐|커|쿠|카|트|키)\\s*(?:라|아|러|나|야|람|란|랄|리)" +
-                "|이\\s*(?:크|클|켜)\\s*(?:라|아|러|나|야|람|란|리)" +
-                "|^\\s*(?:피|비|삐|히)\\s*(?:크|클)\\s*$"
+            "(?:피|비|삐|히|티|띠)\\s*(?:크|클|켜|케|게|겨|그|끄|꺼|큐|커|쿠|카|트|키)\\s*(?:라|아|러|나|야|람|란|랄)" +
+                "|이\\s*(?:크|클|켜)\\s*(?:라|아|러|나|야|람|란)"
         )
+
+        /**
+         * 오프라인 Vosk에서 호출어로 인정하는 문구(공백 제거 후 정확히 일치해야 함).
+         * '피크리'·'피클'·'비크리'·'피크' 같은 사전 단어·2음절 단독·흡수 단어는 절대 통과하지 않는다.
+         */
+        private val VOSK_WAKE_REGEX = Regex("^(?:피크라|피클아|피클라|비켜라)$")
 
         fun start(context: Context) {
             val intent = Intent(context, PikraService::class.java).apply { action = ACTION_START }
@@ -2273,6 +2377,16 @@ class PikraService : Service() {
         fun testLaunch(context: Context) {
             val intent = Intent(context, PikraService::class.java).apply { action = ACTION_TEST_LAUNCH }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /** 설정을 바꾼 직후 실행 중인 서비스가 듣기 경로(오프라인 Vosk ↔ 구글)를 바로 다시 고르게 한다. */
+        fun reapplyPath(context: Context) {
+            try {
+                context.startService(
+                    Intent(context, PikraService::class.java).apply { action = ACTION_REAPPLY_PATH }
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 }

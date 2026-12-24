@@ -111,6 +111,8 @@ object PikraDiag {
             val candidates = PikraState.lastEndCallCandidates
             if (candidates.isNotBlank()) lines.add("끊기 버튼 후보: $candidates")
         }
+        val endToneNote = PikraState.lastEndToneNote
+        if (endToneNote.isNotBlank()) lines.add("마지막 종료음: $endToneNote")
         val launchAt = PikraState.lastLaunchAt(context)
         if (launchAt > 0L) {
             val pkg = PikraState.lastLaunchPkg(context)

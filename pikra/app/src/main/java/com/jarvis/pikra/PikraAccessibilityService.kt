@@ -332,6 +332,9 @@ class PikraAccessibilityService : AccessibilityService() {
             }
             if (clicked) {
                 PikraState.finishEndCall("통화 종료 버튼 클릭 성공", hit.first, null, success = true)
+                // 통화 끊기 클릭 성공 — 종료음을 바로 울려 달라고 서비스에 알린다.
+                // (뒤따라 오는 통화 종료 감지와 겹쳐도 PikraService의 중복 재생 가드가 한 번만 울리게 한다.)
+                PikraState.requestEndTone("안경 버튼 끊기")
             } else {
                 PikraState.finishEndCall(
                     "통화 종료 버튼 클릭 실패",

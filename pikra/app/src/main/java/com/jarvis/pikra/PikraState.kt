@@ -236,6 +236,26 @@ object PikraState {
     @Volatile
     private var endCallSuccessAt: Long = 0L
 
+    /** 마지막으로 통화 종료 버튼 클릭이 성공한 시각(0이면 없음). 버튼 끊기 종료음과 통화 종료 감지 종료음이 겹치는지 판단할 때 쓴다. */
+    val lastEndCallSuccessAtMs: Long
+        get() = endCallSuccessAt
+
+    /** 진단 로그 [기록]에 한 줄로 보이는 마지막 통화 종료음. 예: "12월 24일 23:10:05 — 종료음 재생 — 통화 종료 감지" */
+    @Volatile
+    var lastEndToneNote: String = ""
+
+    /**
+     * 통화 종료음 재생 요청 훅 — PikraService가 듣기 시작 때 등록하고 멈출 때 해제한다.
+     * 접근성 서비스(같은 프로세스)가 안경 버튼으로 '통화 종료' 클릭에 성공하면 이 훅으로 종료음을 바로 울린다.
+     */
+    @Volatile
+    var endToneSink: ((String) -> Unit)? = null
+
+    /** 통화 종료음을 울려 달라고 PikraService에 알린다. 서비스가 안 떠 있으면 아무 일도 없다. */
+    fun requestEndTone(source: String) {
+        endToneSink?.invoke(source)
+    }
+
     /** 마지막으로 통화 끊기를 요청한 시각(0이면 없음). 시작 클릭 유예(withinClickGrace)를 무시할지 판단할 때도 쓴다. */
     val endCallRequestedAtMs: Long
         get() = endCallRequestedAt

@@ -181,8 +181,18 @@ class PikraService : Service() {
     /** v0.1.1: 직접 합성한 두 음 차임(C6→E6)을 담은 정적 AudioTrack. 재생 지연이 없다. */
     private var wakeTrack: AudioTrack? = null
 
+    /** 통화 종료 차임(E6→C6 하행)을 담은 정적 AudioTrack. */
+    private var endTrack: AudioTrack? = null
+
     /** AudioTrack을 못 쓸 때만 쓰는 예전 '띵' 소리(백업). */
     private var toneGenerator: ToneGenerator? = null
+
+    /** 종료음 AudioTrack을 못 쓸 때만 쓰는 백업 소리. */
+    private var endToneGenerator: ToneGenerator? = null
+
+    /** 직전 종료음 재생 시각 — 2~3초 안의 중복 재생(종료 감지와 버튼 끊기가 겹칠 때)을 막는다. */
+    @Volatile
+    private var lastEndToneAt = 0L
 
     @Volatile
     private var running = false
@@ -288,6 +298,8 @@ class PikraService : Service() {
         GlassesManager.onServiceStarted(this)
         // 안경 뒤쪽 터치 키(0x59 프레임) → 호출어 없이 바로 피클 통화.
         GlassesManager.onGlassesButton = { mainHandler.post { handleGlassesButtonPressed() } }
+        // 통화 종료음 재생 요청 훅 — 접근성 서비스가 안경 버튼으로 '통화 종료' 클릭에 성공하면 부른다.
+        PikraState.endToneSink = { source -> mainHandler.post { if (running) playEndTone(source) } }
         if (!hasMicPermission()) {
             PikraState.setEngineStatus("마이크 권한 없음")
             PikraNotify.postAlert(this, "마이크 권한이 없어 듣지 못해요. 앱에서 마이크 권한을 허용해 주세요.")
@@ -327,6 +339,7 @@ class PikraService : Service() {
         callNormalTicks = 0
         PikraState.micInterlockText = "듣기 꺼짐"
         GlassesManager.onGlassesButton = null
+        PikraState.endToneSink = null
         PikraState.setEngineStatus("듣기 꺼짐", force = true)
         mainHandler.removeCallbacksAndMessages(null)
         GlassesManager.onGlassesButton = null
@@ -345,6 +358,16 @@ class PikraService : Service() {
         } catch (_: Exception) {
         }
         toneGenerator = null
+        try {
+            endTrack?.release()
+        } catch (_: Exception) {
+        }
+        endTrack = null
+        try {
+            endToneGenerator?.release()
+        } catch (_: Exception) {
+        }
+        endToneGenerator = null
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
@@ -1332,21 +1355,55 @@ class PikraService : Service() {
                 toneGenerator = null
             }
         }
+        // 통화 종료 차임도 미리 만들어 두어 끊김 감지 즉시 소리가 나게 한다.
+        if (endTrack == null) {
+            try {
+                endTrack = createEndTrack()
+            } catch (_: Exception) {
+                endTrack = null
+            }
+        }
+        if (endTrack == null && endToneGenerator == null) {
+            try {
+                endToneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME)
+            } catch (_: Exception) {
+                endToneGenerator = null
+            }
+        }
     }
 
     /**
-     * 부드럽고 귀여운 '띵' 차임 PCM(16bit mono, 44.1kHz)을 만든다.
-     * C6(1046.5Hz) → E6(1318.5Hz) 두 음, 430ms. 빠른 attack(약 7ms)과 지수 감쇠, 배음 2개를 약하게 섞는다.
-     * 피크는 풀스케일의 70% 정도로 낮춰 크거나 거슬리지 않게.
+     * 호출어 시작 차임 PCM — C6(1046.5Hz) → E6(1318.5Hz) 상행 두 음, 430ms.
      */
-    private fun buildWakeChime(): ShortArray {
-        val totalSamples = CHIME_SAMPLE_RATE * CHIME_TOTAL_MS / 1000
-        val mix = DoubleArray(totalSamples)
-        // (시작 ms, 길이 ms, 주파수 Hz) — 두 번째 음이 첫 음의 꼬리 위에 부드럽게 얹힌다.
-        val notes = arrayOf(
+    private fun buildWakeChime(): ShortArray = buildChime(
+        notes = arrayOf(
             Triple(0, 240, 1046.5),
             Triple(120, 310, 1318.5)
-        )
+        ),
+        totalMs = CHIME_TOTAL_MS
+    )
+
+    /**
+     * 통화 종료 차임 PCM — 시작 차임의 반대 순서인 E6(1318.5Hz) → C6(1046.5Hz) 하행 두 음, 400ms.
+     * 시작 차임과 같은 합성 방식·같은 피크·같은 페이드아웃이라 귀로 구분된다.
+     */
+    private fun buildEndChime(): ShortArray = buildChime(
+        notes = arrayOf(
+            Triple(0, 230, 1318.5),
+            Triple(120, 280, 1046.5)
+        ),
+        totalMs = END_CHIME_TOTAL_MS
+    )
+
+    /**
+     * 부드럽고 귀여운 '띵' 차임 PCM(16bit mono, 44.1kHz)을 만든다.
+     * [notes]는 (시작 ms, 길이 ms, 주파수 Hz) 목록 — 두 번째 음이 첫 음의 꼬리 위에 부드럽게 얹힌다.
+     * 빠른 attack(약 7ms)과 지수 감쇠, 배음 2개를 약하게 섞고 끝 12ms 페이드아웃으로 딱 끊기는 소리를 막는다.
+     * 피크는 풀스케일의 70% 정도로 낮춰 크거나 거슬리지 않게.
+     */
+    private fun buildChime(notes: Array<Triple<Int, Int, Double>>, totalMs: Int): ShortArray {
+        val totalSamples = CHIME_SAMPLE_RATE * totalMs / 1000
+        val mix = DoubleArray(totalSamples)
         for ((startMs, durMs, freq) in notes) {
             val start = CHIME_SAMPLE_RATE * startMs / 1000
             val len = minOf(CHIME_SAMPLE_RATE * durMs / 1000, totalSamples - start)
@@ -1378,6 +1435,16 @@ class PikraService : Service() {
     /** 미리 만든 차임 PCM을 넣은 MODE_STATIC AudioTrack을 만든다(재생 시 write·로딩 지연 없음). */
     private fun createWakeTrack(): AudioTrack? {
         val pcm = CHIME_PCM ?: buildWakeChime().also { CHIME_PCM = it }
+        return createChimeTrack(pcm)
+    }
+
+    /** 통화 종료 차임(E6→C6) PCM을 넣은 MODE_STATIC AudioTrack. */
+    private fun createEndTrack(): AudioTrack? {
+        val pcm = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
+        return createChimeTrack(pcm)
+    }
+
+    private fun createChimeTrack(pcm: ShortArray): AudioTrack? {
         val attrs = AudioAttributes.Builder()
             // USAGE_MEDIA + CONTENT_TYPE_SONIFICATION = STREAM_MUSIC 계열이라 블루투스 안경 스피커로도 나가고 미디어 볼륨을 탄다.
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1432,6 +1499,57 @@ class PikraService : Service() {
             gen.startTone(ToneGenerator.TONE_PROP_ACK, WAKE_TONE_MS)
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * 통화 종료 차임(E6→C6 하행 '띵')을 울린다.
+     * '호출 확인음(띵)' 설정과 무관하게 항상 울린다 — 사용자가 호출 확인음을 꺼 둔 상태라 설정에 묶으면 종료음을 못 듣는다.
+     * 시작 차임과 같은 STREAM_MUSIC(USAGE_MEDIA + CONTENT_TYPE_SONIFICATION)이라 블루투스 안경 스피커로도 나간다.
+     * 직전 종료음 재생 시각에서 [END_TONE_DEDUPE_MS] 안이면 중복으로 보고 건너뛴다.
+     */
+    @Synchronized
+    private fun playEndTone(source: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastEndToneAt in 0 until END_TONE_DEDUPE_MS) return
+        lastEndToneAt = now
+        // 1순위: 하행 차임(E6→C6). 미리 만들어 둔 트랙이라 즉시 소리가 난다.
+        try {
+            val track = endTrack ?: createEndTrack()?.also { endTrack = it }
+            if (track != null) {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
+                track.reloadStaticData()
+                track.play()
+                PikraState.lastEndToneNote = "${PikraDiag.formatTime(now)} — 종료음 재생 — $source"
+                return
+            }
+        } catch (_: Exception) {
+            try {
+                endTrack?.release()
+            } catch (_: Exception) {
+            }
+            endTrack = null
+        }
+        // 2순위(fallback): ToneGenerator '띵' (STREAM_MUSIC)
+        try {
+            prewarmWakeTone()
+            val gen = endToneGenerator ?: ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME).also {
+                endToneGenerator = it
+            }
+            gen.startTone(ToneGenerator.TONE_PROP_NACK, END_TONE_MS)
+        } catch (_: Exception) {
+        }
+        PikraState.lastEndToneNote = "${PikraDiag.formatTime(now)} — 종료음 재생 — $source"
+    }
+
+    /**
+     * 통화 래치가 풀릴 때(통화가 끝났다고 감지될 때) 종료음을 울린다.
+     *  · 안경 버튼으로 끊어 이미 종료음이 울린 직후([END_TONE_BUTTON_COVER_MS] 안)라면 두 번 울리지 않도록 건너뛴다.
+     *    (버튼 클릭 성공 → 오디오 모드 이탈 → 3틱(약 2~3초) 뒤 통화 종료 감지 순서라 시간만으로는 겹침이 막히지 않는다.)
+     */
+    private fun playEndToneOnCallEnd(now: Long) {
+        val buttonEndAt = PikraState.lastEndCallSuccessAtMs
+        if (buttonEndAt > 0L && now - buttonEndAt in 0..END_TONE_BUTTON_COVER_MS) return
+        playEndTone("통화 종료 감지")
     }
 
     private fun initVoskAndListen() {
@@ -1492,6 +1610,7 @@ class PikraService : Service() {
                 if (callNormalTicks >= 3) {
                     callLatched = false
                     PikraState.micInterlockText = "통화 종료 감지 — 마이크 다시 사용"
+                    playEndToneOnCallEnd(now)
                     return false
                 }
                 return true
@@ -1503,6 +1622,7 @@ class PikraService : Service() {
             ) {
                 callLatched = false
                 PikraState.micInterlockText = "통화 신호 없는 오디오 모드 — 마이크 다시 사용(갇힘 해제)"
+                playEndToneOnCallEnd(now)
                 return false
             }
             return true
@@ -2190,6 +2310,17 @@ class PikraService : Service() {
         } catch (_: Exception) {
         }
         toneGenerator = null
+        try {
+            endTrack?.release()
+        } catch (_: Exception) {
+        }
+        endTrack = null
+        try {
+            endToneGenerator?.release()
+        } catch (_: Exception) {
+        }
+        endToneGenerator = null
+        PikraState.endToneSink = null
         super.onDestroy()
     }
 
@@ -2357,6 +2488,21 @@ class PikraService : Service() {
 
         @Volatile
         private var CHIME_PCM: ShortArray? = null
+
+        /** 통화 종료 차임(E6→C6 하행) 길이(ms). */
+        const val END_CHIME_TOTAL_MS = 400
+
+        /** 종료음 AudioTrack을 못 쓸 때 쓰는 백업 소리 길이(ms). */
+        const val END_TONE_MS = 380
+
+        /** 직전 종료음 재생 후 이 시간(3초) 안에는 다시 울리지 않는다 — 종료 감지와 버튼 끊기가 겹쳐도 한 번만. */
+        private const val END_TONE_DEDUPE_MS = 3_000L
+
+        /** 안경 버튼 끊기로 종료음이 울린 뒤 이 창(10초) 안에 통화 종료 감지가 뒤따라 와도 다시 울리지 않는다. */
+        private const val END_TONE_BUTTON_COVER_MS = 10_000L
+
+        @Volatile
+        private var END_CHIME_PCM: ShortArray? = null
 
         /** 호출어 발동 뒤 재발동 방지(15초) — 연속 오발사 방지. */
         const val WAKE_COOLDOWN_MS = 15_000L

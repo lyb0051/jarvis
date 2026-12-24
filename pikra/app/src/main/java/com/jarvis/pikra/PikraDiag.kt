@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.app.KeyguardManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
@@ -53,22 +54,29 @@ object PikraDiag {
 
     fun amplifyDiagLine(context: Context): String {
         val enabled = PikraState.isWakeAmplifyEnabled(context)
-        val screenOn = try {
-            (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        val screenOffOrLocked = try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            val interactive = pm.isInteractive
+            (!interactive) || km.isKeyguardLocked
         } catch (_: Exception) {
-            true
+            false
         }
-        val mode = PikraState.amplifyMode.takeIf { it.isNotBlank() } ?: "-"
-        val gain = if (PikraState.amplifyGain > 0.0) {
-            String.format(Locale.US, "%.1f배", PikraState.amplifyGain)
+        val stateText = when {
+            PikraState.screenOffVoskActive -> "사용 중"
+            !enabled -> "꺼짐(설정 꺼짐)"
+            !PikraState.isListening -> "꺼짐(듣기 꺼짐)"
+            !screenOffOrLocked -> "꺼짐(화면 켜짐)"
+            else -> "꺼짐(전환 대기)"
+        }
+        val gain = if (PikraState.screenOffVoskGain > 0.0) {
+            String.format(Locale.US, "%.1f배", PikraState.screenOffVoskGain)
         } else "-"
-        val inRms = String.format(Locale.US, "%.0f", PikraState.amplifyInputRms)
+        val inRms = String.format(Locale.US, "%.0f", PikraState.screenOffVoskInputRms)
         val outRms = String.format(Locale.US, "%.0f", PikraState.amplifyOutputRms)
         val note = PikraState.amplifyNote.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
-        return "호출어 증폭: ${if (enabled) "켜짐(화면 꺼짐만)" else "꺼짐"}" +
-            " · 화면 ${if (screenOn) "켜짐" else "꺼짐"}" +
-            " · 최근 경로: $mode" +
-            " · 평균 게인 $gain · 입력RMS $inRms → 출력RMS $outRms$note"
+        return "화면 꺼짐 증폭 감지: $stateText" +
+            " · Vosk 입력 RMS $inRms → 증폭 $outRms (게인 $gain)$note"
     }
 
     fun recentRecords(context: Context): String {
@@ -135,7 +143,7 @@ object PikraDiag {
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine(muteStreamsLine(context))
-        sb.appendLine("호출어 소리 증폭(화면 꺼짐): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("화면 꺼짐 호출어 증폭(Vosk 오프라인 감지): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")
         sb.appendLine("상태: ${GlassesManager.statusText}")

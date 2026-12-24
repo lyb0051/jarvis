@@ -101,10 +101,16 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         }
         soundCard.addView(beepMuteRow)
         soundCard.addView(ui.divider())
-        amplifyRow = toggleRow("화면 꺼짐 호출어 증폭", "화면이 꺼졌을 때 작은 소리도 키워서 인식") {
+        amplifyRow = toggleRow(
+            "화면 꺼짐 호출어 증폭",
+            "화면이 꺼져 있을 때 작은 소리도 키워서 호출어를 인식해요(구글 인식 대신 오프라인 호출어 감지)"
+        ) {
             val next = !PikraState.isWakeAmplifyEnabled(activity)
             PikraState.setWakeAmplifyEnabled(activity, next)
-            activity.toast(if (next) "호출어 증폭을 켰어요 (다음 인식부터)" else "호출어 증폭을 껐어요")
+            activity.toast(
+                if (next) "화면 꺼짐 호출어 증폭을 켰어요 (화면 꺼짐·잠금 시 오프라인 감지)"
+                else "화면 꺼짐 호출어 증폭을 껐어요 (화면 꺼짐에도 구글 인식으로 들어요)"
+            )
             refresh()
         }
         soundCard.addView(amplifyRow)

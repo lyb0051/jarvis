@@ -155,6 +155,17 @@ object PikraState {
     @Volatile
     var amplifyNote: String = ""
 
+    /** 화면 꺼짐·잠금 시 Vosk 오프라인 증폭 호출어 경로가 지금 돌고 있는지. */
+    @Volatile
+    var screenOffVoskActive: Boolean = false
+
+    /** 화면 꺼짐 Vosk 증폭 경로의 최근 입력 RMS(증폭 전)와 평균 게인(배). */
+    @Volatile
+    var screenOffVoskInputRms: Double = 0.0
+
+    @Volatile
+    var screenOffVoskGain: Double = 0.0
+
     @Volatile
     private var pendingTarget: String? = null
 
@@ -287,14 +298,16 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_NOTIFICATION_MUTED_BY_US, muted).apply()
     }
 
-    // ---- 화면 꺼짐 호출어 소리 증폭 켜기/끄기 (기본 꺼짐) ----
-    // 화면이 꺼져 있을 때만 앱이 마이크를 직접 읽어 소프트웨어로 키운 소리를 구글 인식기에 넘긴다.
-    // 2026-12-24: 삼성 Android 16(SDK 36) 구글 인식기가 EXTRA_AUDIO_SOURCE 파이프를 거부(ERROR_CLIENT)해
-    // 기본값을 꺼짐으로 바꿨다. 이전 빌드에서 true로 저장된 값이 이어지지 않도록 새 키(wake_amplify_v2_enabled)를 쓴다.
-    private const val KEY_WAKE_AMPLIFY = "wake_amplify_v2_enabled"
+    // ---- 화면 꺼짐 호출어 증폭 켜기/끄기 (기본 켜짐) ----
+    // 화면이 꺼지거나 잠긴 동안에는 앱이 마이크를 직접 읽어 소프트웨어로 키운 PCM을
+    // Vosk 오프라인 한국어 모델로 넘겨 호출어만 판정한다(구글 인식 대신).
+    // 2026-12-24: 삼성 Android 16 구글 인식기는 EXTRA_AUDIO_SOURCE 파이프를 거부(ERROR_CLIENT)하고,
+    // 화면 꺼짐에서 목소리를 아주 크게 내야 인식되는 문제가 있어 경로를 Vosk 증폭으로 바꾸고 기본값을 켜짐으로 뒀다.
+    // 이전 빌드에서 저장된 값(OFF)이 이어지지 않도록 새 키(wake_amplify_v3_enabled)를 쓴다.
+    private const val KEY_WAKE_AMPLIFY = "wake_amplify_v3_enabled"
 
     fun isWakeAmplifyEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WAKE_AMPLIFY, false)
+        prefs(context).getBoolean(KEY_WAKE_AMPLIFY, true)
 
     fun setWakeAmplifyEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_WAKE_AMPLIFY, enabled).apply()

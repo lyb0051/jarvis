@@ -47,11 +47,35 @@ object PikraDiag {
             "호출어·명령 매칭: $matched",
             "인식 엔진: $engine",
             "마이크 소스: $source",
+            "호출어 엔진: ${wakeEngineDiagLine(context)}",
+            "Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}",
+            "마지막 Gemini 상태: ${PikraState.geminiLastStatus.ifBlank { "(아직 없음)" }}",
+            geminiResultLine(now),
             amplifyDiagLine(context),
             "Vosk 문법 상태: ${PikraState.voskGrammarState.ifBlank { "(아직 없음)" }}",
             voskHeardLine(now),
             "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}"
         )
+    }
+
+    /** 지금 호출어를 듣는 엔진 한 줄. 예: "Gemini Live 1 (연결됨)" / "Vosk 폴백 (API 키 없음)". */
+    fun wakeEngineDiagLine(context: Context): String {
+        if (!PikraState.isListening) return "듣기 꺼짐"
+        val label = PikraState.wakeEngineLabel
+        if (label.isNotBlank()) return label
+        return when {
+            PikraState.getWakeEngineMode(context) == PikraState.WAKE_ENGINE_VOSK -> "Vosk 오프라인 (오프라인만 설정)"
+            !PikraState.hasGeminiApiKey(context) -> "Vosk 폴백 (API 키 없음)"
+            else -> "Gemini Live 1 (연결 중…)"
+        }
+    }
+
+    /** 최근 Gemini 인식 결과 요약 한 줄 — 전사 원문은 남기지 않고 요약과 시각만 보인다. */
+    private fun geminiResultLine(now: Long): String {
+        val at = PikraState.geminiLastResultAt
+        val summary = PikraState.geminiLastResultSummary
+        if (at <= 0L || summary.isBlank()) return "최근 Gemini 인식: (아직 없음)"
+        return "최근 Gemini 인식: $summary (${agoText(now - at)})"
     }
 
     /** 오프라인 Vosk가 최근에 들은 비-UNK 말, [unk] 횟수, 마지막 무시된 후보(사유) 한 줄. */
@@ -171,6 +195,8 @@ object PikraDiag {
         sb.appendLine("호출 확인음(띵): ${if (PikraState.isWakeToneEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine(muteStreamsLine(context))
+        sb.appendLine("호출어 인식 엔진 설정: ${if (PikraState.getWakeEngineMode(context) == PikraState.WAKE_ENGINE_VOSK) "오프라인(Vosk)만" else "자동 (Gemini Live → 오프라인)"}")
+        sb.appendLine("Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}")
         sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("안경 버튼(0x59) 통화 열기: ${if (PikraState.isGlassesButtonCallEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("화면 꺼짐 호출어 증폭(Vosk 오프라인 감지): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")

@@ -18,6 +18,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -167,6 +170,61 @@ class PikraService : Service() {
     @Volatile
     private var screenOffVoskModelFailedAt = 0L
 
+    // ---- Gemini Transcribe Live 1 (gemini-transcribe-live-1) 호출어 엔진 ----
+    /** 지금 Gemini Live 호출어 경로가 돌고 있는지. */
+    @Volatile
+    private var geminiRunning = false
+
+    /** Gemini Live 스트림이 연결되어 setupComplete를 받았는지. */
+    @Volatile
+    private var geminiReady = false
+
+    private var geminiClient: GeminiLiveWakeClient? = null
+
+    /** 연속 실패·429 뒤 이 시각까지는 Gemini를 건너뛰고 오프라인 Vosk로 듣는다. */
+    @Volatile
+    private var geminiFallbackUntil = 0L
+
+    /** Vosk 폴백 사유(진단 표시용). 예: "API 키 없음" / "오프라인" / "오류: …". */
+    @Volatile
+    private var geminiFallbackReason = ""
+
+    private var geminiReconnectCount = 0
+
+    /** interim(실시간) 호출어 후보의 연속 확인 상태 — 같은 문구가 연속 2회 이상일 때만 발동(오발동 방지 최우선). */
+    private var geminiInterimWakeKey: String? = null
+    private var geminiInterimWakeCount = 0
+    private var geminiInterimWakeAt = 0L
+
+    /** 폴백 중 60초마다 Gemini를 다시 시도하는 예약 작업. */
+    private val geminiRetryRunnable: Runnable = Runnable {
+        if (!running) return@Runnable
+        if (PikraState.getWakeEngineMode(this) != PikraState.WAKE_ENGINE_AUTO) return@Runnable
+        if (!PikraState.hasGeminiApiKey(this)) return@Runnable
+        geminiFallbackUntil = 0L
+        if (!isNetworkAvailable()) {
+            // 아직 오프라인 — Vosk로 계속 듣고 60초 뒤 다시 본다.
+            mainHandler.postDelayed(geminiRetryRunnable, GEMINI_FALLBACK_RETRY_MS)
+            return@Runnable
+        }
+        applyScreenStatePath()
+    }
+
+    /** 네트워크가 돌아오면 Vosk 폴백에서 Gemini Live로 곧바로 복귀한다. */
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                if (!running) return@post
+                if (PikraState.getWakeEngineMode(this@PikraService) != PikraState.WAKE_ENGINE_AUTO) return@post
+                if (!PikraState.hasGeminiApiKey(this@PikraService)) return@post
+                if (geminiRunning && geminiReady) return@post
+                geminiFallbackUntil = 0L
+                applyScreenStatePath()
+            }
+        }
+    }
+    private var networkCallbackRegistered = false
+
     /** 화면 켜짐/꺼짐·잠금 해제 변화를 받아 듣기 경로를 바로 바꾼다. */
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -307,20 +365,31 @@ class PikraService : Service() {
         }
         useGoogleEngine = isSpeechRecognizerAvailable()
         screenOffVoskModelFailedAt = 0L
-        if (shouldUseScreenOffVosk()) {
-            // 화면 꺼짐·잠금 + 설정 켜짐: 구글 인식기 대신 Vosk 오프라인 증폭 호출어 경로로 시작한다.
-            PikraState.engineName = if (PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
+        registerNetworkCallback()
+        if (shouldUseGeminiWake()) {
+            // 자동 설정 + Gemini API 키 + 온라인: Gemini Transcribe Live 1로 호출어·명령을 듣는다.
+            PikraState.wakeEngineLabel = "Gemini Live 1 (연결 중…)"
+            PikraState.engineName = ENGINE_NAME_GEMINI
+            PikraState.rmsIsDb = false
+            PikraState.setEngineStatus("Gemini Live 호출어 연결 중…")
+            startGeminiWakePath()
+        } else if (shouldUseScreenOffVosk()) {
+            // 화면 꺼짐·잠금 + 설정 켜짐(또는 자동 설정의 Vosk 폴백): 구글 인식기 대신 Vosk 오프라인 증폭 호출어 경로로 시작한다.
+            PikraState.engineName = if (PikraState.getWakeEngineMode(this) == PikraState.WAKE_ENGINE_AUTO || PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
+            PikraState.wakeEngineLabel = voskFallbackLabel()
             PikraState.rmsIsDb = false
             PikraState.setEngineStatus("오프라인 호출어 준비 중…")
             startScreenOffVoskPath()
         } else if (useGoogleEngine) {
             PikraState.engineName = ENGINE_NAME_GOOGLE
+            PikraState.wakeEngineLabel = ENGINE_NAME_GOOGLE
             PikraState.rmsIsDb = true
             PikraState.audioSourceName = SPEECH_RECOGNIZER_SOURCE
             PikraState.setEngineStatus("구글 음성인식 시작 중…")
             startSpeechRecognition()
         } else {
             PikraState.engineName = ENGINE_NAME_VOSK
+            PikraState.wakeEngineLabel = ENGINE_NAME_VOSK
             PikraState.rmsIsDb = false
             initVoskAndListen()
         }
@@ -340,6 +409,7 @@ class PikraService : Service() {
         PikraState.micInterlockText = "듣기 꺼짐"
         GlassesManager.onGlassesButton = null
         PikraState.endToneSink = null
+        unregisterNetworkCallback()
         PikraState.setEngineStatus("듣기 꺼짐", force = true)
         mainHandler.removeCallbacksAndMessages(null)
         GlassesManager.onGlassesButton = null
@@ -407,13 +477,20 @@ class PikraService : Service() {
             scheduleResume(1_000L)
             return
         }
-        if (shouldUseScreenOffVosk()) {
-            // 화면 꺼짐·잠금 + 설정 켜짐: 구글 인식기를 내리고 Vosk 오프라인 증폭 호출어 경로로 듣는다.
+        if (shouldUseGeminiWake()) {
+            // 자동 설정 + Gemini API 키 + 온라인: 구글 인식기·Vosk 캡처를 내리고 Gemini Live로 듣는다.
             if (speechSessionActive || speechRecognizer != null) destroySpeechRecognizer()
+            startGeminiWakePath()
+            return
+        }
+        if (shouldUseScreenOffVosk()) {
+            // 화면 꺼짐·잠금 + 설정 켜짐(또는 자동 설정의 Vosk 폴백): 구글 인식기를 내리고 Vosk 오프라인 증폭 호출어 경로로 듣는다.
+            if (speechSessionActive || speechRecognizer != null) destroySpeechRecognizer()
+            if (geminiRunning) stopCapture()
             startScreenOffVoskPath()
             return
         }
-        if (screenOffVoskRunning) stopCapture()
+        if (screenOffVoskRunning || geminiRunning) stopCapture()
         if (useGoogleEngine) startSpeechRecognition() else startCapture()
     }
 
@@ -432,14 +509,69 @@ class PikraService : Service() {
     }
 
     /**
+     * Gemini Live 호출어 경로를 쓸지 정한다.
+     *  · 호출어 인식 엔진 설정이 '자동(Gemini Live → 오프라인)'이고 API 키가 있으며 온라인이고
+     *    연속 실패 폴백 대기 중이 아닐 때만 true.
+     */
+    private fun shouldUseGeminiWake(): Boolean {
+        if (!running) return false
+        if (PikraState.getWakeEngineMode(this) != PikraState.WAKE_ENGINE_AUTO) return false
+        if (!PikraState.hasGeminiApiKey(this)) return false
+        if (System.currentTimeMillis() < geminiFallbackUntil) return false
+        return isNetworkAvailable()
+    }
+
+    private fun isNetworkAvailable(): Boolean = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: Exception) {
+        false
+    }
+
+    /** 오프라인 Vosk로 듣는 지금의 까닭을 진단 한 줄로 — "Vosk 폴백 (API 키 없음)" 등. */
+    private fun voskFallbackLabel(): String {
+        if (PikraState.getWakeEngineMode(this) == PikraState.WAKE_ENGINE_VOSK) {
+            return "Vosk 오프라인 (오프라인만 설정)"
+        }
+        return when {
+            !PikraState.hasGeminiApiKey(this) -> "Vosk 폴백 (API 키 없음)"
+            !isNetworkAvailable() -> "Vosk 폴백 (오프라인)"
+            geminiFallbackReason.isNotBlank() -> "Vosk 폴백 (${geminiFallbackReason.take(60)})"
+            else -> "Vosk 폴백"
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        networkCallbackRegistered = false
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
      * 오프라인 Vosk 호출어 경로를 쓸지 정한다.
-     *  · 상시 오프라인 호출어 대기(설정 기본 켜짐, always_offline_wake_v1_enabled): 화면 켜짐·꺼짐과 무관하게
-     *    구글 SpeechRecognizer를 안 쓰고 Vosk 오프라인 증폭 호출어 감지로만 '피크라'를 감시한다
-     *    (재시작 없음 · 초록 마이크 깜빡임 없음 · '띠룽' 없음. 이 모드에서는 '동영상 찍어' 같은 대기 음성 명령은 안 듣는다).
-     *  · 상시 대기를 끈 경우: 예전처럼 화면 꺼짐·잠금 + 설정 '화면 꺼짐 호출어 증폭'(기본 켜짐)일 때만 Vosk 경로.
+     *  · 호출어 인식 엔진 설정이 '자동'(기본)이면 Gemini를 못 쓸 때(키 없음·오프라인·오류 폴백) 항상 Vosk로 듣는다.
+     *  · '오프라인(Vosk)만'이면 기존처럼 상시 오프라인 대기(기본 켜짐) 또는 화면 꺼짐·잠금 + 증폭 설정일 때 Vosk 경로.
      */
     private fun shouldUseScreenOffVosk(): Boolean {
         if (System.currentTimeMillis() - screenOffVoskModelFailedAt < SCREEN_OFF_VOSK_FAIL_BACKOFF_MS) return false
+        if (shouldUseGeminiWake()) return false
+        if (PikraState.getWakeEngineMode(this) == PikraState.WAKE_ENGINE_AUTO) return true
         if (PikraState.isAlwaysOfflineWakeEnabled(this)) return true
         if (!PikraState.isWakeAmplifyEnabled(this)) return false
         return isScreenOffOrLocked()
@@ -451,6 +583,12 @@ class PikraService : Service() {
      */
     private fun startScreenOffVoskPath() {
         if (!running) return
+        if (shouldUseGeminiWake()) {
+            // 그 사이 Gemini로 듣게 됐으면 Vosk 대신 Gemini 경로로
+            startGeminiWakePath()
+            return
+        }
+        PikraState.wakeEngineLabel = voskFallbackLabel()
         if (voskModel != null) {
             startCapture(screenOffVosk = true)
             return
@@ -467,13 +605,7 @@ class PikraService : Service() {
                     voskLoading = false
                     voskModel = unpackedModel
                     if (!running) return@post
-                    if (shouldUseScreenOffVosk()) {
-                        startCapture(screenOffVosk = true)
-                    } else if (useGoogleEngine) {
-                        startSpeechRecognition()
-                    } else {
-                        startCapture()
-                    }
+                    onVoskModelReady()
                 }
             },
             { exception ->
@@ -484,13 +616,61 @@ class PikraService : Service() {
                     screenOffVoskModelFailedAt = System.currentTimeMillis()
                     PikraState.amplifyNote = "오프라인 Vosk 모델 로드 실패($reason) — 기존 경로로 듣기"
                     if (!running) return@post
-                    if (useGoogleEngine) startSpeechRecognition() else startCapture()
+                    if (shouldUseGeminiWake()) {
+                        // Gemini 경로는 Vosk 모델 없이도 돌아간다(재연결 빈틈 폴백만 건너뜀).
+                    } else if (useGoogleEngine) {
+                        startSpeechRecognition()
+                    } else {
+                        startCapture()
+                    }
                 }
             }
         )
     }
 
-    /** 화면 켜짐/꺼짐·잠금 상태가 바뀌었을 때 듣기 경로를 바로 맞춘다. */
+    /** Vosk 모델 압축 해제가 끝났을 때 지금 상태에 맞는 경로를 시작한다. */
+    private fun onVoskModelReady() {
+        if (!running) return
+        when {
+            shouldUseGeminiWake() -> if (!geminiRunning) startGeminiWakePath()
+            shouldUseScreenOffVosk() -> startCapture(screenOffVosk = true)
+            useGoogleEngine -> startSpeechRecognition()
+            else -> startCapture()
+        }
+    }
+
+    /**
+     * Gemini 경로가 돌기도 전에 오프라인 Vosk 모델을 미리 풀어 둔다.
+     * Gemini가 아직 연결되지 않았거나 goAway·구분 재연결 중인 1~2초 빈틈에 같은 마이크 PCM을
+     * 오프라인 Vosk로 계속 받아 호출어를 놓치지 않게 하려는 것.
+     */
+    private fun ensureVoskModelLoaded() {
+        if (voskModel != null || voskLoading) return
+        if (System.currentTimeMillis() - screenOffVoskModelFailedAt < SCREEN_OFF_VOSK_FAIL_BACKOFF_MS) return
+        voskLoading = true
+        StorageService.unpack(
+            this,
+            "model-ko",
+            "model-dir",
+            { unpackedModel ->
+                mainHandler.post {
+                    voskLoading = false
+                    voskModel = unpackedModel
+                }
+            },
+            { exception ->
+                val reason = exception?.message?.takeIf { it.isNotBlank() }
+                    ?: exception?.javaClass?.simpleName ?: "알 수 없는 오류"
+                mainHandler.post {
+                    voskLoading = false
+                    screenOffVoskModelFailedAt = System.currentTimeMillis()
+                    PikraState.amplifyNote = "오프라인 Vosk 모델 로드 실패($reason) — 재연결 빈틈 폴백 없이 Gemini만 사용"
+                }
+            }
+        )
+    }
+
+    /** 화면 켜짐/꺼짐·잠금 상태가 바뀌었을 때(또는 설정 변경 직후) 듣기 경로를 바로 맞춘다. */
     private fun applyScreenStatePath() {
         if (!running) return
         val block = micBlockReason()
@@ -499,13 +679,25 @@ class PikraService : Service() {
             if (block == BLOCK_IN_CALL) stopCapture()
             return
         }
+        if (shouldUseGeminiWake()) {
+            // 이미 Gemini 경로가 돌고 있으면(연결 중·재연결 중 포함) 그대로 두고, 아니면 연다.
+            if (geminiRunning && geminiClient != null && captureFlag?.get() == true) return
+            if (speechSessionActive || speechRecognizer != null) destroySpeechRecognizer()
+            mainHandler.removeCallbacks(resumeRunnable)
+            startGeminiWakePath()
+            return
+        }
         if (shouldUseScreenOffVosk()) {
             if (speechSessionActive || speechRecognizer != null) destroySpeechRecognizer()
+            if (geminiRunning) stopCapture()
             if (screenOffVoskRunning && captureFlag?.get() == true) return
             mainHandler.removeCallbacks(resumeRunnable)
             startScreenOffVoskPath()
         } else {
-            if (screenOffVoskRunning) {
+            if (geminiRunning) {
+                stopCapture()
+                scheduleResume(200L)
+            } else if (screenOffVoskRunning) {
                 stopCapture()
                 scheduleResume(200L)
             } else if (useGoogleEngine && !speechSessionActive) {
@@ -1687,6 +1879,11 @@ class PikraService : Service() {
      */
     private fun startCapture(screenOffVosk: Boolean = false) {
         if (!running) return
+        if (shouldUseGeminiWake()) {
+            // 그 사이 Gemini로 듣게 됐으면 Vosk 캡처 대신 Gemini 경로로
+            mainHandler.post { if (running) resumeCapture() }
+            return
+        }
         if (screenOffVosk && !shouldUseScreenOffVosk()) {
             // 예약된 재시도 중에 화면이 다시 켜졌거나 설정이 꺼졌으면 기존 경로로 돌아간다.
             scheduleResume(0L)
@@ -1790,7 +1987,8 @@ class PikraService : Service() {
         screenOffVoskRunning = screenOffVosk
         PikraState.screenOffVoskActive = screenOffVosk
         if (screenOffVosk) {
-            PikraState.engineName = if (PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
+            PikraState.engineName = if (PikraState.getWakeEngineMode(this) == PikraState.WAKE_ENGINE_AUTO || PikraState.isAlwaysOfflineWakeEnabled(this)) ENGINE_NAME_VOSK_ALWAYS else ENGINE_NAME_VOSK_SCREEN_OFF
+            PikraState.wakeEngineLabel = voskFallbackLabel()
             PikraState.rmsIsDb = false
             PikraState.amplifyMode = AMP_MODE_VOSK_ACTIVE
             PikraState.screenOffVoskInputRms = 0.0
@@ -2094,6 +2292,7 @@ class PikraService : Service() {
     private fun stopCapture() {
         mainHandler.removeCallbacks(resumeRunnable)
         stopAmplifiedSource()
+        stopGeminiClient()
         // 구글 SpeechRecognizer 세션 정지 — cancel()뒤 늦게 오는 onError는 speechSessionActive 가드로 무시된다.
         mainHandler.removeCallbacks(speechWatchdog)
         speechSessionActive = false
@@ -2128,7 +2327,10 @@ class PikraService : Service() {
             }
         }
         screenOffVoskRunning = false
+        geminiRunning = false
+        geminiReady = false
         PikraState.screenOffVoskActive = false
+        PikraState.geminiConnected = false
         PikraState.lastRms = 0.0
     }
 
@@ -2140,6 +2342,546 @@ class PikraService : Service() {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Gemini Transcribe Live 1 (gemini-transcribe-live-1) 호출어 경로
+    //   · 16kHz mono PCM 100ms(1,600샘플=3,200바이트) 청크를 WebSocket으로 보낸다.
+    //   · 로컬 RMS 게이트: 완전 무음 구간은 보내지 않는다. 말이 시작되면 직전 0.5초 프리롤부터,
+    //     발화가 끝나면 1.0초 테일 무음을 더 보낸 뒤 audioStreamEnd로 스트림을 닫는다.
+    //   · 게이트가 60초 넘게 닫혀 있으면 서버 무활동(120초) 종료를 막기 위해 100ms 무음만 보낸다.
+    //   · 호출어는 final(확정)에서 즉시, interim(실시간)은 같은 문구가 연속 2회 확인될 때만 발동한다.
+    //   · 안경 음성 명령(사진·동영상·녹화)은 final의 짧은 앵커드 명령에서만 매칭한다(오발동 방지 최우선).
+    // ------------------------------------------------------------------
+
+    /** Gemini Live 호출어 경로를 시작한다(이미 돌고 있으면 아무 것도 하지 않는다). */
+    private fun startGeminiWakePath() {
+        if (!running) return
+        if (geminiRunning && geminiClient != null && captureFlag?.get() == true) return
+        if (!hasMicPermission()) {
+            PikraState.setEngineStatus("마이크 권한 없음", force = true)
+            return
+        }
+        if (isInCall()) {
+            inCallSinceLaunch = true
+            PikraState.setEngineStatus(STATUS_IN_CALL)
+            PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            return
+        }
+        if (inCallSinceLaunch) {
+            inCallSinceLaunch = false
+            pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
+            postCallCooldownUntil = pausedUntil
+            PikraState.setEngineStatus(STATUS_AFTER_CALL)
+            mainHandler.postDelayed({ if (running) resumeCapture() }, POST_CALL_COOLDOWN_MS + 200L)
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now < pausedUntil || PikraState.isPendingActive()) {
+            val postCall = now < postCallCooldownUntil
+            PikraState.setEngineStatus(if (postCall) STATUS_AFTER_CALL else STATUS_OPENING_CALL)
+            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — 8초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
+            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            return
+        }
+        val key = PikraState.getGeminiApiKey(this)
+        if (key.isEmpty()) {
+            geminiFallbackReason = "API 키 없음"
+            resumeCapture()
+            return
+        }
+        ensureVoskModelLoaded()
+        stopCapture()
+        val record = createAudioRecord()
+        if (record == null) {
+            PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
+            mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
+            return
+        }
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
+            mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
+            return
+        }
+        geminiFallbackReason = ""
+        geminiReady = false
+        geminiInterimWakeKey = null
+        geminiInterimWakeCount = 0
+        geminiInterimWakeAt = 0L
+        PikraState.geminiConnected = false
+        PikraState.audioSourceName = GEMINI_SOURCE_NAME
+        PikraState.engineName = ENGINE_NAME_GEMINI
+        PikraState.rmsIsDb = false
+        PikraState.amplifyMode = "Gemini Live 호출어 사용 중"
+        PikraState.wakeEngineLabel = "Gemini Live 1 (연결 중…)"
+        val flag = AtomicBoolean(true)
+        audioRecord = record
+        captureFlag = flag
+        screenOffVoskRunning = false
+        PikraState.screenOffVoskActive = false
+        geminiRunning = true
+        val client = GeminiLiveWakeClient(key, geminiListener)
+        geminiClient = client
+        client.start()
+        captureThread = Thread(
+            { geminiCaptureLoop(client, record, flag) },
+            "pikra-gemini-mic"
+        ).apply {
+            priority = Thread.NORM_PRIORITY + 2
+            start()
+        }
+        PikraState.setEngineStatus(STATUS_LISTENING_GEMINI_CONNECTING)
+    }
+
+    private fun stopGeminiClient() {
+        val client = geminiClient
+        geminiClient = null
+        try {
+            client?.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Gemini Live 클라이언트 콜백(메인 스레드). 연결 상태·진단 문구를 갱신하고 인식 결과를 처리한다. */
+    private val geminiListener = object : GeminiLiveWakeClient.Listener {
+        private fun recordStatus(text: String) {
+            PikraState.geminiLastStatus = SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date()) +
+                " · " + GeminiLiveWakeClient.maskKey(text)
+        }
+
+        override fun onConnecting(reconnectCount: Int) {
+            if (!running) return
+            geminiReconnectCount = reconnectCount
+            geminiReady = false
+            PikraState.geminiConnected = false
+            PikraState.wakeEngineLabel =
+                if (reconnectCount > 0) "Gemini Live 1 (재연결 중…)" else "Gemini Live 1 (연결 중…)"
+            PikraState.setEngineStatus(STATUS_LISTENING_GEMINI_CONNECTING)
+        }
+
+        override fun onReady(resumed: Boolean, reconnectCount: Int) {
+            if (!running) return
+            geminiReady = true
+            geminiReconnectCount = reconnectCount
+            PikraState.geminiConnected = true
+            PikraState.wakeEngineLabel = "Gemini Live 1 (연결됨)"
+            PikraState.setEngineStatus(STATUS_LISTENING_GEMINI)
+            recordStatus("setupComplete" + (if (resumed) " (세션 재개)" else "") + " · 재연결 ${reconnectCount}회")
+        }
+
+        override fun onGoAway(timeLeft: String?) {
+            if (!running) return
+            recordStatus("goAway" + (if (!timeLeft.isNullOrBlank()) " (남은 시간 $timeLeft)" else ""))
+        }
+
+        override fun onInterim(text: String) {
+            if (!running) return
+            handleGeminiTranscript(text, isFinal = false)
+        }
+
+        override fun onFinal(text: String) {
+            if (!running) return
+            handleGeminiTranscript(text, isFinal = true)
+        }
+
+        override fun onFailure(reason: String, retryInMs: Long?, reconnectCount: Int) {
+            if (!running) return
+            geminiReady = false
+            geminiReconnectCount = reconnectCount
+            PikraState.geminiConnected = false
+            recordStatus(
+                "오류: ${GeminiLiveWakeClient.maskKey(reason)} (#$reconnectCount/${GeminiLiveWakeClient.MAX_CONSECUTIVE_FAILURES}" +
+                    (if (retryInMs != null) ", ${retryInMs / 1000}초 뒤 재시도)" else ")")
+            )
+        }
+
+        override fun onGivingUp(reason: String, reconnectCount: Int) {
+            if (!running) return
+            recordStatus("연결 실패 ${reconnectCount}회 — Vosk 폴백 (${GeminiLiveWakeClient.maskKey(reason)})")
+            fallbackToVoskFromGemini(reason)
+        }
+
+        override fun onNote(note: String) {
+            if (!running) return
+            recordStatus(note)
+        }
+    }
+
+    /** 연속 실패·429로 Gemini를 포기하고 오프라인 Vosk로 내려간다. 60초 뒤 다시 Gemini를 시도한다. */
+    private fun fallbackToVoskFromGemini(reason: String) {
+        if (!running) return
+        geminiFallbackReason = "오류: ${GeminiLiveWakeClient.maskKey(reason).take(60)}"
+        geminiFallbackUntil = System.currentTimeMillis() + GEMINI_FALLBACK_RETRY_MS
+        stopCapture()
+        PikraState.engineName = ENGINE_NAME_VOSK_ALWAYS
+        PikraState.wakeEngineLabel = voskFallbackLabel()
+        PikraState.setEngineStatus("Gemini 연결 실패 — 오프라인 호출어로 전환")
+        mainHandler.removeCallbacks(geminiRetryRunnable)
+        mainHandler.postDelayed(geminiRetryRunnable, GEMINI_FALLBACK_RETRY_MS)
+        mainHandler.postDelayed({ if (running) resumeCapture() }, 300L)
+    }
+
+    /**
+     * Gemini Live 오디오 캡처 루프 — 20ms 프레임을 모아 100ms 덩어리로 보낸다.
+     * 게이트·프리롤·테일·audioStreamEnd·60초 무음 킵얼라이브는 위 주석의 전략을 따른다.
+     */
+    private fun geminiCaptureLoop(
+        client: GeminiLiveWakeClient,
+        record: AudioRecord,
+        flag: AtomicBoolean
+    ) {
+        val frame = ShortArray(GEMINI_FRAME_SAMPLES)
+        val frameBytes = ByteArray(GEMINI_FRAME_SAMPLES * 2)
+        val chunkBytes = ByteArray(GEMINI_CHUNK_FRAMES * GEMINI_FRAME_SAMPLES * 2)
+        val preroll = Array(GEMINI_PREROLL_CHUNKS) { ByteArray(chunkBytes.size) }
+        var prerollHead = 0
+        var prerollCount = 0
+        var chunkFill = 0
+        var chunkSamples = 0
+        var sumSqChunk = 0.0
+        var streaming = false
+        var tailChunksLeft = 0
+        var lastSentAt = 0L
+        var lastRmsPostedAt = 0L
+        var lastCallCheckAt = 0L
+        // 재연결 빈틈 폴백 — Gemini가 연결되지 않은 동안 같은 마이크 PCM을 오프라인 Vosk로 계속 받는다.
+        var fallbackRecognizer: Recognizer? = null
+        var fallbackGain = 1.0
+        var lastFallbackSpeechAt = 0L
+        val fallbackBytes = ByteArray(GEMINI_FRAME_SAMPLES * 2)
+        try {
+            while (flag.get() && running) {
+                val read = record.read(frame, 0, frame.size)
+                if (read <= 0) {
+                    if (read < 0) {
+                        PikraState.setEngineStatus("마이크 읽기 오류 — 다시 시도 중")
+                        break
+                    }
+                    continue
+                }
+                val nowMs = System.currentTimeMillis()
+                // 약 1초마다 통화 진입 여부를 확인 — 통화 중에는 스트림을 내려 마이크를 통화 앱에 양보한다.
+                if (nowMs - lastCallCheckAt >= 1_000L) {
+                    lastCallCheckAt = nowMs
+                    if (isInCall()) {
+                        inCallSinceLaunch = true
+                        PikraState.setEngineStatus(STATUS_IN_CALL)
+                        PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+                        break
+                    }
+                }
+                var sumSq = 0.0
+                for (i in 0 until read) {
+                    val v = frame[i].toDouble()
+                    sumSq += v * v
+                    val s = frame[i].toInt()
+                    frameBytes[i * 2] = (s and 0xFF).toByte()
+                    frameBytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+                }
+                val rms = Math.sqrt(sumSq / read)
+                if (nowMs - lastRmsPostedAt >= RMS_UPDATE_INTERVAL_MS) {
+                    lastRmsPostedAt = nowMs
+                    PikraState.lastRms = rms
+                    PikraState.amplifyInputRms = rms
+                    PikraState.amplifyOutputRms = rms
+                }
+                // ---- 재연결·시작 빈틈 폴백: Gemini가 아직 connected=false면 오프라인 Vosk가 계속 호출어를 받는다 ----
+                // (goAway/9분 30초 재연결/일시 끊김에 마이크 루프를 끊지 않으므로 호출어를 놓치지 않는다.
+                //  연결이 복구되면 아래에서 Vosk를 내리고 Gemini만 쓴다. 중복 발동은 15초/8초 쿨다운이 막는다.)
+                if (!client.isReady()) {
+                    val model = voskModel
+                    if (model != null) {
+                        if (fallbackRecognizer == null) {
+                            fallbackRecognizer = try {
+                                Recognizer(model, SAMPLE_RATE.toFloat(), VOSK_WAKE_GRAMMAR).also { it.setWords(true) }
+                            } catch (e: Exception) {
+                                try {
+                                    Recognizer(model, SAMPLE_RATE.toFloat()).also { it.setWords(true) }
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
+                            fallbackGain = 1.0
+                        }
+                        val rec = fallbackRecognizer
+                        if (rec != null) {
+                            val silent = rms < VOSK_AMP_MIN_INPUT_RMS
+                            val desired = if (silent) 1.0 else (AMP_TARGET_RMS / rms).coerceIn(1.0, VOSK_AMP_MAX_GAIN)
+                            fallbackGain += (desired - fallbackGain) *
+                                (if (desired > fallbackGain) AMP_ATTACK_COEF else AMP_RELEASE_COEF)
+                            for (i in 0 until read) {
+                                val y = if (silent) 0.0 else softLimit(frame[i].toDouble() * fallbackGain)
+                                val s = y.toInt().coerceIn(-32768, 32767)
+                                fallbackBytes[i * 2] = (s and 0xFF).toByte()
+                                fallbackBytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+                            }
+                            if (rms >= VOSK_WAKE_MIN_SPEECH_RMS) lastFallbackSpeechAt = nowMs
+                            val finished = try {
+                                rec.acceptWaveForm(fallbackBytes, read * 2)
+                            } catch (_: Exception) {
+                                false
+                            }
+                            val json = if (finished) {
+                                try {
+                                    rec.result
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            } else {
+                                try {
+                                    rec.partialResult
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            }
+                            val text = heardText(json, finished)
+                            if (finished && text.isNotEmpty() && !isVoskUnknownText(text)) {
+                                val compact = text.replace(WHITESPACE_REGEX, "")
+                                val isWake = VOSK_WAKE_REGEX.matches(compact)
+                                val isVoiceCmd = !isWake && isVoskVoiceCommand(compact)
+                                if (isWake || isVoiceCmd) {
+                                    val conf = voskResultConfidence(json)
+                                    val speechRecent = nowMs - lastFallbackSpeechAt <= VOSK_WAKE_SPEECH_WINDOW_MS
+                                    if (conf >= VOSK_WAKE_MIN_CONF && speechRecent) {
+                                        PikraState.voskLastCandidate = text
+                                        PikraState.voskLastCandidateAt = nowMs
+                                        mainHandler.post {
+                                            if (flag.get() && running) handleHeard(text)
+                                        }
+                                    } else {
+                                        PikraState.voskLastIgnored = String.format(
+                                            Locale.US,
+                                            "\"%s\" — 재연결 빈틈 Vosk 후보, conf %.2f → 미발동",
+                                            text, conf
+                                        )
+                                        PikraState.voskLastIgnoredAt = nowMs
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (fallbackRecognizer != null) {
+                    // Gemini가 다시 연결됐다 — 빈틈 폴백 Vosk는 내린다.
+                    try {
+                        fallbackRecognizer?.close()
+                    } catch (_: Exception) {
+                    }
+                    fallbackRecognizer = null
+                    fallbackGain = 1.0
+                }
+                val dst = chunkFill * GEMINI_FRAME_SAMPLES * 2
+                if (dst + read * 2 <= chunkBytes.size) {
+                    System.arraycopy(frameBytes, 0, chunkBytes, dst, read * 2)
+                }
+                sumSqChunk += sumSq
+                chunkSamples += read
+                chunkFill++
+                if (chunkFill < GEMINI_CHUNK_FRAMES) continue
+                // ---- 100ms 덩어리 완성 ----
+                val chunkRms = if (chunkSamples > 0) Math.sqrt(sumSqChunk / chunkSamples) else 0.0
+                val speech = chunkRms >= GEMINI_AUDIO_GATE_RMS
+                chunkFill = 0
+                sumSqChunk = 0.0
+                chunkSamples = 0
+                if (!streaming) {
+                    if (speech) {
+                        // 말 시작 — 직전 0.5초 프리롤(무음)을 먼저 보내 첫 음절이 잘리지 않게 한다.
+                        for (k in 0 until prerollCount) {
+                            val idx = (prerollHead - prerollCount + k + GEMINI_PREROLL_CHUNKS * 2) % GEMINI_PREROLL_CHUNKS
+                            if (client.sendAudio(preroll[idx])) lastSentAt = nowMs
+                        }
+                        prerollCount = 0
+                        if (client.sendAudio(chunkBytes)) lastSentAt = nowMs
+                        streaming = true
+                        tailChunksLeft = GEMINI_TAIL_CHUNKS
+                    } else {
+                        // 무음 — 프리롤 링에만 쌓아 두고 보내지 않는다.
+                        System.arraycopy(chunkBytes, 0, preroll[prerollHead], 0, chunkBytes.size)
+                        prerollHead = (prerollHead + 1) % GEMINI_PREROLL_CHUNKS
+                        if (prerollCount < GEMINI_PREROLL_CHUNKS) prerollCount++
+                        // 서버 무활동(120초) 종료 방지: 60초 넘게 아무것도 안 보냈으면 100ms 무음만 보낸다.
+                        if (client.isReady() && nowMs - lastSentAt >= GEMINI_KEEPALIVE_MS) {
+                            if (client.sendAudio(ByteArray(chunkBytes.size))) {
+                                client.sendAudioStreamEnd()
+                                lastSentAt = nowMs
+                            }
+                        }
+                    }
+                } else {
+                    if (client.sendAudio(chunkBytes)) lastSentAt = nowMs
+                    if (speech) {
+                        tailChunksLeft = GEMINI_TAIL_CHUNKS
+                    } else {
+                        // 발화 끝 — 1.0초 테일 무음을 더 보낸 뒤 스트림을 닫아 서버가 문장을 확정하게 한다.
+                        tailChunksLeft--
+                        if (tailChunksLeft <= 0) {
+                            client.sendAudioStreamEnd()
+                            streaming = false
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            PikraState.setEngineStatus("마이크 읽기 오류 — 다시 시도 중")
+        } finally {
+            val unexpected = flag.get()
+            flag.set(false)
+            try {
+                fallbackRecognizer?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                client.stop()
+            } catch (_: Exception) {
+            }
+            if (geminiClient === client) {
+                geminiClient = null
+                geminiRunning = false
+                geminiReady = false
+                PikraState.geminiConnected = false
+            }
+            try {
+                record.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            if (audioRecord === record) {
+                audioRecord = null
+                captureFlag = null
+            }
+            if (unexpected && running) {
+                mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            }
+        }
+    }
+
+    /** Gemini 인식 결과 요약만 남긴다 — 받아쓴 원문은 절대 저장·기록하지 않는다. */
+    private fun setGeminiResultSummary(summary: String) {
+        PikraState.geminiLastResultSummary = summary
+        PikraState.geminiLastResultAt = System.currentTimeMillis()
+    }
+
+    /** Gemini 문장 정규화 — 공백과 양끝 구두점을 지운다(원문은 이 함수 밖으로 나가지 않는다). */
+    private fun normalizeGeminiPhrase(text: String): String =
+        text.replace(WHITESPACE_REGEX, "")
+            .trim('.', ',', '!', '?', '~', '…', '"', '\'', '“', '”', '‘', '’', '·', '-')
+
+    /** 호출어처럼 보이는 조각(피크·피클·크라·켜라)이 들어 있는지 — 진단 요약 분류용(원문 미저장). */
+    private fun looksWakeLike(compact: String): Boolean =
+        compact.contains("피크") || compact.contains("피클") ||
+            compact.contains("크라") || compact.contains("켜라")
+
+    /** 발동 직후 interim 확인 상태를 비운다. */
+    private fun resetGeminiInterimWake() {
+        geminiInterimWakeKey = null
+        geminiInterimWakeCount = 0
+        geminiInterimWakeAt = 0L
+    }
+
+    /**
+     * Gemini가 받아 적은 말을 처리한다(원문은 메모리에서 매칭에만 쓰고 즉시 버린다).
+     *  · 오발동(오호출) 방지가 인식률보다 최우선:
+     *      - 호출어는 공백·양끝 구두점을 지운 **전체 문장**이 '피크라·피클아·피클라'(또는 같은 말 2회)와
+     *        정확히 같을 때만 인정한다(부분 문자열·'피크'·'피클'·'크라' 단독·'비켜라' 같은 일상어는 절대 불가).
+     *      - final(확정) 텍스트에서는 즉시, interim(실시간)에서는 같은 문구가 **연속 2회 이상** 확인될 때만 발동한다.
+     *  · 안경 음성 명령(사진·동영상·녹화)은 오발동을 막기 위해 final의 짧은 앵커드 명령에서만 본다.
+     */
+    private fun handleGeminiTranscript(text: String, isFinal: Boolean) {
+        if (!running) return
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val len = cleaned.length
+        val compact = normalizeGeminiPhrase(cleaned)
+        val now = System.currentTimeMillis()
+        val wake = GEMINI_WAKE_REGEX.matches(compact)
+        if (wake) {
+            if (now < cooldownUntil) {
+                if (isFinal) setGeminiResultSummary("호출어 감지 (${len}자) · 쿨다운 중")
+                return
+            }
+            if (isFinal) {
+                resetGeminiInterimWake()
+                PikraState.lastMatchedText = "호출어 (Gemini final)"
+                PikraState.lastMatchedAt = now
+                setGeminiResultSummary("호출어 감지 — 피크라 (final)")
+                cooldownUntil = now + WAKE_COOLDOWN_MS
+                triggerPickleCall()
+                return
+            }
+            // interim: 같은 문구가 연속 2회 이상일 때만 발동
+            val sameAsBefore = geminiInterimWakeKey == compact &&
+                now - geminiInterimWakeAt <= GEMINI_INTERIM_CONFIRM_WINDOW_MS
+            geminiInterimWakeCount = if (sameAsBefore) geminiInterimWakeCount + 1 else 1
+            geminiInterimWakeKey = compact
+            geminiInterimWakeAt = now
+            if (geminiInterimWakeCount >= GEMINI_INTERIM_CONFIRM_COUNT) {
+                resetGeminiInterimWake()
+                PikraState.lastMatchedText = "호출어 (Gemini interim)"
+                PikraState.lastMatchedAt = now
+                setGeminiResultSummary("호출어 감지 — 피크라 (interim ${GEMINI_INTERIM_CONFIRM_COUNT}회 연속)")
+                cooldownUntil = now + WAKE_COOLDOWN_MS
+                triggerPickleCall()
+            } else {
+                setGeminiResultSummary("호출어 후보 (interim 1회) — 확인 중")
+            }
+            return
+        }
+        // 호출어가 아닌 interim은 연속 확인을 끊는다.
+        if (!isFinal) {
+            resetGeminiInterimWake()
+            return
+        }
+        resetGeminiInterimWake()
+        if (now < cooldownUntil) {
+            setGeminiResultSummary(if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자) · 쿨다운 중" else "명령 아님 (잡음/일반말, ${len}자) · 쿨다운 중")
+            return
+        }
+        if (now < pausedUntil || isInCall() || now < voiceCommandCooldownUntil) {
+            setGeminiResultSummary(if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자)" else "명령 아님 (잡음/일반말, ${len}자)")
+            return
+        }
+        val cmd = matchGeminiVoiceCommand(compact)
+        if (cmd == null) {
+            setGeminiResultSummary(
+                if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자)"
+                else "명령 아님 (잡음/일반말, ${len}자)"
+            )
+            return
+        }
+        val label = when (cmd) {
+            GlassesManager.GlassesCommand.PHOTO -> "사진 찍어"
+            GlassesManager.GlassesCommand.VIDEO_START -> "동영상 찍어"
+            GlassesManager.GlassesCommand.VIDEO_STOP -> "녹화 그만"
+            else -> "음성 명령"
+        }
+        setGeminiResultSummary("안경 명령 감지 — \$label")
+        // 원문 대신 정해진 명령 이름만 넘긴다(안경 로그·진단에 전사 원문이 남지 않게).
+        handleGlassesVoiceCommand(cmd, label, now)
+    }
+
+    /**
+     * Gemini final 문장이 짧은 안경 음성 명령인지 본다.
+     *  · 공백·구두점을 지운 전체 문장이 명령 구와 정확히 일치해야 한다(앵커드 — 부분 일치 금지).
+     *    예: "오늘 사진 찍어줘 그리고 밥 먹자" 같은 문장 속 '사진 찍어'는 명령으로 보지 않는다.
+     *  · 공백 제외 GEMINI_VOICE_CMD_MAX_LEN(16자) 이내만 허용.
+     */
+    private fun matchGeminiVoiceCommand(compact: String): GlassesManager.GlassesCommand? {
+        if (compact.isEmpty() || compact.length > GEMINI_VOICE_CMD_MAX_LEN) return null
+        if (GEMINI_PHOTO_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.PHOTO
+        if (GEMINI_VIDEO_STOP_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.VIDEO_STOP
+        if (GEMINI_VIDEO_START_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.VIDEO_START
+        if (compact in STOP_ONLY_WORDS && GlassesManager.videoActive) return GlassesManager.GlassesCommand.VIDEO_STOP
+        return null
     }
 
     /**
@@ -2217,8 +2959,10 @@ class PikraService : Service() {
      * 이 정리를 하지 않으면 통화가 걸려도 양방향 소리가 먹히는 문제가 생긴다(9dd7bdd 실기 보고).
      */
     private fun releaseAudioForCall() {
-        val usedAmp = speechUsedAmplified || screenOffVoskRunning || PikraState.audioSourceName == AMP_SOURCE_NAME ||
-            PikraState.audioSourceName == VOSK_AMP_SOURCE_NAME
+        val usedAmp = speechUsedAmplified || screenOffVoskRunning || geminiRunning ||
+            PikraState.audioSourceName == AMP_SOURCE_NAME ||
+            PikraState.audioSourceName == VOSK_AMP_SOURCE_NAME ||
+            PikraState.audioSourceName == GEMINI_SOURCE_NAME
         unmuteRecognizerBeeps()
         stopCapture()
         destroySpeechRecognizer()
@@ -2314,6 +3058,7 @@ class PikraService : Service() {
             PikraState.setEngineStatus("서비스 종료됨", force = true)
         }
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterNetworkCallback()
         stopCapture()
         destroySpeechRecognizer()
         unmuteRecognizerBeeps()
@@ -2400,6 +3145,46 @@ class PikraService : Service() {
         /** 오프라인 Vosk 호출어 경로 표시 이름(상시 대기 / 화면 꺼짐 전용). */
         const val ENGINE_NAME_VOSK_SCREEN_OFF = "Vosk 오프라인(화면 꺼짐 증폭) 호출어"
         const val ENGINE_NAME_VOSK_ALWAYS = "Vosk 오프라인(상시 대기) 호출어"
+        const val ENGINE_NAME_GEMINI = "Gemini Transcribe Live 1 (gemini-transcribe-live-1)"
+        const val GEMINI_SOURCE_NAME = "마이크(VOICE_RECOGNITION→Gemini Live)"
+        const val STATUS_LISTENING_GEMINI = "듣는 중 (Gemini Live 호출어)"
+        const val STATUS_LISTENING_GEMINI_CONNECTING = "듣는 중 (Gemini Live 연결 중…)"
+        const val GEMINI_FALLBACK_RETRY_MS = 60_000L
+
+        /** Gemini 경로 오디오 게이트: 16kHz mono PCM(20ms=320샘플) 100ms(5프레임=3,200B) 덩어리. */
+        const val GEMINI_FRAME_SAMPLES = 320
+        const val GEMINI_CHUNK_FRAMES = 5
+        const val GEMINI_AUDIO_GATE_RMS = 40.0
+        const val GEMINI_PREROLL_CHUNKS = 5
+        const val GEMINI_TAIL_CHUNKS = 10
+        const val GEMINI_KEEPALIVE_MS = 60_000L
+        const val GEMINI_VOICE_CMD_MAX_LEN = 16
+
+        /**
+         * Gemini Live 실시간 인식 결과의 호출어 — **오발동 방지 최우선**이라 아주 좁게 잡는다.
+         *  · 공백·양끝 구두점을 지운 **전체 문장**이 '피크라'·'피클아'·'피클라'(또는 같은 말 2회)와
+         *    정확히 일치할 때만. ("피크 라" → "피크라", "피클 아" → "피클아" 로 정규화된다)
+         *  · '피크'·'피클'·'크라' 단독, 다른 단어 안에 섞인 부분 문자열, 일상어 '비켜라'·'비크라' 등은 절대 통과하지 않는다.
+         */
+        private val GEMINI_WAKE_REGEX = Regex("^(피크라|피클아|피클라)(?:\\1)?$")
+
+        /** interim(실시간) 호출어는 같은 문구가 연속 이만큼 확인돼야 발동한다. */
+        const val GEMINI_INTERIM_CONFIRM_COUNT = 2
+        const val GEMINI_INTERIM_CONFIRM_WINDOW_MS = 3_000L
+
+        /**
+         * Gemini 확정(final) 문장에서만 쓰는 안경 음성 명령 — 앵커드(전체 문장 일치)와 '요' 끝 변형을 조금 더 받는다.
+         * Vosk 문법 문구(VOSK_*_CMD_REGEX)와 같은 뼈대에 구어체 '요'만 추가했다.
+         */
+        private val GEMINI_PHOTO_CMD_REGEX = Regex(
+            "^(?:사진|사진을|사진좀)(?:찍어|찍어줘|찍어줘요|찍어요|촬영|찍자)(?:줘|주세요|요|좀|봐|봐요)?$"
+        )
+        private val GEMINI_VIDEO_START_CMD_REGEX = Regex(
+            "^(?:동영상|영상|영상을|비디오|녹화|촬영)(?:녹화)?(?:찍어|찍어줘|찍어줘요|찍어요|찍자|시작|시작해|시작해요|해|해줘|해요|남겨|돌려)(?:줘|주세요|요)?$"
+        )
+        private val GEMINI_VIDEO_STOP_CMD_REGEX = Regex(
+            "^(?:(?:녹화|영상|동영상|비디오|촬영)(?:을)?(?:그만|그만해|그만해요|정지|스톱|멈춰|꺼|끝|종료)|(?:그만|그만해|정지|스톱|멈춰)(?:녹화|영상|동영상))$"
+        )
         const val VOSK_AMP_SOURCE_NAME = "증폭 마이크(VOICE_RECOGNITION→Vosk)"
         const val AMP_MODE_VOSK_ACTIVE = "오프라인 Vosk 증폭 감지 사용 중"
 

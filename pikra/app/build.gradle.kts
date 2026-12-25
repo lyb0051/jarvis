@@ -62,4 +62,6 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.alphacephei:vosk-android:0.3.75")
+    // Gemini Transcribe Live 1(gemini-transcribe-live-1) 실시간 호출어 엔진 — WebSocket(BidiGenerateContent) 클라이언트
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

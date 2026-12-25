@@ -1,8 +1,11 @@
 package com.jarvis.pikra
 
 import android.graphics.Typeface
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -16,6 +19,13 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var alwaysOfflineRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
     private lateinit var glassesButtonRow: LinearLayout
+    private lateinit var engineAutoRow: LinearLayout
+    private lateinit var engineVoskRow: LinearLayout
+    private lateinit var geminiKeyInput: EditText
+    private lateinit var geminiKeyStatus: TextView
+    private var geminiStatusMessage: String? = null
+    private var geminiStatusOk: Boolean = false
+    private var geminiTestInFlight: Boolean = false
     private lateinit var versionView: TextView
 
     override val view: View by lazy { build() }
@@ -95,6 +105,69 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         }
         glassesCard.addView(glassesButtonRow)
         content.addView(glassesCard)
+
+        // ---- 음성 인식 (호출어) ----
+        content.addView(ui.sectionLabel("음성 인식 (호출어)"))
+
+        val engineCard = ui.card(padV = 6)
+        engineAutoRow = choiceRow(
+            "자동 (Gemini Live → 오프라인)",
+            "Gemini API 키가 있으면 무료 Gemini Transcribe Live 1로, 키가 없거나 오프라인이면 오프라인 Vosk로 들어요 (기본)"
+        ) { selectEngine(PikraState.WAKE_ENGINE_AUTO) }
+        engineCard.addView(engineAutoRow)
+        engineCard.addView(ui.divider())
+        engineVoskRow = choiceRow(
+            "오프라인(Vosk)만",
+            "인터넷을 쓰지 않고 폰 안의 오프라인 Vosk로만 들어요"
+        ) { selectEngine(PikraState.WAKE_ENGINE_VOSK) }
+        engineCard.addView(engineVoskRow)
+        content.addView(engineCard)
+
+        val geminiCard = ui.card()
+        geminiCard.addView(ui.body("Gemini API 키", 16f).apply {
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        })
+        geminiCard.addView(ui.body("Google AI Studio에서 무료로 발급받은 Gemini API 키를 붙여넣어 주세요. 키는 이 폰 안에만 저장돼요.", 13f).apply {
+            setTextColor(ui.sub)
+            setPadding(0, ui.dp(4), 0, ui.dp(10))
+        })
+        geminiKeyInput = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            transformationMethod = PasswordTransformationMethod.getInstance()
+            setSingleLine(true)
+            textSize = 15f
+            setTextColor(ui.textColor)
+            setHintTextColor(ui.sub)
+            hint = if (PikraState.hasGeminiApiKey(activity)) "저장됨 · 바꾸려면 새 키를 붙여넣으세요" else "Gemini API 키 붙여넣기"
+            background = ui.rounded(ui.surface, 12f, ui.line, 1f)
+            setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12))
+        }
+        geminiCard.addView(geminiKeyInput)
+        val geminiBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = ui.dp(10) }
+        }
+        geminiBtnRow.addView(smallBtn("저장") { saveGeminiKey() })
+        geminiBtnRow.addView(smallBtn("연결 테스트") { testGeminiKey() })
+        geminiBtnRow.addView(smallBtn("지우기") { clearGeminiKey() })
+        geminiCard.addView(geminiBtnRow)
+        geminiKeyStatus = TextView(activity).apply {
+            textSize = 13f
+            setTextColor(ui.sub)
+            setPadding(0, ui.dp(10), 0, 0)
+            setLineSpacing(ui.dp(3).toFloat(), 1f)
+        }
+        geminiCard.addView(geminiKeyStatus)
+        content.addView(geminiCard)
+        content.addView(
+            ui.hint(
+                "키를 넣으면 무료 Gemini Transcribe Live 1로 더 정확하게 들어요(일일 횟수 제한 없음). " +
+                    "무료 티어 오디오는 구글 제품 개선에 쓰일 수 있고, 키는 이 폰에만 저장돼요."
+            )
+        )
 
         // ---- 소리 ----
         content.addView(ui.sectionLabel("소리"))
@@ -217,6 +290,98 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         valueView.setTextColor(if (ok) ui.ok else ui.warn)
     }
 
+    private fun choiceRow(title: String, description: String, onClick: () -> Unit): LinearLayout {
+        val row = ui.listRow(title, description, actionLabel = null, onClick = onClick)
+        val stateView = ui.badge("선택 안 함", false)
+        row.addView(stateView)
+        row.tag = stateView
+        return row
+    }
+
+    private fun smallBtn(label: String, onClick: () -> Unit): TextView =
+        ui.smallButton(label, onClick).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = ui.dp(8)
+            }
+        }
+
+    private fun applyChoiceBadge(badge: TextView, selected: Boolean) {
+        badge.text = if (selected) "선택됨" else "선택 안 함"
+        badge.setTextColor(if (selected) ui.ok else ui.sub)
+        badge.background = ui.rounded(if (selected) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+    }
+
+    private fun selectEngine(mode: String) {
+        PikraState.setWakeEngineMode(activity, mode)
+        activity.toast(
+            if (mode == PikraState.WAKE_ENGINE_VOSK) "호출어 엔진: 오프라인(Vosk)만"
+            else "호출어 엔진: 자동 (Gemini Live → 오프라인)"
+        )
+        PikraService.reapplyPath(activity)
+        refresh()
+    }
+
+    private fun saveGeminiKey() {
+        val key = geminiKeyInput.text.toString().trim()
+        if (key.isEmpty()) {
+            activity.toast("Gemini API 키를 먼저 붙여넣어 주세요")
+            return
+        }
+        if (key.length < 20) {
+            activity.toast("키가 너무 짧아요 — 전체 키를 붙여넣어 주세요")
+            return
+        }
+        PikraState.setGeminiApiKey(activity, key)
+        geminiKeyInput.setText("")
+        geminiStatusMessage = "저장됨 — 자동 설정이면 잠시 뒤 Gemini Live로 들어요"
+        geminiStatusOk = true
+        activity.toast("Gemini API 키를 저장했어요")
+        if (PikraState.getWakeEngineMode(activity) == PikraState.WAKE_ENGINE_AUTO) {
+            PikraService.reapplyPath(activity)
+        }
+        refresh()
+    }
+
+    private fun clearGeminiKey() {
+        if (!PikraState.hasGeminiApiKey(activity)) {
+            activity.toast("저장된 Gemini API 키가 없어요")
+            return
+        }
+        PikraState.clearGeminiApiKey(activity)
+        geminiKeyInput.setText("")
+        geminiStatusMessage = "키를 지웠어요 — 이제 오프라인 Vosk로 들어요"
+        geminiStatusOk = false
+        activity.toast("Gemini API 키를 지웠어요")
+        if (PikraState.getWakeEngineMode(activity) == PikraState.WAKE_ENGINE_AUTO) {
+            PikraService.reapplyPath(activity)
+        }
+        refresh()
+    }
+
+    private fun testGeminiKey() {
+        if (geminiTestInFlight) return
+        val typed = geminiKeyInput.text.toString().trim()
+        val key = if (typed.isNotEmpty()) typed else PikraState.getGeminiApiKey(activity)
+        if (key.isEmpty()) {
+            activity.toast("먼저 Gemini API 키를 입력해 주세요")
+            return
+        }
+        geminiTestInFlight = true
+        geminiStatusMessage = "연결 테스트 중… (Gemini Transcribe Live 1)"
+        geminiStatusOk = false
+        refresh()
+        val sourceNote = if (typed.isNotEmpty()) " (입력란의 키로 테스트 — 저장은 안 했어요)" else ""
+        GeminiLiveWakeClient.testConnection(key) { ok, message ->
+            activity.runOnUiThread {
+                geminiTestInFlight = false
+                geminiStatusMessage = message + sourceNote
+                geminiStatusOk = ok
+                activity.toast(if (ok) "연결 성공 — Gemini Live를 쓸 수 있어요" else "연결 실패: $message")
+                refresh()
+            }
+        }
+    }
+
     private fun toggleRow(title: String, description: String, onClick: () -> Unit): LinearLayout {
         val row = ui.listRow(title, description, actionLabel = null, onClick = onClick)
         val stateView = ui.badge("꺼짐", false)
@@ -257,6 +422,29 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (glassesButton) "켜짐" else "꺼짐"
             it.setTextColor(if (glassesButton) ui.ok else ui.sub)
             it.background = ui.rounded(if (glassesButton) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val engineMode = PikraState.getWakeEngineMode(activity)
+        (engineAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_AUTO) }
+        (engineVoskRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_VOSK) }
+        if (::geminiKeyStatus.isInitialized) {
+            val saved = PikraState.hasGeminiApiKey(activity)
+            geminiKeyInput.hint =
+                if (saved) "저장됨 · 바꾸려면 새 키를 붙여넣으세요" else "Gemini API 키 붙여넣기"
+            val override = geminiStatusMessage
+            when {
+                override != null -> {
+                    geminiKeyStatus.text = override
+                    geminiKeyStatus.setTextColor(if (geminiStatusOk) ui.ok else ui.sub)
+                }
+                saved -> {
+                    geminiKeyStatus.text = "저장됨 — 자동 설정이면 Gemini Live로 들어요"
+                    geminiKeyStatus.setTextColor(ui.ok)
+                }
+                else -> {
+                    geminiKeyStatus.text = "아직 키가 없어요 — 오프라인 Vosk로 들어요"
+                    geminiKeyStatus.setTextColor(ui.sub)
+                }
+            }
         }
         val versionName = try {
             activity.packageManager.getPackageInfo(activity.packageName, 0).versionName

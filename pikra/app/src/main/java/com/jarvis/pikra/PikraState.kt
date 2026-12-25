@@ -192,6 +192,29 @@ object PikraState {
     @Volatile
     var voskUnkCount: Int = 0
 
+    // ---- Gemini Transcribe Live 1 (gemini-transcribe-live-1) 호출어 엔진 진단 상태 ----
+
+    /** 지금 호출어를 듣는 엔진 한 줄 라벨. 예: "Gemini Live 1 (연결됨)" / "Vosk 폴백 (API 키 없음)" / "Vosk 폴백 (오프라인)" / "Vosk 폴백 (오류: …)". */
+    @Volatile
+    var wakeEngineLabel: String = ""
+
+    /** Gemini Live WebSocket이 setupComplete를 받아 연결된 상태인지. */
+    @Volatile
+    var geminiConnected: Boolean = false
+
+    /** 마지막 Gemini 상태 이벤트 한 줄. 예: "12월 26일 03:40:12 · setupComplete · 재연결 0회". 키 값은 절대 넣지 않는다. */
+    @Volatile
+    var geminiLastStatus: String = ""
+
+    // Gemini가 받아 전한 말의 원문은 메모리 매칭에만 쓰고 즉시 버리며, 여기에는 요약만 남깁니다.
+    // (옆 사람 대화까지 전사될 수 있어 기기·기록·진단 어디에도 원문을 저장하지 않습니다.)
+    /** 최근 Gemini 인식 결과 요약. 예: "호출어 감지 — 피크라" / "명령 아님 (7자)" / "안경 명령 감지 — 사진 찍어". */
+    @Volatile
+    var geminiLastResultSummary: String = ""
+
+    @Volatile
+    var geminiLastResultAt: Long = 0L
+
     /** 마지막으로 무시한 Vosk 확정 후보와 사유(예: "\"네\" — 호출어 아님", "\"피크 라\" — conf 0.42 < 0.60 → 미발동"). */
     @Volatile
     var voskLastIgnored: String = ""
@@ -478,5 +501,43 @@ object PikraState {
 
     fun setAlwaysOfflineWakeEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ALWAYS_OFFLINE_WAKE, enabled).apply()
+    }
+
+    // ---- 호출어 인식 엔진 선택 (기본: 자동 = Gemini Live → 오프라인 Vosk 폴백) ----
+    // "auto": Gemini API 키가 있고 온라인이면 Gemini Transcribe Live 1로, 키가 없거나 오프라인·오류면 오프라인 Vosk로 듣는다.
+    // "vosk_only": 오프라인 Vosk만 쓴다(기존 동작 그대로).
+    const val WAKE_ENGINE_AUTO = "auto"
+    const val WAKE_ENGINE_VOSK = "vosk_only"
+    private const val KEY_WAKE_ENGINE = "wake_engine_mode_v1"
+
+    fun getWakeEngineMode(context: Context): String {
+        val value = prefs(context).getString(KEY_WAKE_ENGINE, WAKE_ENGINE_AUTO) ?: WAKE_ENGINE_AUTO
+        return if (value == WAKE_ENGINE_VOSK) WAKE_ENGINE_VOSK else WAKE_ENGINE_AUTO
+    }
+
+    fun setWakeEngineMode(context: Context, mode: String) {
+        val normalized = if (mode == WAKE_ENGINE_VOSK) WAKE_ENGINE_VOSK else WAKE_ENGINE_AUTO
+        prefs(context).edit().putString(KEY_WAKE_ENGINE, normalized).apply()
+    }
+
+    // ---- Gemini API 키 (폰 로컬 비공개 SharedPreferences에만 저장 — 절대 로그·진단에 출력하지 않는다) ----
+    private const val SECRET_PREFS = "pikra_secret"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+
+    private fun secretPrefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(SECRET_PREFS, Context.MODE_PRIVATE)
+
+    /** 저장된 Gemini API 키. 값은 절대 밖으로 출력하지 말고 연결에만 쓴다. */
+    fun getGeminiApiKey(context: Context): String =
+        secretPrefs(context).getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
+
+    fun hasGeminiApiKey(context: Context): Boolean = getGeminiApiKey(context).isNotEmpty()
+
+    fun setGeminiApiKey(context: Context, key: String) {
+        secretPrefs(context).edit().putString(KEY_GEMINI_API_KEY, key.trim()).apply()
+    }
+
+    fun clearGeminiApiKey(context: Context) {
+        secretPrefs(context).edit().remove(KEY_GEMINI_API_KEY).apply()
     }
 }

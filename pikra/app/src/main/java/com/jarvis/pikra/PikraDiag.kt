@@ -98,6 +98,8 @@ object PikraDiag {
         val lines = mutableListOf<String>()
         val kgStatus = PikraState.lastKeyguardStatus
         if (kgStatus.isNotBlank()) lines.add("최근 잠금 상태: $kgStatus")
+        val wakeStatus = PikraState.lastWakeStatus
+        if (wakeStatus.isNotBlank()) lines.add("최근 화면 켜짐 호출: $wakeStatus")
         val release = PikraState.lastCallReleaseNote
         if (release.isNotBlank()) lines.add("통화 전 마이크 반납: $release")
         val buttonAt = GlassesManager.lastButtonAt

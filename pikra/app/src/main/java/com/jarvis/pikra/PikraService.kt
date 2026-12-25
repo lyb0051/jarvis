@@ -1747,7 +1747,7 @@ class PikraService : Service() {
                         it.setWords(true)
                         PikraState.amplifyNote = ""
                         PikraState.voskGrammarState =
-                            "문법 적용 성공(호출어 구 ${VOSK_WAKE_PHRASES.size}개 + 흡수 단어 ${VOSK_WAKE_DISTRACTORS.size}개 + [unk]/<UNK>)"
+                            "문법 적용 성공(호출어 구 ${VOSK_WAKE_PHRASES.size}개 + 음성 명령 구 ${VOSK_CMD_PHRASES.size}개 + 흡수 단어 ${VOSK_WAKE_DISTRACTORS.size}개 + [unk]/<UNK>)"
                     }
                 } catch (e: Exception) {
                     // 모델이 문법 제한을 받지 않으면 자유 인식으로 내려간다
@@ -1891,8 +1891,11 @@ class PikraService : Service() {
                 val inRms = Math.sqrt(sumInSq / read)
                 var outRms = inRms
                 if (screenOffVosk) {
-                    // 조용한 입력일수록 더 키우는 가변 게인(최대 VOSK_AMP_MAX_GAIN=10배) + 소프트 리미터로 클리핑 방지.
-                    val silent = inRms < AMP_MIN_INPUT_RMS
+                    // 조용한 입력일수록 더 키우는 가변 게인(최대 VOSK_AMP_MAX_GAIN=30배) + 소프트 리미터로 클리핑 방지.
+                    // 2026-12-25 실기 로그: 화면 꺼짐 작은 목소리의 입력 RMS가 18~44였는데, 게이트 25가 25 미만 구간을
+                    // 전부 0으로 잘라 말이 토막나고("셋 둘 둘"·"셋 셋" 오인식) 증폭 10배로는 출력이 180~440에 그쳤다.
+                    // → 묵음 게이트를 VOSK_AMP_MIN_INPUT_RMS(4)로 낮춰 거의 무음만 0으로 보내고, 최대 게인을 30배로 올린다.
+                    val silent = inRms < VOSK_AMP_MIN_INPUT_RMS
                     val desired = if (silent) 1.0 else (AMP_TARGET_RMS / inRms).coerceIn(1.0, VOSK_AMP_MAX_GAIN)
                     gain += (desired - gain) *
                         (if (desired > gain) AMP_ATTACK_COEF else AMP_RELEASE_COEF)
@@ -1937,17 +1940,27 @@ class PikraService : Service() {
                 val json = if (finished) recognition.result else recognition.partialResult
                 val text = heardText(json, finished)
                 if (screenOffVosk) {
-                    // 오프라인 Vosk는 호출어만 판정한다. 2026-12-24 실기 오탐('피크리'로 주변 소음이 무한 강제 디코딩)
+                    // 오프라인 Vosk는 호출어와 안경 음성 명령(사진·동영상)만 판정한다. 2026-12-24 실기 오탐('피크리'로 주변 소음이 무한 강제 디코딩)
                     // 재발을 막기 위해 아래 조건을 모두 만족하는 최종 확정 결과만 인정한다:
                     //  · 최종 확정 결과(finished)만 인정 — 부분 결과(partial)로는 절대 열지 않는다.
-                    //  · [unk]/<UNK> 토큰이 섞이면 호출어가 아니다.
-                    //  · 공백 제거 문구가 정확히 허용 호출어(피크라·피클아·피클라·비켜라)일 때만(VOSK_WAKE_REGEX).
+                    //  · [unk]/<UNK> 토큰이 섞이면 호출어도 명령도 아니다.
+                    //  · 공백 제거 문구가 허용 호출어(피크라·피클아·피클라·비켜라) 1~2회 반복일 때만(VOSK_WAKE_REGEX),
+                    //    또는 공백을 뺀 전체 문장이 허용 음성 명령 구와 정확히 일치할 때만(VOSK_*_CMD_REGEX — 부분 일치 금지).
                     //    '피크리'·'피클'·'비크리' 같은 사전 단어나 흡수 단어는 절대 handleHeard로 보내지 않는다.
+                    //    명령은 handleHeard → matchGlassesVoiceCommand가 기존 쿨다운·대기·통화 중 가드를 거쳐 처리한다.
                     //  · 단어 평균 신뢰도(conf)가 VOSK_WAKE_MIN_CONF(0.60) 이상이어야 하고, conf 정보가 없으면 열지 않는다.
-                    //  · 최근(VOSK_WAKE_SPEECH_WINDOW_MS)에 말소리 크기(VOSK_WAKE_MIN_SPEECH_RMS=45) 이상의 입력이 있었어야 한다.
+                    //  · 최근(VOSK_WAKE_SPEECH_WINDOW_MS)에 말소리 크기(VOSK_WAKE_MIN_SPEECH_RMS=15) 이상의 입력이 있었어야 한다.
                     if (text.isNotEmpty()) {
                         PikraState.lastHeardText = text
                         PikraState.lastHeardAt = nowMs
+                        if (!finished && !isVoskUnknownText(text) &&
+                            VOSK_WAKE_REGEX.matches(text.replace(WHITESPACE_REGEX, ""))
+                        ) {
+                            // 부분 결과가 호출어처럼 보여도 발동하지 않는다(오탐 예방). 진단에만 남긴다.
+                            PikraState.voskLastIgnored =
+                                "\"$text\" — 부분 결과(최종 확정 아님) → 미발동"
+                            PikraState.voskLastIgnoredAt = nowMs
+                        }
                         if (isVoskUnknownText(text)) {
                             unkCount++
                             PikraState.voskUnkCount = unkCount
@@ -1960,30 +1973,33 @@ class PikraService : Service() {
                             PikraState.voskLastCandidateAt = nowMs
                             if (finished) {
                                 val compact = text.replace(WHITESPACE_REGEX, "")
-                                if (!VOSK_WAKE_REGEX.matches(compact)) {
-                                    // 흡수용 일상 단어·기타 — 호출어 아님. handleHeard로 보내지 않는다.
+                                val isWake = VOSK_WAKE_REGEX.matches(compact)
+                                val isVoiceCmd = !isWake && isVoskVoiceCommand(compact)
+                                if (!isWake && !isVoiceCmd) {
+                                    // 흡수용 일상 단어·기타 — 호출어도 명령도 아니다. handleHeard로 보내지 않는다.
                                     PikraState.voskLastIgnored = "\"$text\" — 호출어 아님"
                                     PikraState.voskLastIgnoredAt = nowMs
                                 } else {
                                     val conf = voskResultConfidence(json)
                                     val speechRecent = nowMs - lastSpeechLikeAt <= VOSK_WAKE_SPEECH_WINDOW_MS
+                                    val kindLabel = if (isWake) "호출어" else "음성 명령"
                                     when {
                                         conf < 0.0 -> {
                                             PikraState.voskLastIgnored =
-                                                "\"$text\" — 신뢰도(conf) 없음(모델이 conf를 안 보냄) → 미발동"
+                                                "\"$text\" — $kindLabel 후보, 신뢰도(conf) 없음(모델이 conf를 안 보냄) → 미발동"
                                             PikraState.voskLastIgnoredAt = nowMs
                                         }
                                         conf < VOSK_WAKE_MIN_CONF -> {
                                             PikraState.voskLastIgnored = String.format(
                                                 Locale.US,
-                                                "\"%s\" — conf %.2f < %.2f → 미발동",
+                                                "\"%s\" — $kindLabel 후보, conf %.2f < %.2f → 미발동",
                                                 text, conf, VOSK_WAKE_MIN_CONF
                                             )
                                             PikraState.voskLastIgnoredAt = nowMs
                                         }
                                         !speechRecent -> {
                                             PikraState.voskLastIgnored =
-                                                "\"$text\" — 최근 말소리 크기 부족(입력 RMS < ${VOSK_WAKE_MIN_SPEECH_RMS.toInt()}) → 미발동"
+                                                "\"$text\" — $kindLabel 후보, 최근 말소리 크기 부족(입력 RMS < ${VOSK_WAKE_MIN_SPEECH_RMS.toInt()}) → 미발동"
                                             PikraState.voskLastIgnoredAt = nowMs
                                         }
                                         else -> {
@@ -2383,26 +2399,59 @@ class PikraService : Service() {
          * Vosk 호출어 문법 — model-ko/graph/Gr.fst 사전에 실제로 존재하는(exact>0) 토큰만으로 구성한다.
          *  · 2026-12-24 실기 오탐: 6d7f698 문법에서 사전에 있던 '피크리' 하나로 주변 소음이 전부 그 단어로 강제 디코딩되어
          *    가짜 통화가 반복 발사됐다. '피크리'·'비크리'·'피클'·'피크'·'비켜'·'자비스' 같은 사전 단어는 문법에 넣지 않는다.
-         *  · 호출어 구(2~3음절, 단독 토큰 금지): "피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라"
-         *    → 공백 제거 후 각각 피크라·피클아·피클라·비켜라 (VOSK_WAKE_REGEX가 이 네 문구만 정확히 인정)
+         *  · 호출어 구: "피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라" + 12-25 추가 "피 클라", "비 켜 라", "피 클 라"
+         *    → 공백 제거 후 각각 피크라·피클아·피클라·비켜라 (VOSK_WAKE_REGEX가 이 네 문구의 1~2회 반복만 인정)
          *  · 흡수용 일상 단어(distractor/sink): 주변 소음·대화가 호출어 구로 쏠리지 않게 빠져나갈 곳. 모두 Gr.fst exact>0 확인.
          *    흡수 단어는 VOSK_WAKE_REGEX에 걸리지 않으므로 절대 handleHeard로 보내지 않는다.
          *  · [unk]: Vosk 문법 표준 표기(한국어 모델 사전에는 없어 경고 후 무시).
          *    <UNK>: 이 모델 Gr.fst에 실제로 있는 미확인(unknown) 토큰. 둘 다 결과에 나오면 호출어로 보지 않는다.
          */
-        private val VOSK_WAKE_PHRASES = listOf("피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라")
-        private val VOSK_WAKE_DISTRACTORS = listOf(
-            "네", "아니", "응", "어", "아", "그", "뭐", "지금", "오늘", "그래", "알았어", "잠깐",
-            "여보세요", "안녕", "종료", "전화", "여기", "저기", "그거", "이거", "하나", "둘", "셋",
-            "괜찮아", "고마워", "맞아"
+        private val VOSK_WAKE_PHRASES = listOf(
+            "피크 라", "피 크라", "피 크 라", "피클 아", "피클 라", "비켜 라",
+            // 2026-12-25 추가(모두 Gr.fst exact>0 토큰 조합, 공백 제거하면 기존 4개 허용 문구 그대로):
+            // 빠르게 붙여 말할 때 '클라/켜/클'로 들리는 변형을 문법이 직접 받게 한다.
+            "피 클라", "비 켜 라", "피 클 라"
         )
+        private val VOSK_WAKE_DISTRACTORS = listOf(
+            // 2026-12-25: '하나·둘·셋' 숫자 세기 단어와 단음절(네·응·어·아·그·뭐)을 뺐다.
+            // 실기 로그에서 약한 '피크라'가 "셋 셋"·"셋 둘 둘"로 흡수된 뒤로, 짧은 토큰이 문법에서
+            // 호출어 음절을 가로채는 것으로 보여 2음절 이상 일상 단어만 흡수처로 둔다(모두 Gr.fst exact>0 확인).
+            "아니", "지금", "오늘", "그래", "알았어", "잠깐", "여보세요", "안녕", "종료", "전화",
+            "여기", "저기", "그거", "이거", "괜찮아", "고마워", "맞아", "진짜", "정말", "좋아요",
+            "그래요", "미안해", "감사합니다"
+        )
+        private val VOSK_CMD_PHOTO = listOf(
+            "사진 찍어", "사진 찍자", "사진 촬영", "사진을 찍어",
+            "사진 찍어 줘", "사진을 찍어 줘", "사진 좀 찍어", "사진 좀 찍어 줘", "사진 찍어 주세요"
+        )
+        private val VOSK_CMD_VIDEO_START = listOf(
+            "동영상 찍어", "동영상 찍자", "동영상 시작", "동영상 시작해", "동영상 해", "동영상 해줘",
+            "동영상 찍어 줘", "동영상 녹화 시작", "동영상 녹화 시작해",
+            "영상 찍어", "영상 찍자", "영상 시작", "영상 시작해", "영상 해", "영상 해줘",
+            "영상 찍어 줘", "영상을 찍어",
+            "비디오 찍어", "비디오 시작", "비디오 시작해",
+            "녹화 시작", "녹화 시작해", "녹화 찍어", "녹화 해", "녹화 해줘",
+            "촬영 시작", "촬영 시작해"
+        )
+        private val VOSK_CMD_VIDEO_STOP = listOf(
+            "녹화 그만", "녹화 그만해", "녹화 정지", "녹화 스톱", "녹화 멈춰", "녹화 꺼", "녹화 끝", "녹화 종료",
+            "영상 그만", "영상 그만해", "영상 정지", "영상 스톱", "영상 멈춰", "영상 꺼", "영상 끝", "영상 종료",
+            "동영상 그만", "동영상 그만해", "동영상 정지", "동영상 스톱", "동영상 멈춰", "동영상 꺼", "동영상 끝", "동영상 종료",
+            "비디오 그만", "비디오 정지", "비디오 멈춰", "비디오 꺼", "비디오 끝", "비디오 종료",
+            "촬영 그만", "촬영 그만해", "촬영 정지", "촬영 멈춰", "촬영 꺼", "촬영 끝", "촬영 종료",
+            "그만 녹화", "그만 영상", "그만 동영상", "정지 녹화", "정지 영상", "정지 동영상",
+            "멈춰 녹화", "멈춰 영상", "멈춰 동영상", "영상을 그만", "영상을 그만해"
+        )
+        /** 오프라인 Vosk 문법에 넣는 안경 음성 명령 구(사진·동영상 시작·정지). 모두 Gr.fst exact>0 토큰 조합. */
+        private val VOSK_CMD_PHRASES = VOSK_CMD_PHOTO + VOSK_CMD_VIDEO_START + VOSK_CMD_VIDEO_STOP
         val VOSK_WAKE_GRAMMAR: String =
-            (VOSK_WAKE_PHRASES + VOSK_WAKE_DISTRACTORS + listOf("[unk]", "<UNK>"))
+            (VOSK_WAKE_PHRASES + VOSK_CMD_PHRASES + VOSK_WAKE_DISTRACTORS + listOf("[unk]", "<UNK>"))
                 .joinToString(prefix = "[", postfix = "]", separator = ", ") { "\"$it\"" }
 
-        /** 오프라인 Vosk 판정 수치(2026-12-24 실기 오탐 반영 — 보수적으로). */
-        const val VOSK_AMP_MAX_GAIN = 10.0
-        const val VOSK_WAKE_MIN_SPEECH_RMS = 45.0
+        /** 2026-12-25 실기(화면 꺼짐 작은 목소리 입력 RMS 18~44) 반영: 최대 게인 10→30배, 묵음 게이트 25→4, 말소리 기준 45→15. */
+        const val VOSK_AMP_MAX_GAIN = 30.0
+        const val VOSK_AMP_MIN_INPUT_RMS = 4.0
+        const val VOSK_WAKE_MIN_SPEECH_RMS = 15.0
         const val VOSK_WAKE_SPEECH_WINDOW_MS = 2_000L
         const val VOSK_WAKE_MIN_CONF = 0.60
         const val SCREEN_OFF_VOSK_FAIL_BACKOFF_MS = 60_000L
@@ -2537,8 +2586,30 @@ class PikraService : Service() {
         /**
          * 오프라인 Vosk에서 호출어로 인정하는 문구(공백 제거 후 정확히 일치해야 함).
          * '피크리'·'피클'·'비크리'·'피크' 같은 사전 단어·2음절 단독·흡수 단어는 절대 통과하지 않는다.
+         * 2026-12-25: 응답이 없어 "피크라"를 두 번 이어 부르면 한 최종 결과가 "피클 라 피크 라"처럼
+         * 합쳐져 나와 정확 일치가 거부되던 문제를 막기 위해 같은 허용 문구 1~2회 반복까지만 인정한다.
          */
-        private val VOSK_WAKE_REGEX = Regex("^(?:피크라|피클아|피클라|비켜라)$")
+        private val VOSK_WAKE_REGEX = Regex("^(?:(?:피크라|피클아|피클라|비켜라)){1,2}$")
+
+        /**
+         * 오프라인 Vosk 결과를 안경 음성 명령으로 볼 때는 공백을 뺀 **전체 문장**이 정확히 명령 구일 때만 인정한다.
+         * (2026-12-25 시뮬레이션: 배경 말소리가 "오늘 라 녹화 정말 종료 끝 동영상 종료"처럼 여러 토큰이 섞인
+         *  결과를 내면 기존 containsMatchIn은 '동영상 종료' 부분만 보고 오발동했다. 앵커드 매치로 막는다.)
+         */
+        private val VOSK_PHOTO_CMD_REGEX = Regex(
+            "^(?:사진|사진을|사진좀)(?:찍어|찍어줘|찍어줘요|촬영|찍자)(?:줘|주세요|좀|봐|봐요)?$"
+        )
+        private val VOSK_VIDEO_START_CMD_REGEX = Regex(
+            "^(?:동영상|영상|영상을|비디오|녹화|촬영)(?:녹화)?(?:찍어|찍어줘|찍어줘요|찍자|시작|시작해|해|해줘|남겨|돌려)(?:줘|주세요)?$"
+        )
+        private val VOSK_VIDEO_STOP_CMD_REGEX = Regex(
+            "^(?:(?:녹화|영상|동영상|비디오|촬영)(?:을)?(?:그만|그만해|정지|스톱|멈춰|꺼|끝|종료)|(?:그만|그만해|정지|스톱|멈춰)(?:녹화|영상|동영상))$"
+        )
+        private fun isVoskVoiceCommand(compact: String): Boolean =
+            VOSK_PHOTO_CMD_REGEX.matches(compact) ||
+                VOSK_VIDEO_START_CMD_REGEX.matches(compact) ||
+                VOSK_VIDEO_STOP_CMD_REGEX.matches(compact) ||
+                (compact in STOP_ONLY_WORDS && GlassesManager.videoActive)
 
         fun start(context: Context) {
             val intent = Intent(context, PikraService::class.java).apply { action = ACTION_START }

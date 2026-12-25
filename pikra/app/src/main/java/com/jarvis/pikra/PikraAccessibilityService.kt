@@ -1,9 +1,12 @@
 package com.jarvis.pikra
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.Notification
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +40,12 @@ class PikraAccessibilityService : AccessibilityService() {
     private var endCallPolling = false
     private val endCallCandidates = LinkedHashSet<String>()
 
+    /** 이번 끊기 창에서 찾은 종료 버튼 라벨(찾았는데 클릭이 계속 실패한 경우를 '못 찾음'과 구분해 기록). */
+    private var endCallFoundLabel: String? = null
+
+    /** 마지막으로 좌표 탭(dispatchGesture)을 보낸 시각 — 너무 자주 보내지 않게 간격을 둔다. */
+    private var endCallLastGestureAt = 0L
+
     private val endCallRunnable = object : Runnable {
         override fun run() {
             if (!PikraState.isEndCallOpen()) {
@@ -44,10 +53,24 @@ class PikraAccessibilityService : AccessibilityService() {
                 return
             }
             if (!PikraState.isEndCallPending()) {
-                // 요청 후 3초 창 안에서 못 찾았다 — 진단 로그에 '못 찾음'과 후보 라벨을 남긴다.
+                // 요청 후 창 안에서 못 끝냈다 — '버튼을 찾았지만 클릭 실패'와 '못 찾음'을 구분해 남긴다.
                 endCallPolling = false
-                PikraState.finishEndCall("통화 종료 버튼 못 찾음", null, endCallCandidates.joinToString(" | "))
+                val found = endCallFoundLabel
+                if (found != null) {
+                    PikraState.finishEndCall(
+                        "통화 종료 버튼 클릭 실패",
+                        found,
+                        endCallCandidates.joinToString(" | ")
+                    )
+                } else {
+                    PikraState.finishEndCall(
+                        "통화 종료 버튼 못 찾음",
+                        null,
+                        endCallCandidates.joinToString(" | ")
+                    )
+                }
                 endCallCandidates.clear()
+                endCallFoundLabel = null
                 return
             }
             scanEndCallOnce()
@@ -91,6 +114,7 @@ class PikraAccessibilityService : AccessibilityService() {
         polling = false
         endCallPolling = false
         endCallCandidates.clear()
+        endCallFoundLabel = null
         super.onDestroy()
     }
 
@@ -313,7 +337,9 @@ class PikraAccessibilityService : AccessibilityService() {
 
     /**
      * 통화 중일 때만 호출된다. 피클 화면 트리에서 '통화 종료' 버튼을 찾아 한 번 누른다.
-     *  · 클릭 성공/실패를 진단 기록으로 남기고 끝내고, 아직 못 찾았으면 폴링이 창 끝까지 이어서 다시 본다.
+     *  · ACTION_CLICK이 한 번에 안 되면(노드 비활성·화면 전환 순간 등) 같은 창 안에서 계속 다시 시도한다.
+     *    실패할 때마다 즉시 포기하지 않고 창(5초)이 끝날 때까지 폴링한다.
+     *  · 클릭 성공 시에만 성공 기록과 종료음을 울리고, 창이 끝나면 찾은 라벨을 남겨 '클릭 실패'를 기록한다.
      */
     private fun scanEndCallOnce() {
         if (!PikraState.isEndCallPending()) return
@@ -325,28 +351,106 @@ class PikraAccessibilityService : AccessibilityService() {
             }
             if (!PikraState.isEndCallAllowedPackage(pkg)) continue
             val hit = findEndCallButton(root, endCallCandidates) ?: continue
-            val clicked = try {
-                hit.second.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } catch (_: Exception) {
-                false
-            }
-            if (clicked) {
-                PikraState.finishEndCall("통화 종료 버튼 클릭 성공", hit.first, null, success = true)
+            endCallFoundLabel = hit.first
+            val method = tryClickEndCallButton(hit.second)
+            if (method != null) {
+                val result = if (method == "좌표 탭") "통화 종료 버튼 좌표 탭 성공" else "통화 종료 버튼 클릭 성공"
+                PikraState.finishEndCall(result, hit.first, null, success = true)
                 // 통화 끊기 클릭 성공 — 종료음을 바로 울려 달라고 서비스에 알린다.
                 // (뒤따라 오는 통화 종료 감지와 겹쳐도 PikraService의 중복 재생 가드가 한 번만 울리게 한다.)
                 PikraState.requestEndTone("안경 버튼 끊기")
-            } else {
-                PikraState.finishEndCall(
-                    "통화 종료 버튼 클릭 실패",
-                    hit.first,
-                    endCallCandidates.joinToString(" | ")
-                )
+                endCallCandidates.clear()
+                endCallFoundLabel = null
+                endCallPolling = false
+                handler.removeCallbacks(endCallRunnable)
             }
-            endCallCandidates.clear()
-            endCallPolling = false
-            handler.removeCallbacks(endCallRunnable)
+            // 실패하면 endCallRunnable 폴링이 창이 끝날 때까지 다시 시도한다.
             return
         }
+    }
+
+    /**
+     * 종료 버튼 라벨 노드를 실제로 누른다. 성공하면 사용한 방법("클릭" 또는 "좌표 탭")을 돌려준다.
+     *  1) 라벨 노드 자신 + 위로 최대 END_CALL_CLICK_MAX_UP(12) 깊이까지 조상을 새로고침하며 ACTION_CLICK 시도
+     *     — 기존 findClickable은 isClickable && isEnabled인 조상이 5단계 안에 없으면 라벨 노드를 그대로 돌려줘
+     *       performAction이 항상 false였다('통화 종료 버튼 클릭 실패 (종료)').
+     *  2) 라벨 아래 자식 중 클릭 가능한 노드 시도(아이콘 버튼 등)
+     *  3) 마지막으로 좌표 탭(dispatchGesture) — 화면 전환 순간에 노드 클릭이 막혀도 실제 버튼 좌표를 누른다.
+     */
+    private fun tryClickEndCallButton(node: AccessibilityNodeInfo): String? {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        var clickableAncestor: AccessibilityNodeInfo? = null
+        while (current != null && depth <= END_CALL_CLICK_MAX_UP) {
+            val cur = current
+            try {
+                cur.refresh()
+            } catch (_: Exception) {
+            }
+            if (clickableAncestor == null && cur.isClickable && cur.isVisibleToUser) {
+                clickableAncestor = cur
+            }
+            try {
+                if (cur.isEnabled && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "클릭"
+            } catch (_: Exception) {
+            }
+            current = try {
+                cur.parent
+            } catch (_: Exception) {
+                null
+            }
+            depth++
+        }
+        // 2) 라벨 아래 따로 클릭 가능한 자식이 있으면 시도한다.
+        try {
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { q.add(it) }
+            }
+            var visited = 0
+            while (q.isNotEmpty() && visited < 30) {
+                val n = q.removeFirst()
+                visited++
+                try {
+                    n.refresh()
+                    if (n.isClickable && n.isEnabled && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return "클릭"
+                    }
+                } catch (_: Exception) {
+                }
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { q.add(it) }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        // 3) 좌표 탭 — 너무 자주 보내지 않도록 간격을 둔다.
+        val now = System.currentTimeMillis()
+        if (now - endCallLastGestureAt >= END_CALL_GESTURE_INTERVAL_MS) {
+            val target = clickableAncestor ?: node
+            val rect = Rect()
+            try {
+                target.getBoundsInScreen(rect)
+            } catch (_: Exception) {
+                rect.setEmpty()
+            }
+            if (rect.width() > 0 && rect.height() > 0) {
+                try {
+                    val path = Path().apply {
+                        moveTo(rect.exactCenterX(), rect.exactCenterY())
+                    }
+                    val gesture = GestureDescription.Builder()
+                        .addStroke(GestureDescription.StrokeDescription(path, 0L, END_CALL_TAP_MS))
+                        .build()
+                    if (dispatchGesture(gesture, null, null)) {
+                        endCallLastGestureAt = now
+                        return "좌표 탭"
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -440,6 +544,11 @@ class PikraAccessibilityService : AccessibilityService() {
         const val POLL_INTERVAL_MS = 150L
         private const val MAX_NODES = 400
         private const val MAX_DEPTH = 30
+
+        /** 통화 끊기 버튼 클릭 보강 수치 — 조상 12단계까지 ACTION_CLICK 시도, 좌표 탭은 420ms 간격. */
+        private const val END_CALL_CLICK_MAX_UP = 12
+        private const val END_CALL_GESTURE_INTERVAL_MS = 420L
+        private const val END_CALL_TAP_MS = 60L
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val EXACT_BUTTON_LABELS = setOf(
             "통화시작", "통화시작하기", "통화연결", "전화걸기", "통화걸기"
@@ -498,12 +607,28 @@ class PikraAccessibilityService : AccessibilityService() {
             svc.handler.post {
                 if (!PikraState.isEndCallOpen()) return@post
                 svc.endCallCandidates.clear()
+                svc.endCallFoundLabel = null
+                svc.endCallLastGestureAt = 0L
                 svc.scanEndCallOnce()
                 if (PikraState.isEndCallPending()) {
                     svc.ensureEndCallPolling()
                 } else if (PikraState.isEndCallOpen()) {
-                    PikraState.finishEndCall("통화 종료 버튼 못 찾음", null, svc.endCallCandidates.joinToString(" | "))
+                    val found = svc.endCallFoundLabel
+                    if (found != null) {
+                        PikraState.finishEndCall(
+                            "통화 종료 버튼 클릭 실패",
+                            found,
+                            svc.endCallCandidates.joinToString(" | ")
+                        )
+                    } else {
+                        PikraState.finishEndCall(
+                            "통화 종료 버튼 못 찾음",
+                            null,
+                            svc.endCallCandidates.joinToString(" | ")
+                        )
+                    }
                     svc.endCallCandidates.clear()
+                    svc.endCallFoundLabel = null
                 }
             }
             return true

@@ -54,6 +54,79 @@ class PikraWakeActivity : Activity() {
     private var autoDismissTarget: String = ""
     private var keyguardDiagPrefix: String = ""
 
+    // ---- 화면 켜짐 보강(2026-12-25 실기: 소리는 들리고 통화는 붙었지만 화면이 꺼진 채 남던 문제) ----
+    /** 화면 꺼짐 호출 시 화면을 직접 깨우는 웨이크록(ACQUIRE_CAUSES_WAKEUP). */
+    private var wakeLock: PowerManager.WakeLock? = null
+    /** launch()가 넘긴 호출 직전 화면·잠금·권한 상태 한 줄(진단용). */
+    private var wakeInfo: String = ""
+    private var wakeStartedAt = 0L
+    private var screenCheckDone = false
+    private var screenRetryCount = 0
+    private var autoDismissWaitStartAt = 0L
+
+    /** setTurnScreenOn이 안 먹힌 기기에서도 화면이 켜졌는지 직접 확인하고 다시 시도한다. */
+    private fun scheduleScreenCheck(delayMs: Long) {
+        handler.postDelayed({
+            if (isFinishing || screenCheckDone) return@postDelayed
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isInteractive == true) {
+                recordScreenOn()
+                return@postDelayed
+            }
+            if (screenRetryCount < SCREEN_RETRY_MAX) {
+                screenRetryCount++
+                // turnScreenOn·창 플래그를 다시 적용하고 웨이크록을 다시 잡아 본다.
+                showOverLockScreen()
+                acquireWakeLock()
+                scheduleScreenCheck(SCREEN_RETRY_INTERVAL_MS)
+            } else {
+                recordScreenOff()
+            }
+        }, delayMs)
+    }
+
+    private fun recordScreenOn() {
+        if (screenCheckDone) return
+        screenCheckDone = true
+        val elapsed = System.currentTimeMillis() - wakeStartedAt
+        val retry = if (screenRetryCount > 0) "·재시도 ${screenRetryCount}회" else ""
+        PikraState.lastWakeStatus =
+            "${formatTime(wakeStartedAt)} · 화면 켜짐 호출: $wakeInfo → 화면 켜짐(${elapsed}ms, 웨이크록=사용$retry)"
+        PikraNotify.cancelWakeFullScreenIntent(this)
+    }
+
+    private fun recordScreenOff() {
+        if (screenCheckDone) return
+        screenCheckDone = true
+        PikraState.lastWakeStatus =
+            "${formatTime(wakeStartedAt)} · 화면 켜짐 호출: $wakeInfo → 화면 꺼짐 유지(재시도 ${screenRetryCount}회)"
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            var wl = wakeLock
+            if (wl == null) {
+                @Suppress("DEPRECATION")
+                val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE
+                wl = pm.newWakeLock(flags, "pikra:wake")
+                wl.setReferenceCounted(false)
+                wakeLock = wl
+            }
+            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
     private val autoDismissTimeout = Runnable {
         if (isFinishing) return@Runnable
         if (!launchedPickle && autoDismissTarget.isNotBlank()) {
@@ -84,25 +157,39 @@ class PikraWakeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        wakeStartedAt = System.currentTimeMillis()
+        wakeInfo = intent.getStringExtra(EXTRA_WAKE_INFO)?.takeIf { it.isNotBlank() } ?: "정보 없음"
         applyEdgeToEdge()
         showOverLockScreen()
+        // setTurnScreenOn/FLAG_TURN_SCREEN_ON이 삼성 기기에서 안 먹히는 경우를 대비해
+        // FULL/SCREEN_BRIGHT + ACQUIRE_CAUSES_WAKEUP 웨이크록으로 화면을 직접 깨운다.
+        acquireWakeLock()
+        scheduleScreenCheck(SCREEN_CHECK_FIRST_MS)
         handleWake(fromNewIntent = false)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!screenCheckDone) {
+            showOverLockScreen()
+            acquireWakeLock()
+        }
         // 풀스크린 알림과 직접 시작이 겹쳐 두 번 들어와도 같은 호출은 한 번만 연다.
         handleWake(fromNewIntent = true)
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        releaseWakeLock()
         super.onDestroy()
     }
 
     private fun handleWake(fromNewIntent: Boolean) {
-        PikraNotify.cancelWakeFullScreenIntent(this)
+        // 화면이 이미 켜져 있을 때만 풀스크린 알림을 바로 취소한다. 화면이 꺼져 있으면
+        // 시스템이 풀스크린 인텐트로 화면을 켜 줄 수 있게 알림을 남겨 둔다(recordScreenOn에서 취소).
+        val pmBefore = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pmBefore?.isInteractive == true) PikraNotify.cancelWakeFullScreenIntent(this)
         val targetPackage = intent.getStringExtra(EXTRA_TARGET_PACKAGE)?.takeIf { it.isNotBlank() }
             ?: PikraState.lastLaunchPkg(this).takeIf { it.isNotBlank() }
         if (targetPackage == null) {
@@ -162,9 +249,10 @@ class PikraWakeActivity : Activity() {
             if (uiBuilt) statusView.text = "잠금 화면을 넘기는 중…"
             // 화면이 꺼져 있었다면 setTurnScreenOn이 반영되고 포커스를 잡을 틈을 조금 준다.
             val delayMs = if (screenOn) 50L else 150L
-            val autoDismiss = Runnable { startAutoDismiss(targetPackage, km) }
-            pendingAutoDismiss = autoDismiss
-            handler.postDelayed(autoDismiss, delayMs)
+            // 화면이 실제로 켜질 때까지 잠금 해제 요청을 잠깐 미룬다(꺼진 화면에서 성공만 처리되는 것 방지).
+            autoDismissWaitStartAt = System.currentTimeMillis()
+            pendingAutoDismiss = autoDismissStarter
+            handler.postDelayed(autoDismissStarter, delayMs)
         } else {
             // 보안 잠금(PIN/지문)이 진짜 걸려 있으면 자동으로 PIN 입력창을 띄우지 않는다(카드+버튼 유지).
             // 잠금이 없으면 기존과 같이 바로 피클 통화를 연다.
@@ -179,34 +267,50 @@ class PikraWakeActivity : Activity() {
 
     /**
      * 스와이프 잠금 화면(보안 잠금은 이미 해제됨)을 자동으로 넘긴다.
+     * - 화면이 아직 꺼져 있으면 조금 기다렸다가(최대 AUTO_DISMISS_SCREEN_WAIT_MS) 다시 시도한다.
      * - onDismissSucceeded: 즉시 피클 통화를 연다. finish()는 pollRunnable이 클릭 성공/타임아웃을 보고 정리한다.
      * - onDismissError / onDismissCancelled: 기존처럼 피클 통화 열기로 폴백하고 카드(버튼)를 유지한다.
      * - 1.8초 안에 콜백이 오지 않으면 타임아웃으로 한 번만 폴백한다.
      */
-    private fun startAutoDismiss(targetPackage: String, km: KeyguardManager) {
-        if (isFinishing) return
-        autoDismissTarget = targetPackage
-        handler.postDelayed(autoDismissTimeout, AUTO_DISMISS_TIMEOUT_MS)
-        try {
-            km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() {
-                    handler.removeCallbacks(autoDismissTimeout)
-                    if (isFinishing) return
-                    setKeyguardDiag("성공")
-                    if (uiBuilt) statusView.text = "잠금 화면을 넘겼어요 — 피클 여는 중…"
-                    launchPickleCall(targetPackage)
-                }
+    private val autoDismissStarter = object : Runnable {
+        override fun run() {
+            if (isFinishing) return
+            val targetPackage = autoDismissTarget
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isInteractive == false &&
+                System.currentTimeMillis() - autoDismissWaitStartAt < AUTO_DISMISS_SCREEN_WAIT_MS
+            ) {
+                // 화면이 아직 안 켜졌으면 플래그·웨이크록을 다시 적용하고 조금 뒤 다시 시도한다.
+                showOverLockScreen()
+                acquireWakeLock()
+                handler.postDelayed(this, AUTO_DISMISS_SCREEN_POLL_MS)
+                return
+            }
+            handler.postDelayed(autoDismissTimeout, AUTO_DISMISS_TIMEOUT_MS)
+            try {
+                km.requestDismissKeyguard(this@PikraWakeActivity, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        pendingAutoDismiss?.let { handler.removeCallbacks(it) }
+                        handler.removeCallbacks(autoDismissTimeout)
+                        if (isFinishing) return
+                        setKeyguardDiag("성공")
+                        if (uiBuilt) statusView.text = "잠금 화면을 넘겼어요 — 피클 여는 중…"
+                        launchPickleCall(targetPackage)
+                    }
 
-                override fun onDismissError() = onAutoDismissFailed("오류")
+                    override fun onDismissError() = onAutoDismissFailed("오류")
 
-                override fun onDismissCancelled() = onAutoDismissFailed("취소")
-            })
-        } catch (_: Exception) {
-            onAutoDismissFailed("오류")
+                    override fun onDismissCancelled() = onAutoDismissFailed("취소")
+                })
+            } catch (_: Exception) {
+                onAutoDismissFailed("오류")
+            }
         }
     }
 
     private fun onAutoDismissFailed(result: String) {
+        pendingAutoDismiss?.let { handler.removeCallbacks(it) }
         handler.removeCallbacks(autoDismissTimeout)
         if (isFinishing) return
         setKeyguardDiag(result)
@@ -370,9 +474,18 @@ class PikraWakeActivity : Activity() {
 
     companion object {
         const val EXTRA_TARGET_PACKAGE = "target_package"
+        const val EXTRA_WAKE_INFO = "wake_info"
         private const val POLL_INTERVAL_MS = 300L
         private const val WAKE_ACTIVITY_MAX_MS = 15_000L
         private const val AUTO_DISMISS_TIMEOUT_MS = 1_800L
+
+        /** 화면 켜짐 확인·재시도 수치. */
+        private const val SCREEN_CHECK_FIRST_MS = 120L
+        private const val SCREEN_RETRY_INTERVAL_MS = 350L
+        private const val SCREEN_RETRY_MAX = 4
+        private const val WAKE_LOCK_TIMEOUT_MS = 12_000L
+        private const val AUTO_DISMISS_SCREEN_WAIT_MS = 1_200L
+        private const val AUTO_DISMISS_SCREEN_POLL_MS = 120L
 
         /**
          * 호출어를 들었을 때 잠금 화면·화면 꺼짐 여부에 따라 화면을 켜고 통화를 여는 진입점.
@@ -388,8 +501,25 @@ class PikraWakeActivity : Activity() {
                 )
                 putExtra(EXTRA_TARGET_PACKAGE, targetPackage)
             }
-            val locked = isScreenOffOrLocked(context)
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val screenOff = pm?.isInteractive == false
+            val keyguardLocked = km?.isKeyguardLocked ?: false
+            val deviceLocked = km?.isDeviceLocked ?: false
+            val locked = screenOff || keyguardLocked
             val overlayOk = canDrawOverlays(context)
+            val fsiOk = PikraNotify.canUseFullScreenIntent(context)
+            val info = "화면=${if (screenOff) "꺼짐" else "켜짐"}·" +
+                (if (locked) "잠금" else "잠금 아님") +
+                "(keyguardLocked=$keyguardLocked deviceLocked=$deviceLocked, 전체화면알림=${if (fsiOk) "허용" else "꺼짐"}, 다른앱위=${if (overlayOk) "허용" else "꺼짐"})"
+            wakeIntent.putExtra(EXTRA_WAKE_INFO, info)
+            val now = System.currentTimeMillis()
+            val route = buildList {
+                if (locked || !overlayOk) add("전체화면인텐트")
+                if (!locked || overlayOk) add("직접시작")
+            }.joinToString("+")
+            PikraState.lastWakeStatus =
+                "${PikraDiag.formatTime(now)} · 화면 켜짐 호출: $info → 경로=$route 시작"
             if (locked || !overlayOk) {
                 PikraNotify.postWakeFullScreenIntent(context, wakeIntent)
             }

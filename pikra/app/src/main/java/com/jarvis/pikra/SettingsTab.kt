@@ -104,12 +104,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         soundCard.addView(ui.divider())
         alwaysOfflineRow = toggleRow(
             "상시 오프라인 호출어 대기 (띠롱 없음)",
-            "켜면 화면 켜짐·꺼짐 모두 구글 인식 없이 오프라인 Vosk로 '피크라'만 감시해요 · 재시작 없음, 초록 마이크 깜빡임·띠롱 없음 · 이 모드에선 '동영상 찍어' 같은 대기 음성 명령은 안 들어요"
+            "켜면 화면 켜짐·꺼짐 모두 구글 인식 없이 오프라인 Vosk로 '피크라' 호출어와 '사진 찍어'·'동영상 찍어' 같은 안경 음성 명령을 감시해요 · 재시작 없음, 초록 마이크 깜빡임·띠롱 없음"
         ) {
             val next = !PikraState.isAlwaysOfflineWakeEnabled(activity)
             PikraState.setAlwaysOfflineWakeEnabled(activity, next)
             activity.toast(
-                if (next) "상시 오프라인 대기를 켰어요 (화면 켜짐·꺼짐 모두 Vosk로 호출어만 감시)"
+                if (next) "상시 오프라인 대기를 켰어요 (화면 켜짐·꺼짐 모두 Vosk로 호출어·음성 명령 감시)"
                 else "상시 오프라인 대기를 껐어요 (화면 켜짐엔 구글 음성인식으로 들어요)"
             )
             PikraService.reapplyPath(activity)

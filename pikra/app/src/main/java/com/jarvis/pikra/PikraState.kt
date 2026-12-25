@@ -124,6 +124,14 @@ object PikraState {
     var lastKeyguardStatus: String = ""
 
     /**
+     * 최근 화면 꺼짐 호출 시 화면 켜짐 시도 한 줄. PikraWakeActivity.launch()가 시작 상태를,
+     * PikraWakeActivity가 결과(화면 켜짐/꺼짐 유지)를 남긴다. MainActivity 진단 로그 [기록]에 보인다.
+     * 예: "12월 25일 14:08:26 · 화면 켜짐 호출: 화면꺼짐·잠금(keyguardLocked=true deviceLocked=false, 전체화면알림=허용, 다른앱위=허용) → 화면 켜짐(140ms, 웨이크록=사용)"
+     */
+    @Volatile
+    var lastWakeStatus: String = ""
+
+    /**
      * 최근 통화 열기 직전 마이크 반납 기록. PikraService.releaseAudioForCall이 남긴다.
      * 예: "12월 24일 09:21:03 · 통화 전 마이크 반납: stopCapture + recognizer destroy (증폭 경로=사용)"
      */
@@ -218,7 +226,7 @@ object PikraState {
     // ---- 안경 버튼 재누름으로 통화 끊기 ----
     // 통화 중 안경 뒤쪽 버튼(0x59)을 다시 누르면 접근성 서비스가 피클 통화 화면에서 '통화 종료' 버튼을 찾아 누른다.
     // 요청 한 번당 [END_CALL_WINDOW_MS] 안에서만 150ms 간격으로 찾아 보고, 성공/실패/못 찾음을 진단 로그에 남긴다.
-    const val END_CALL_WINDOW_MS = 3_000L
+    const val END_CALL_WINDOW_MS = 5_000L
 
     @Volatile
     private var endCallRequestedAt: Long = 0L

@@ -15,6 +15,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var beepMuteRow: LinearLayout
     private lateinit var alwaysOfflineRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
+    private lateinit var glassesButtonRow: LinearLayout
     private lateinit var versionView: TextView
 
     override val view: View by lazy { build() }
@@ -76,6 +77,24 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             activity.requestBlePermissions { activity.toast("블루투스 권한을 허용했어요") }
         }
         content.addView(permCard)
+
+        // ---- 안경 ----
+        content.addView(ui.sectionLabel("안경"))
+        val glassesCard = ui.card(padV = 6)
+        glassesButtonRow = toggleRow(
+            "안경 버튼으로 통화 열기",
+            "켜면 안경 뒤쪽 버튼(0x59 신호)으로 피클 통화를 열어요 · 끄면 안경이 스스로 보내는 신호로는 통화가 열리지 않아요(통화 중 버튼으로 끊기는 건 그대로)"
+        ) {
+            val next = !PikraState.isGlassesButtonCallEnabled(activity)
+            PikraState.setGlassesButtonCallEnabled(activity, next)
+            activity.toast(
+                if (next) "안경 버튼으로 통화 열기를 켰어요 (0x59로도 통화가 열려요)"
+                else "안경 버튼으로 통화 열기를 껐어요 (안경 신호로 통화가 열리지 않아요)"
+            )
+            refresh()
+        }
+        glassesCard.addView(glassesButtonRow)
+        content.addView(glassesCard)
 
         // ---- 소리 ----
         content.addView(ui.sectionLabel("소리"))
@@ -164,7 +183,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             setLineSpacing(ui.dp(3).toFloat(), 1f)
         }
         infoCard.addView(versionView)
-        infoCard.addView(ui.hint("'피크라'라고 부르면 피클 통화를 열고 '통화 시작'을 대신 눌러요. 안경 뒤쪽 버튼(0x59)으로도 열 수 있어요."))
+        infoCard.addView(ui.hint("'피크라'라고 부르면 피클 통화를 열고 '통화 시작'을 대신 눌러요. 안경 뒤쪽 버튼(0x59)으로도 열 수 있어요(기본 꺼짐 · 위 '안경 버튼으로 통화 열기'에서 켜기)."))
         content.addView(infoCard)
 
         content.addView(ui.spacer(24))
@@ -232,6 +251,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (amp) "켜짐" else "꺼짐"
             it.setTextColor(if (amp) ui.ok else ui.sub)
             it.background = ui.rounded(if (amp) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val glassesButton = PikraState.isGlassesButtonCallEnabled(activity)
+        (glassesButtonRow.tag as? TextView)?.let {
+            it.text = if (glassesButton) "켜짐" else "꺼짐"
+            it.setTextColor(if (glassesButton) ui.ok else ui.sub)
+            it.background = ui.rounded(if (glassesButton) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
         val versionName = try {
             activity.packageManager.getPackageInfo(activity.packageName, 0).versionName

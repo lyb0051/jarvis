@@ -172,6 +172,7 @@ object PikraDiag {
         sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine(muteStreamsLine(context))
         sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("안경 버튼(0x59) 통화 열기: ${if (PikraState.isGlassesButtonCallEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("화면 꺼짐 호출어 증폭(Vosk 오프라인 감지): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")
@@ -191,6 +192,10 @@ object PikraDiag {
         sb.appendLine(
             "마지막 안경 버튼: " + (if (gbtnAt > 0L) "${formatTime(gbtnAt)} (0x59: ${GlassesManager.lastButtonHex.take(80)})$gbtnAction" else "아직 없음")
         )
+        val recStart = GlassesManager.lastRecordingStartAt
+        if (recStart > 0L) {
+            sb.appendLine("마지막 안경 내장 녹음 시작(0x73 03 01): ${formatTime(recStart)}")
+        }
         sb.appendLine("[안경 Wi-Fi 가져오기]")
         sb.appendLine("단계: ${GlassesWifi.stage} · 연결: ${if (GlassesWifi.wifiConnected) "연결됨(${GlassesWifi.wifiNetworkName})" else "끊김"}")
         sb.appendLine("목록 경로: ${GlassesWifi.listPath.ifBlank { "-" }} · 파일 ${GlassesWifi.files.size}개")

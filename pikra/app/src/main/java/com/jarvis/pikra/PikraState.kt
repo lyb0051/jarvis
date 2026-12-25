@@ -452,6 +452,20 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_WAKE_AMPLIFY, enabled).apply()
     }
 
+    // ---- 안경 버튼(0x59)으로 통화 열기 (기본 꺼짐) ----
+    // 2026-12-25 저녁 더현대 서울처럼 시끄러운 곳에서 안경 내장 음성 녹음(0x73 03 01)이 먼저 켜지며
+    // 안경이 스스로 보내는 0x59(OPUS 마이크 스트림)를 뒤쪽 버튼 톡으로 읽어 통화가 혼자 연달아 열렸다.
+    // 그래서 기본값을 꺼짐으로 둬서 0x59로는 통화를 열지 않는다(통화 중 재누름으로 끊기는 것은 유지).
+    // 나중에 설정에서 켜면 예전처럼 0x59로도 통화가 열린다.
+    private const val KEY_GLASSES_BUTTON_CALL = "glasses_button_call_enabled"
+
+    fun isGlassesButtonCallEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_GLASSES_BUTTON_CALL, false)
+
+    fun setGlassesButtonCallEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_GLASSES_BUTTON_CALL, enabled).apply()
+    }
+
     // ---- 상시 오프라인 호출어 대기(기본 켜짐) ----
     // 2026-12-24 영빈님 승인("해보자 그렇게"): 화면이 켜져 있든 꺼져 있든 구글 SpeechRecognizer 대신
     // Vosk 오프라인 증폭 호출어 감지로만 '피크라'를 감시한다 → 재시작 없음, 초록 마이크 깜빡임 없음, '띠룽' 없음.

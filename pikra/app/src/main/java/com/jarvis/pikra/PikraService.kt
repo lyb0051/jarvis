@@ -2172,6 +2172,14 @@ class PikraService : Service() {
             }
             return
         }
+        // 안경 버튼으로 통화 열기 설정이 꺼져 있으면(기본값) 0x59로는 통화를 열지 않는다.
+        // 0x59는 뒤쪽 버튼 톡 외에 안경 내장 음성 녹음(0x73 03 01)이 켜질 때도 올라와서,
+        // 시끄러운 곳에서 안경이 스스로 보낸 스트림에 통화가 혼자 열리는 것을 막는다.
+        // (통화 중 재누름으로 끊기는 것은 위에서 이미 처리했고 이 설정과 상관없이 그대로 동작한다.)
+        if (!PikraState.isGlassesButtonCallEnabled(this)) {
+            PikraState.lastGlassesButtonNote = "안경 버튼 꺼짐 — 통화 열지 않음 (설정)"
+            return
+        }
         // 통화 여는 중(자동 클릭 창 살아 있음, 아직 통화 아님)에 눌린 것이면 지금처럼 무시한다.
         if (PikraState.isPendingActive(now)) {
             PikraState.lastGlassesButtonNote = "통화 여는 중 — 무시"

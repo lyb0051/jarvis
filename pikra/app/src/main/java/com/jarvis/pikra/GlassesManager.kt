@@ -150,6 +150,10 @@ object GlassesManager {
     @Volatile var lastButtonHex: String = ""
     private var lastButtonDispatchAt: Long = 0L
 
+    /** 마지막으로 안경 내장 음성 녹음 시작(0x73 03 01) / 종료(0x73 0A 01)를 본 시각(진단 로그용). */
+    @Volatile var lastRecordingStartAt: Long = 0L
+    @Volatile var lastRecordingStopAt: Long = 0L
+
     @Volatile var scanning: Boolean = false
     @Volatile var scanMessage: String = ""
 
@@ -1023,6 +1027,37 @@ object GlassesManager {
                     0x04 -> appendLog("${nowTime()} 미디어 개수 응답: ${hex.take(100)}")
                     else -> appendLog("${nowTime()} 0x41 응답 dataType=$dataType: ${hex.take(100)}")
                 }
+            }
+            return
+        }
+        if (cmd == 0x73) {
+            // 안경 이벤트·상태 프레임. 버튼(0x59)과 섞지 않는다.
+            //  · BC 73 03 00 <crc2> 05 <배터리%> 00 : 배터리 1% 감소 알림 (버튼 아님)
+            //  · BC 73 02 00 <crc2> 03 01 : 안경 내장 음성 녹음 시작 / 0A 01 : 종료
+            //  · BC 73 0E 00 … : 14바이트 상태 프레임
+            val tag = if (payload.size >= 2) " ${toHex(payload.take(2).toByteArray())}" else ""
+            when {
+                payload.size == 3 && (payload[0].toInt() and 0xFF) == 0x05 -> {
+                    val percent = payload[1].toInt() and 0xFF
+                    if (percent in 0..100) {
+                        batteryPercent = percent
+                        batteryRawHex = hex
+                        batteryUpdatedAt = System.currentTimeMillis()
+                        if (connected && subscribed) statusText = connectedStatusText()
+                        appendLog("${nowTime()} 배터리 알림(0x73 05): $percent%")
+                    } else {
+                        appendLog("${nowTime()} 수신 0x73:$tag ${hex.take(120)}")
+                    }
+                }
+                payload.size == 2 && (payload[0].toInt() and 0xFF) == 0x03 && (payload[1].toInt() and 0xFF) == 0x01 -> {
+                    lastRecordingStartAt = System.currentTimeMillis()
+                    appendLog("${nowTime()} 안경 내장 음성 녹음 시작(0x73 03 01) · ${hex.take(120)}")
+                }
+                payload.size == 2 && (payload[0].toInt() and 0xFF) == 0x0A && (payload[1].toInt() and 0xFF) == 0x01 -> {
+                    lastRecordingStopAt = System.currentTimeMillis()
+                    appendLog("${nowTime()} 안경 내장 음성 녹음 종료(0x73 0A 01)")
+                }
+                else -> appendLog("${nowTime()} 수신 0x73:$tag ${hex.take(120)}")
             }
             return
         }

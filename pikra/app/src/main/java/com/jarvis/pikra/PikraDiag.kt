@@ -36,9 +36,12 @@ object PikraDiag {
         val source = PikraState.audioSourceName.takeIf { it.isNotBlank() } ?: "-"
         val engine = PikraState.engineName.takeIf { it.isNotBlank() } ?: "-"
         val rmsLine = if (PikraState.rmsIsDb) {
-            String.format(Locale.US, "마이크 소리(dB): %.1f (0~10, 클수록 큼)", rms)
+            String.format(Locale.US, "마이크 소리(dB): %.1f (0~10, 클수록 큼) · 호출어 민감도 %s", rms, PikraState.wakeSensitivityLabel(context))
         } else {
-            String.format(Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f)", rms, PikraService.MIC_GATE_RMS)
+            String.format(
+                Locale.US, "마이크 소리(RMS): %.0f (게이트 %.0f · Gemini 게이트 %.0f · 민감도 %s)",
+                rms, PikraState.wakeMicGateRms(context), PikraState.wakeGeminiGateRms(context), PikraState.wakeSensitivityLabel(context)
+            )
         }
         return listOf(
             "상태: $status",
@@ -187,6 +190,10 @@ object PikraDiag {
         }
         val endToneNote = PikraState.lastEndToneNote
         if (endToneNote.isNotBlank()) lines.add("마지막 종료음: $endToneNote")
+        val endToneDiag = PikraState.lastEndToneDiag
+        if (endToneDiag.isNotBlank()) lines.add("[통화·종료음] $endToneDiag")
+        val visionNote = PikraState.lastVisionNote
+        if (visionNote.isNotBlank()) lines.add("[사진 설명·삭제] $visionNote")
         val launchAt = PikraState.lastLaunchAt(context)
         if (launchAt > 0L) {
             val pkg = PikraState.lastLaunchPkg(context)
@@ -245,7 +252,13 @@ object PikraDiag {
         sb.appendLine(muteStreamsLine(context))
         sb.appendLine("호출어 인식 엔진 설정: ${if (PikraState.getWakeEngineMode(context) == PikraState.WAKE_ENGINE_VOSK) "오프라인(Vosk)만" else "자동 (Gemini Live → 오프라인)"}")
         sb.appendLine("호출어 마이크 설정: ${if (PikraState.isBuiltinMicForced(context)) "폰 내장 고정" else "자동 (기본)"}")
+        sb.appendLine("호출어 민감도: ${PikraState.wakeSensitivityLabel(context)} · Gemini 게이트 ${PikraState.wakeGeminiGateRms(context).toInt()} · 마이크 게이트 ${PikraState.wakeMicGateRms(context).toInt()} · Vosk 말소리 ${PikraState.wakeVoskSpeechRms(context).toInt()}")
         sb.appendLine("통역: ${PikraInterpreter.diagLine(context)}")
+        sb.appendLine("[통역 로그]")
+        for (line in PikraInterpreter.logSnapshot().takeLast(25)) sb.appendLine(line)
+        sb.appendLine("매일 자동 가져오기(날짜 변경): ${if (PikraState.isAutoSyncEnabled(context)) "켜짐" else "꺼짐"} · 마지막 날짜=${PikraState.getLastAutoSyncDate(context).ifBlank { "없음" }} · 오늘=${PikraState.todayDateString()} · 대기=${if (PikraState.isAutoSyncPending(context)) "예" else "아니요"}")
+        sb.appendLine("자동 동기화 최근: ${PikraState.lastAutoSyncNote.ifBlank { "(아직 없음)" }}")
+        sb.appendLine("사진 설명·삭제 최근: ${PikraState.lastVisionNote.ifBlank { "(아직 없음)" }}")
         sb.appendLine("Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}")
         sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("안경 버튼(0x59) 통화 열기: ${if (PikraState.isGlassesButtonCallEnabled(context)) "켜짐" else "꺼짐"}")

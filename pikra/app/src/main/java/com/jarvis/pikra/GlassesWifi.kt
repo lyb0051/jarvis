@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -20,6 +21,7 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.WpsInfo
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
@@ -111,6 +113,19 @@ object GlassesWifi {
     @Volatile var lastError: String = ""
     @Volatile var selectedDownloadedText: String = ""
 
+    /** 최근 다운로드 결과(자동 동기화 결과 보고용). */
+    @Volatile var lastDownloadOk: Int = 0
+    @Volatile var lastDownloadTotal: Int = 0
+    @Volatile var lastDownloadFailed: Int = 0
+    /** 최근 다운로드에서 안경에 삭제 요청(0x39)한 파일 이름들 — 실제 삭제 확인에 쓴다. */
+    @Volatile var lastDeletedNames: List<String> = emptyList()
+
+    /** 마지막으로 목록을 갱신한 시각(ms). */
+    @Volatile var lastFilesAt: Long = 0L
+
+    /** 최근에 찍었거나 목록에서 본 최신 사진 파일명(파일명 캐시 — "방금 찍은 사진 삭제"가 Wi-Fi 없이도 사용). */
+    @Volatile private var lastCapturedName: String = ""
+
     /** 지금 쓰는 연결 방식: "Wi-Fi Direct(P2P)" / "WifiNetworkSpecifier(안경 AP)" / "" */
     @Volatile var transportText: String = ""
 
@@ -156,6 +171,27 @@ object GlassesWifi {
     private const val TRANSPORT_P2P = "Wi-Fi Direct(P2P)"
     private const val TRANSPORT_AP = "WifiNetworkSpecifier(안경 AP)"
 
+    /** 목록만 받아 둔 뒤(ready) 아무 작업이 없을 때 P2P/안경 Wi-Fi를 자동 해제하는 시간(ms) — 배터리 보호. */
+    private const val IDLE_RELEASE_MS = 60_000L
+
+    private val idleHandler = Handler(Looper.getMainLooper())
+    private val idleReleaseRunnable = Runnable {
+        if (busy || stage == "downloading" || stage == "listing" || thumbBusy) return@Runnable
+        appendLog("${stamp()} 60초 유휴 — Wi-Fi Direct(P2P) 연결 자동 해제")
+        releaseNetwork()
+        if (stage == "ready") statusText = "안경 Wi-Fi 연결을 정리했어요 — 받기를 누르면 다시 연결해요"
+    }
+
+    /** 목록을 받은 뒤 60초 동안 아무 작업이 없으면 연결을 해제한다. 새 작업이 시작되면 [cancelIdleRelease]. */
+    private fun scheduleIdleRelease() {
+        idleHandler.removeCallbacks(idleReleaseRunnable)
+        idleHandler.postDelayed(idleReleaseRunnable, IDLE_RELEASE_MS)
+    }
+
+    private fun cancelIdleRelease() {
+        idleHandler.removeCallbacks(idleReleaseRunnable)
+    }
+
     private val logs = ArrayDeque<String>()
 
     fun appendLog(line: String) {
@@ -198,6 +234,7 @@ object GlassesWifi {
         if (busy) return
         val ctx = context.applicationContext
         appContext = ctx
+        cancelIdleRelease()
         cancelRequested = false
         files = emptyList()
         filesVersion++
@@ -233,6 +270,7 @@ object GlassesWifi {
 
     /** 안경 Wi-Fi 연결만 해지(폰 원래 네트워크로 복귀) + P2P 그룹 정리. */
     fun releaseNetwork() {
+        cancelIdleRelease()
         val cm = connectivityManager ?: appContext?.let {
             try {
                 it.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -403,7 +441,17 @@ object GlassesWifi {
             fail("가져오기 실패: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
         } finally {
             GlassesManager.onWifiIp = null
-            if (stage != "ready" && stage != "downloading") busy = false
+            if (stage != "ready" && stage != "downloading") {
+                busy = false
+                // 실패·취소·오류로 끝나면 P2P/안경 Wi-Fi를 즉시 해제한다(2026-12-26: 13:55에 연 P2P가 15:05까지 70분 켜져 있던 배터리 누수 수정).
+                if (activeNetwork != null || p2pNetwork != null || p2pConnector != null || wifiConnected || networkCallback != null) {
+                    appendLog("${stamp()} 가져오기 종료(성공 아님 · stage=$stage) — Wi-Fi 연결 즉시 해제")
+                    releaseNetwork()
+                }
+            } else if (stage == "ready") {
+                // 목록만 받아 둔 상태 — 60초 유휴 타이머로 자동 해제한다.
+                scheduleIdleRelease()
+            }
         }
     }
 
@@ -1043,19 +1091,7 @@ object GlassesWifi {
                     })
                 } catch (_: Exception) {
                 }
-                try {
-                    m.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() {
-                            appendLog("${stamp()} P2P: 그룹 해제 완료")
-                        }
-
-                        override fun onFailure(reason: Int) {
-                            // 그룹이 없을 때도 실패로 온다 — 기록만.
-                            appendLog("${stamp()} P2P: 그룹 해제 결과(${p2pReason(reason)})")
-                        }
-                    })
-                } catch (_: Exception) {
-                }
+                removeGroupWithRetry(m, ch, 0)
             }
             val r = receiver
             receiver = null
@@ -1069,6 +1105,30 @@ object GlassesWifi {
             groupFormed = false
             lastGroupInfo = null
             peers = emptyList()
+        }
+
+        /** removeGroup 이 BUSY 면 짧게 재시도해서 P2P 그룹을 확실히 닫는다(배터리 누수 방지). */
+        private fun removeGroupWithRetry(m: WifiP2pManager, ch: WifiP2pManager.Channel, attempt: Int) {
+            try {
+                m.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        appendLog("${stamp()} P2P: 그룹 해제 완료")
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (reason == WifiP2pManager.BUSY && attempt < 3) {
+                            appendLog("${stamp()} P2P: 그룹 해제 BUSY — ${300 * (attempt + 1)}ms 뒤 재시도(${attempt + 1}/3)")
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                removeGroupWithRetry(m, ch, attempt + 1)
+                            }, 300L * (attempt + 1))
+                        } else {
+                            // 그룹이 없을 때도 실패로 온다 — 기록만.
+                            appendLog("${stamp()} P2P: 그룹 해제 결과(${p2pReason(reason)})")
+                        }
+                    }
+                })
+            } catch (_: Exception) {
+            }
         }
 
         private fun p2pReason(reason: Int): String = when (reason) {
@@ -1538,9 +1598,14 @@ object GlassesWifi {
         }
         val ctx = context.applicationContext
         appContext = ctx
+        cancelIdleRelease()
         cancelRequested = false
         stage = "downloading"
         busy = true
+        lastDownloadOk = 0
+        lastDownloadTotal = list.size
+        lastDownloadFailed = 0
+        lastDeletedNames = emptyList()
         downloadText = "다운로드 준비 중…"
         downloadThread = Thread({ doDownload(ctx, list) }, "pikra-wifi-download").apply { start() }
     }
@@ -1616,12 +1681,20 @@ object GlassesWifi {
                 files = files.filter { it.name !in deletedNames }
                 filesVersion++
             }
+            lastDownloadOk = ok
+            lastDownloadTotal = total
+            lastDownloadFailed = failed.size
+            lastDeletedNames = deletedNames.toList()
             selectedDownloadedText = if (ok > 0) "Pictures/자비스 안경 · Movies/자비스 안경 · Music/자비스 안경에 저장했어요" else ""
             stage = "done"
             busy = false
             if (!aborted) statusText = "가져오기 끝 — 더 받으려면 '사진·동영상 가져오기'를 눌러 주세요"
             // 다 받으면 Wi-Fi 연결 해지하고 폰 원래 네트워크로 복귀
             releaseNetwork()
+            // 수동 가져오기가 끝났다 — 미뤄 둔 매일 자동 가져오기(오늘 날짜)가 있으면 잠시 뒤 실행한다.
+            if (!cancelRequested) {
+                idleHandler.postDelayed({ PikraAutoSync.maybeRun(ctx, "가져오기 종료") }, 2_000L)
+            }
         }
     }
 
@@ -1711,6 +1784,147 @@ object GlassesWifi {
             }
         }
         return list.distinct()
+    }
+
+    // ---------------- 작업용(자동 동기화 · "이거 뭐야?" · "방금 찍은 사진 삭제") 공개 도우미 ----------------
+
+    /**
+     * 현재 스래드에서 BLE Wi-Fi 요청 → 연결 → `/files/media.config` 목록 받기까지 끝낸다.
+     * [PikraVision]·[PikraAutoSync] 처럼 작업 스래드에서 한 번에 처리할 때 쓴다. 호출한 쪽이 마지막에 releaseNetwork() 한다.
+     */
+    fun fetchListBlocking(context: Context, releaseAfter: Boolean = false): Boolean {
+        val ctx = context.applicationContext
+        appContext = ctx
+        cancelIdleRelease()
+        cancelRequested = false
+        files = emptyList()
+        filesVersion++
+        listPath = ""
+        downloadText = ""
+        selectedDownloadedText = ""
+        lastError = ""
+        bleReportedIp = ""
+        transportText = ""
+        verifiedIp = ""
+        linkStateText = ""
+        p2pLost = false
+        thumbText = ""
+        stage = "requesting"
+        statusText = "안경 Wi-Fi 정보를 요청하는 중…"
+        busy = true
+        try {
+            doFetch(ctx)
+        } catch (e: Exception) {
+            appendLog("${stamp()} fetchListBlocking 예외: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+        } finally {
+            if (stage != "ready" && stage != "downloading") busy = false
+            if (stage == "ready") lastFilesAt = System.currentTimeMillis()
+            if (releaseAfter) releaseNetwork()
+        }
+        return stage == "ready"
+    }
+
+    /** 이미 받아 둔 목록이 있으면 그 안에서, 없으면 캐시에서 최신 사진 파일명을 돌려준다. */
+    fun latestPhotoName(): String {
+        val newest = files.firstOrNull { it.isPhoto }?.name.orEmpty()
+        if (newest.isNotBlank()) return newest
+        return lastCapturedName
+    }
+
+    /** 지금 목록의 최신 사진(사진만). 없으면 null. */
+    fun newestPhoto(): GlassesFile? = files.firstOrNull { it.isPhoto }
+
+    /** 최신 사진 파일명 — 목록이 비어 있으면 캐시된 마지막 촬영 파일명. */
+    fun newestPhotoName(): String = files.firstOrNull { it.isPhoto }?.name ?: lastCapturedName
+
+    /** "이거 뭐야?"로 확인한(또는 방금 찍힌) 사진 파일명을 캐시해 둔다. */
+    fun noteCapturedName(name: String) {
+        val clean = name.replace("\\", "/").substringAfterLast('/').trim()
+        if (clean.isNotBlank()) lastCapturedName = clean
+    }
+
+    /** 안경에서 지워진 파일을 현재 목록·캐시에서도 뺀다. */
+    fun forgetName(name: String) {
+        files = files.filter { it.name != name }
+        filesVersion++
+        if (lastCapturedName == name) lastCapturedName = files.firstOrNull { it.isPhoto }?.name.orEmpty()
+    }
+
+    /**
+     * 연결이 살아 있으면 지금 IP로 목록만 다시 받고, 끊겼으면 처음부터 다시 연결해 목록을 받는다.
+     * 삭제 검증(0x39 뒤 파일이 정말 사라졌는지) 같은 짧은 재조회용.
+     */
+    fun refreshListForTask(ctx: Context): Boolean {
+        val (alive, detail) = linkStatus()
+        if (alive) {
+            val ips = (if (verifiedIp.isNotBlank()) listOf(verifiedIp) else emptyList()) +
+                baseIps.filter { it != verifiedIp }
+            if (ips.isNotEmpty()) {
+                val found = fetchFileList(ips, heycyanFirst = transportText == TRANSPORT_P2P)
+                if (found != null) {
+                    files = found.first
+                    filesVersion++
+                    lastFilesAt = System.currentTimeMillis()
+                    listPath = found.second
+                    verifiedIp = found.second.removePrefix("http://").substringBefore("/")
+                    stage = "ready"
+                    appendLog("${stamp()} 목록 재조회 ${found.first.size}개 (연결 살아 있음 · $detail)")
+                    return true
+                }
+                appendLog("${stamp()} 목록 재조회 실패(연결은 살아 있음) — 다시 연결 시도")
+            }
+        }
+        return fetchListBlocking(ctx)
+    }
+
+    /** [downloadFiles]가 시작한 다운로드 스래드가 끝날 때까지 기다린다(자동 동기화·작업용). */
+    fun waitDownload(timeoutMs: Long = 10 * 60_000L) {
+        try {
+            downloadThread?.join(timeoutMs)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    /** 작업용으로 파일 원본 바이트만 받는다(갤러리에 저장하지 않음 — Gemini 분석용). 크기 상한 초과 시 null. */
+    fun downloadFileBytesForTask(ctx: Context, f: GlassesFile, maxBytes: Int = 20 * 1024 * 1024): ByteArray? {
+        val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
+        if (ip.isBlank()) {
+            appendLog("${stamp()} 파일 바이트 받기 실패: 안경 IP 없음")
+            return null
+        }
+        for (path in downloadPathCandidates(f)) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = openHttp(buildUrl(ip, path), forceProcessBind = false)
+                val code = conn.responseCode
+                if (code !in 200..299) continue
+                val buf = java.io.ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    val tmp = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(tmp)
+                        if (n <= 0) break
+                        if (buf.size() + n > maxBytes) {
+                            appendLog("${stamp()} 파일이 너무 큼(${buf.size() + n}B) — 건너뜀: ${f.name}")
+                            return null
+                        }
+                        buf.write(tmp, 0, n)
+                    }
+                }
+                val out = buf.toByteArray()
+                if (out.isEmpty()) continue
+                appendLog("${stamp()} 작업용 파일 받기 완료: ${f.name} (${out.size}B)")
+                return out
+            } catch (e: Exception) {
+                appendLog("${stamp()} 작업용 파일 받기 오류(${f.name}): ${e.javaClass.simpleName}")
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
     }
 
     private fun buildUrl(ip: String, path: String): String {

@@ -23,6 +23,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -242,9 +243,13 @@ class PikraService : Service() {
     private var wakeTrack: AudioTrack? = null
     private var wakeTrackVolume: Float = -1f
 
-    /** 통화 종료 차임(E6→C6 하행)을 담은 정적 AudioTrack. */
-    private var endTrack: AudioTrack? = null
-    private var endTrackVolume: Float = -1f
+    /** 통화 종료 차임 재생 중 표시 — 재생이 끝날 때까지 새 재생 요청을 막는 가드. */
+    @Volatile
+    private var endToneBusy = false
+
+    /** 서비스가 멈출 때 진행 중인 종료음 대기를 빨리 끝내기 위한 표시. */
+    @Volatile
+    private var endToneStop = false
 
     /** AudioTrack을 못 쓸 때만 쓰는 예전 '띵' 소리(백업). */
     private var toneGenerator: ToneGenerator? = null
@@ -291,6 +296,33 @@ class PikraService : Service() {
     @Volatile
     private var interpPaused = false
 
+    /** 매일 자동 가져오기 트리거: 날짜 변경(자정)·시간대·시간 변경·Wi-Fi 라디오 켜짐. */
+    private val autoSyncTriggerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED ->
+                    mainHandler.post { PikraAutoSync.onDateOrTimeChanged(this@PikraService, intent?.action ?: "") }
+                WifiManager.WIFI_STATE_CHANGED_ACTION -> {
+                    val state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, -1)
+                    if (state == WifiManager.WIFI_STATE_ENABLED) {
+                        mainHandler.post { PikraAutoSync.maybeRun(this@PikraService, "Wi-Fi 켜짐") }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 서비스가 듣는 동안 1분마다 날짜 변경·재시도 조건을 점검한다(콜백 없이도 자정을 넘기게). */
+    private val autoSyncTickRunnable = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (!interpPaused) PikraAutoSync.maybeRun(this@PikraService, "주기")
+            mainHandler.postDelayed(this, AUTO_SYNC_TICK_MS)
+        }
+    }
+
+    private var autoSyncReceiverRegistered = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -306,6 +338,31 @@ class PikraService : Service() {
                 addAction(Intent.ACTION_USER_PRESENT)
             }
             ContextCompat.registerReceiver(this, screenStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (_: Exception) {
+        }
+        registerAutoSyncReceiver()
+    }
+
+    private fun registerAutoSyncReceiver() {
+        if (autoSyncReceiverRegistered) return
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_DATE_CHANGED)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            }
+            ContextCompat.registerReceiver(this, autoSyncTriggerReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            autoSyncReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterAutoSyncReceiver() {
+        if (!autoSyncReceiverRegistered) return
+        autoSyncReceiverRegistered = false
+        try {
+            unregisterReceiver(autoSyncTriggerReceiver)
         } catch (_: Exception) {
         }
     }
@@ -339,20 +396,36 @@ class PikraService : Service() {
             }
             ACTION_INTERP_PAUSE -> {
                 // 실시간 통역 시작 — 같은 마이크를 쓰므로 통역이 도는 동안 호출어 듣기를 잠시 멈춘다.
+                // 2026-12-26: 통역 쪽이 AudioRecord를 열기 전에 호출어 마이크가 **완전히 닫힐 때까지** 기다릴 수 있게
+                // 닫힘이 끝난 시각([PikraState.interpWakeReleasedAt])을 남긴다(이전엔 비동기 요청 직후 바로 마이크를 열어
+                // 안드로이드 16에서 통역 마이크가 무음(0)으로 들어가는 경쟁 상태가 있었다).
                 interpPaused = true
+                PikraState.interpPausedByService = true
                 if (running) mainHandler.post {
-                    if (!running) return@post
+                    if (!running) {
+                        PikraState.interpWakeReleasedAt = System.currentTimeMillis()
+                        return@post
+                    }
                     stopCapture()
                     destroySpeechRecognizer()
                     mainHandler.removeCallbacks(resumeRunnable)
                     PikraState.setEngineStatus("통역 중 — 호출어 듣기 잠시 멈춤")
                     PikraState.micInterlockText = "통역 중 — 마이크를 통역이 쓰고 있어요"
+                    // stopCapture()·destroySpeechRecognizer()까지 끝난 뒤에 알린다.
+                    PikraState.interpWakeReleasedAt = System.currentTimeMillis()
+                } else {
+                    PikraState.interpWakeReleasedAt = System.currentTimeMillis()
                 }
                 return START_STICKY
             }
             ACTION_INTERP_RESUME -> {
                 interpPaused = false
-                if (running) mainHandler.post { if (running) resumeCapture() }
+                PikraState.interpPausedByService = false
+                if (running) mainHandler.post {
+                    if (running) resumeCapture()
+                }
+                // 통역 중에는 미뤄 둔 매일 자동 가져오기가 있으면 이제 실행한다(마이크 정리 뒤 잠시 후).
+                mainHandler.postDelayed({ PikraAutoSync.maybeRun(this, "통역 종료") }, 1_500L)
                 return START_STICKY
             }
             else -> {
@@ -391,6 +464,11 @@ class PikraService : Service() {
         acquireWakeLock()
         // 안경(HeyCyan) BLE 연결을 서비스 수명 동안 유지한다(Activity를 닫아도 끊기지 않게).
         GlassesManager.onServiceStarted(this)
+        registerAutoSyncReceiver()
+        // 매일 자동 가져오기 — 듣기 시작 시 오늘 날짜와 마지막 동기화 날짜를 비교하고, 1분마다 점검한다.
+        mainHandler.removeCallbacks(autoSyncTickRunnable)
+        mainHandler.postDelayed(autoSyncTickRunnable, AUTO_SYNC_TICK_MS)
+        PikraAutoSync.maybeRun(this, "듣기 시작")
         // 안경 뒤쪽 터치 키(0x59 프레임) → 호출어 없이 바로 피클 통화.
         GlassesManager.onGlassesButton = { mainHandler.post { handleGlassesButtonPressed() } }
         // 통화 종료음 재생 요청 훅 — 접근성 서비스가 안경 버튼으로 '통화 종료' 클릭에 성공하면 부른다.
@@ -455,6 +533,7 @@ class PikraService : Service() {
         unregisterNetworkCallback()
         PikraState.setEngineStatus("듣기 꺼짐", force = true)
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterAutoSyncReceiver()
         GlassesManager.onGlassesButton = null
         stopCapture()
         destroySpeechRecognizer()
@@ -466,16 +545,12 @@ class PikraService : Service() {
         } catch (_: Exception) {
         }
         wakeTrack = null
+        endToneStop = true
         try {
             toneGenerator?.release()
         } catch (_: Exception) {
         }
         toneGenerator = null
-        try {
-            endTrack?.release()
-        } catch (_: Exception) {
-        }
-        endTrack = null
         try {
             endToneGenerator?.release()
         } catch (_: Exception) {
@@ -1351,13 +1426,26 @@ class PikraService : Service() {
             if (compact in STOP_ONLY_WORDS && GlassesManager.videoActive) {
                 return GlassesManager.GlassesCommand.VIDEO_STOP to text
             }
+            // "이거 뭐야?"·"방금 찍은 사진 삭제" — 짧은 전체 문장 일치만(오탐 방지).
+            if (compact.length <= GEMINI_VOICE_CMD_MAX_LEN && GEMINI_EXPLAIN_CMD_REGEX.matches(compact)) {
+                return GlassesManager.GlassesCommand.EXPLAIN to text
+            }
+            if (compact.length <= GEMINI_VOICE_CMD_MAX_LEN && GEMINI_DELETE_LAST_CMD_REGEX.matches(compact)) {
+                return GlassesManager.GlassesCommand.DELETE_LAST to text
+            }
         }
         return null
     }
 
     private fun handleGlassesVoiceCommand(kind: GlassesManager.GlassesCommand, heard: String, now: Long) {
         voiceCommandCooldownUntil = now + VOICE_COMMAND_COOLDOWN_MS
-        GlassesManager.runCommand(this, kind, "음성 \"$heard\"")
+        // 새 명령은 전사 원문 대신 정해진 이름만 남긴다(원문이 로그에 남지 않게).
+        val source = when (kind) {
+            GlassesManager.GlassesCommand.EXPLAIN -> "음성 \"이거 뭐야\""
+            GlassesManager.GlassesCommand.DELETE_LAST -> "음성 \"방금 찍은 사진 삭제\""
+            else -> "음성 \"$heard\""
+        }
+        GlassesManager.runCommand(this, kind, source)
     }
 
     private fun handleSpeechError(error: Int) {
@@ -1603,21 +1691,7 @@ class PikraService : Service() {
                 toneGenerator = null
             }
         }
-        // 통화 종료 차임도 미리 만들어 두어 끊김 감지 즉시 소리가 나게 한다.
-        if (endTrack == null) {
-            try {
-                endTrack = createEndTrack()
-            } catch (_: Exception) {
-                endTrack = null
-            }
-        }
-        if (endTrack == null && endToneGenerator == null) {
-            try {
-                endToneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME)
-            } catch (_: Exception) {
-                endToneGenerator = null
-            }
-        }
+        // 통화 종료 차임은 이제 재생할 때마다 새 MODE_STREAM AudioTrack으로 1회 쓰고 해제한다(미리 만들지 않음).
     }
 
     /**
@@ -1697,14 +1771,6 @@ class PikraService : Service() {
         return createChimeTrack(scaledChime(base, vol))
     }
 
-    /** 통화 종료 차임(E6→C6) PCM을 넣은 MODE_STATIC AudioTrack. */
-    private fun createEndTrack(): AudioTrack? {
-        val base = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
-        val vol = PikraState.getPikraSoundVolume(this)
-        endTrackVolume = vol
-        return createChimeTrack(scaledChime(base, vol))
-    }
-
     private fun createChimeTrack(pcm: ShortArray): AudioTrack? {
         val attrs = AudioAttributes.Builder()
             // USAGE_MEDIA + CONTENT_TYPE_SONIFICATION = STREAM_MUSIC 계열이라 블루투스 안경 스피커로도 나가고 미디어 볼륨을 탄다.
@@ -1773,50 +1839,193 @@ class PikraService : Service() {
 
     /**
      * 통화 종료 차임(E6→C6 하행 '띵')을 울린다.
-     * '호출 확인음(띵)' 설정과 무관하게 항상 울린다 — 사용자가 호출 확인음을 꺼 둔 상태라 설정에 묶으면 종료음을 못 듣는다.
-     * 시작 차임과 같은 STREAM_MUSIC(USAGE_MEDIA + CONTENT_TYPE_SONIFICATION)이라 블루투스 안경 스피커로도 나간다.
-     * 직전 종료음 재생 시각에서 [END_TONE_DEDUPE_MS] 안이면 중복으로 보고 건너뛴다.
+     *  · **당상 켜짐 — ON/OFF 스위치 없음** (2026-12-26 영빈님: "종료효과음은 필수야 on off 필요없어").
+     *  · 시작 차임과 같은 STREAM_MUSIC(USAGE_MEDIA + CONTENT_TYPE_SONIFICATION)이라 블루투스 안경 스피커로도 나간다.
+     *  · 직전 종료음 재생 시각에서 [END_TONE_DEDUPE_MS] 안이거나 이미 재생 중이면 건너뛴다(중복 호출 기드).
+     *  · 재생은 작업 스래드에서 한다(메인 스래드 무정지).
      */
     @Synchronized
     private fun playEndTone(source: String) {
         val now = System.currentTimeMillis()
         if (now - lastEndToneAt in 0 until END_TONE_DEDUPE_MS) return
+        if (endToneBusy) return
         lastEndToneAt = now
-        // 1순위: 하행 차임(E6→C6). 미리 만들어 둔 트랙이라 즉시 소리가 난다.
-        try {
-            val vol = PikraState.getPikraSoundVolume(this)
-            if (endTrack != null && endTrackVolume != vol) {
+        endToneStop = false
+        endToneBusy = true
+        val vol = PikraState.getPikraSoundVolume(this)
+        Thread({
+            try {
+                playEndToneOnce(source, now, vol)
+            } catch (e: Exception) {
+                PikraState.lastEndToneDiag = "${PikraDiag.formatTime(now)} — 종료음 예외 ${e.javaClass.simpleName}"
+            } finally {
+                endToneBusy = false
+            }
+        }, "pikra-endtone").start()
+    }
+
+    /**
+     * 2026-12-26 
+     * `MODE_STATIC` 재사용 트랙을 버리고, 매 재생마다 **새 `AudioTrack`을 `MODE_STREAM`으로 만들어 1회 쓰고 끝나면 stop()+release()** 한다.
+     *  · 상시 로그(15:10:06 종료음 → 15:10:10 안경 모드 03)에서 통화가 끝나며 안경 오디오 모드가 01→03으로 넘어가는 동앙
+     *    미리 만들어 둔 MODE_STATIC 트랙을 `play()`/`reloadStaticData()` 하던 방식이 6번 반복 재생의 1순위 용의자였다.
+     *  · 통화 오디오 모드가 아직 NORMAL이 아니면 최대 [END_TONE_MODE_WAIT_MS]까지 짧게 기다렸다가(모드 전환 중 꼬임 방지),
+     *    그래도 안 바뀌면 그대로 재생한다 — 소리가 아예 안 들리거나 지나지게 늦어지지 않게.
+     *  · 재생 순간의 AudioManager.mode·SCO·출력 장치(routedDevice)·write() 반환값·재생 길이·STREAM_MUSIC 볼륨을
+     *    [PikraState.lastEndToneDiag]와 [GlassesManager] 로그([통화·종료음])에 남긴다.
+     */
+    private fun playEndToneOnce(source: String, requestedAt: Long, vol: Float) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val modeAtStart = am?.mode ?: -1
+        var waitedMs = 0L
+        var modeBeforePlay = modeAtStart
+        if (am != null && modeAtStart != AudioManager.MODE_NORMAL) {
+            val deadline = System.currentTimeMillis() + END_TONE_MODE_WAIT_MS
+            while (System.currentTimeMillis() < deadline && !endToneStop) {
+                modeBeforePlay = am.mode
+                if (modeBeforePlay == AudioManager.MODE_NORMAL) break
                 try {
-                    endTrack?.release()
+                    Thread.sleep(25L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                waitedMs = System.currentTimeMillis() - requestedAt
+            }
+            modeBeforePlay = am.mode
+        }
+        val scoBeforePlay = try {
+            am?.isBluetoothScoOn == true
+        } catch (_: Exception) {
+            false
+        }
+
+        val base = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
+        val pcm = scaledChime(base, vol)
+        val durationMs = base.size * 1000L / CHIME_SAMPLE_RATE
+        val modeText = audioModeLabel(modeAtStart) +
+            (if (waitedMs > 0 || modeBeforePlay != modeAtStart) "→${audioModeLabel(modeBeforePlay)}(대기 ${waitedMs}ms)" else "")
+
+        // 1순위: 매번 새 MODE_STREAM AudioTrack으로 1회 쓰고 해제.
+        var track: AudioTrack? = null
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(CHIME_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            val minBuf = AudioTrack.getMinBufferSize(
+                CHIME_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferBytes = maxOf(pcm.size * 2 * 2, if (minBuf > 0) minBuf * 2 else 0)
+            track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            val initState = track.state
+            if (initState == AudioTrack.STATE_INITIALIZED) {
+                val playOk = try {
+                    track.play()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                // MODE_STREAM write()는 버퍼에 다 찼을 때까지 진행하며, 반환값은 쓴 샘플 수다.
+                val written = try {
+                    track.write(pcm, 0, pcm.size)
+                } catch (_: Exception) {
+                    -1
+                }
+                val routed = try {
+                    track.routedDevice
+                } catch (_: Exception) {
+                    null
+                }
+                val outs = if (routed != null) {
+                    PikraState.audioDeviceTypeLabel(routed.type) +
+                        "(" + (routed.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
+                } else "미확인"
+                val playState = try {
+                    track.playState
+                } catch (_: Exception) {
+                    -1
+                }
+                // 버퍼에 들어간 차임이 다 나갈 때까지만 기다린다(애니메이션·완주 확인).
+                val endAt = System.currentTimeMillis() + durationMs + 90L
+                while (System.currentTimeMillis() < endAt && !endToneStop && running) {
+                    try {
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                try {
+                    track.stop()
                 } catch (_: Exception) {
                 }
-                endTrack = null
-            }
-            val track = endTrack ?: createEndTrack()?.also { endTrack = it }
-            if (track != null) {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
-                track.reloadStaticData()
-                track.play()
-                PikraState.lastEndToneNote = "${PikraDiag.formatTime(now)} — 종료음 재생 — $source"
+                try {
+                    track.release()
+                } catch (_: Exception) {
+                }
+                track = null
+                val diag = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생($source) · mode=$modeText" +
+                    " · SCO=${if (scoBeforePlay) "켜짐" else "꺼짐"} · 출력=$outs · 볼륨=${(vol * 100).toInt()}%" +
+                    " · 길이=${durationMs}ms · write=$written/${pcm.size}샘플 · play=$playOk state=$playState" +
+                    " · STREAM_MUSIC=${streamMusicVolumeText(am)}"
+                PikraState.lastEndToneDiag = diag
+                GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · mode=$modeText · SCO=${if (scoBeforePlay) "켜짐" else "꺼짐"} · 출력=$outs · write=$written/${pcm.size} · vol=${(vol * 100).toInt()}%")
+                PikraState.lastEndToneNote = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생 — $source"
                 return
             }
-        } catch (_: Exception) {
+            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack state=$initState(미초기화) · mode=$modeText → 백업 음으로 전환"
+        } catch (e: Exception) {
+            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack 실패 ${e.javaClass.simpleName} · mode=$modeText → 백업 음으로 전환"
+        } finally {
             try {
-                endTrack?.release()
+                track?.stop()
             } catch (_: Exception) {
             }
-            endTrack = null
+            try {
+                track?.release()
+            } catch (_: Exception) {
+            }
         }
         // 2순위(fallback): ToneGenerator '띵' (STREAM_MUSIC)
         try {
-            prewarmWakeTone()
             val gen = endToneGenerator ?: ToneGenerator(AudioManager.STREAM_MUSIC, WAKE_TONE_VOLUME).also {
                 endToneGenerator = it
             }
             gen.startTone(ToneGenerator.TONE_PROP_NACK, END_TONE_MS)
+            GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · 백업 ToneGenerator(${END_TONE_MS}ms) · mode=$modeText")
         } catch (_: Exception) {
         }
-        PikraState.lastEndToneNote = "${PikraDiag.formatTime(now)} — 종료음 재생 — $source"
+        PikraState.lastEndToneNote = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생 — $source"
+    }
+
+    private fun audioModeLabel(mode: Int): String = when (mode) {
+        AudioManager.MODE_NORMAL -> "NORMAL(0)"
+        AudioManager.MODE_RINGTONE -> "RINGTONE(1)"
+        AudioManager.MODE_IN_CALL -> "IN_CALL(2)"
+        AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION(3)"
+        else -> "mode=$mode"
+    }
+
+    private fun streamMusicVolumeText(am: AudioManager?): String {
+        if (am == null) return "-"
+        return try {
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            @Suppress("DEPRECATION")
+            val muted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+            "$cur/$max" + (if (muted) "(음소거)" else "")
+        } catch (_: Exception) {
+            "-"
+        }
     }
 
     /**
@@ -1887,8 +2096,11 @@ class PikraService : Service() {
                 callNormalTicks++
                 if (callNormalTicks >= 3) {
                     callLatched = false
+                    PikraState.inCall = false
                     PikraState.micInterlockText = "통화 종료 감지 — 마이크 다시 사용"
                     playEndToneOnCallEnd(now)
+                    // 통화 중에는 미뤄 둔 매일 자동 가져오기가 있으면 이제 실행한다.
+                    PikraAutoSync.maybeRun(this, "통화 종료")
                     return false
                 }
                 return true
@@ -1899,8 +2111,10 @@ class PikraService : Service() {
                 !otherAppIsCapturingMic(am) && now - callLatchedAt > STUCK_COMM_MODE_RELEASE_MS
             ) {
                 callLatched = false
+                PikraState.inCall = false
                 PikraState.micInterlockText = "통화 신호 없는 오디오 모드 — 마이크 다시 사용(갇힘 해제)"
                 playEndToneOnCallEnd(now)
+                PikraAutoSync.maybeRun(this, "통화 종료")
                 return false
             }
             return true
@@ -1912,8 +2126,11 @@ class PikraService : Service() {
             callLatched = true
             callLatchedAt = now
             callNormalTicks = 0
+            PikraState.inCall = true
             // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM·STREAM_NOTIFICATION 을 원복한다.
             unmuteRecognizerBeeps()
+        } else {
+            PikraState.inCall = false
         }
         return detected
     }
@@ -2299,7 +2516,7 @@ class PikraService : Service() {
                     // 2026-12-25 실기 로그: 화면 꺼짐 작은 목소리의 입력 RMS가 18~44였는데, 게이트 25가 25 미만 구간을
                     // 전부 0으로 잘라 말이 토막나고("셋 둘 둘"·"셋 셋" 오인식) 증폭 10배로는 출력이 180~440에 그쳤다.
                     // → 묵음 게이트를 VOSK_AMP_MIN_INPUT_RMS(4)로 낮춰 거의 무음만 0으로 보내고, 최대 게인을 30배로 올린다.
-                    val silent = inRms < VOSK_AMP_MIN_INPUT_RMS
+                    val silent = inRms < PikraState.wakeVoskAmpMinRms(this@PikraService)
                     val desired = if (silent) 1.0 else (AMP_TARGET_RMS / inRms).coerceIn(1.0, VOSK_AMP_MAX_GAIN)
                     gain += (desired - gain) *
                         (if (desired > gain) AMP_ATTACK_COEF else AMP_RELEASE_COEF)
@@ -2312,7 +2529,7 @@ class PikraService : Service() {
                         sumOutSq += y * y
                     }
                     outRms = Math.sqrt(sumOutSq / read)
-                    if (inRms >= VOSK_WAKE_MIN_SPEECH_RMS) lastSpeechLikeAt = nowMs
+                    if (inRms >= PikraState.wakeVoskSpeechRms(this@PikraService)) lastSpeechLikeAt = nowMs
                 } else {
                     var sumSquares = 0.0
                     for (i in 0 until read) {
@@ -2322,7 +2539,7 @@ class PikraService : Service() {
                     }
                     val rms = Math.sqrt(sumSquares / read)
                     outRms = rms
-                    val silent = rms < MIC_GATE_RMS
+                    val silent = rms < PikraState.wakeMicGateRms(this@PikraService)
                     for (i in 0 until read) {
                         val v = if (silent) 0 else samples[i].toInt()
                         bytes[i * 2] = (v and 0xFF).toByte()
@@ -2403,7 +2620,7 @@ class PikraService : Service() {
                                         }
                                         !speechRecent -> {
                                             PikraState.voskLastIgnored =
-                                                "\"$text\" — $kindLabel 후보, 최근 말소리 크기 부족(입력 RMS < ${VOSK_WAKE_MIN_SPEECH_RMS.toInt()}) → 미발동"
+                                                "\"$text\" — $kindLabel 후보, 최근 말소리 크기 부족(입력 RMS < ${PikraState.wakeVoskSpeechRms(this@PikraService).toInt()}) → 미발동"
                                             PikraState.voskLastIgnoredAt = nowMs
                                         }
                                         else -> {
@@ -2831,7 +3048,7 @@ class PikraService : Service() {
                         }
                         val rec = fallbackRecognizer
                         if (rec != null) {
-                            val silent = rms < VOSK_AMP_MIN_INPUT_RMS
+                            val silent = rms < PikraState.wakeVoskAmpMinRms(this@PikraService)
                             val desired = if (silent) 1.0 else (AMP_TARGET_RMS / rms).coerceIn(1.0, VOSK_AMP_MAX_GAIN)
                             fallbackGain += (desired - fallbackGain) *
                                 (if (desired > fallbackGain) AMP_ATTACK_COEF else AMP_RELEASE_COEF)
@@ -2841,7 +3058,7 @@ class PikraService : Service() {
                                 fallbackBytes[i * 2] = (s and 0xFF).toByte()
                                 fallbackBytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                             }
-                            if (rms >= VOSK_WAKE_MIN_SPEECH_RMS) lastFallbackSpeechAt = nowMs
+                            if (rms >= PikraState.wakeVoskSpeechRms(this@PikraService)) lastFallbackSpeechAt = nowMs
                             val finished = try {
                                 rec.acceptWaveForm(fallbackBytes, read * 2)
                             } catch (_: Exception) {
@@ -2905,7 +3122,7 @@ class PikraService : Service() {
                 if (chunkFill < GEMINI_CHUNK_FRAMES) continue
                 // ---- 100ms 덩어리 완성 ----
                 val chunkRms = if (chunkSamples > 0) Math.sqrt(sumSqChunk / chunkSamples) else 0.0
-                val speech = chunkRms >= GEMINI_AUDIO_GATE_RMS
+                val speech = chunkRms >= PikraState.wakeGeminiGateRms(this@PikraService)
                 chunkFill = 0
                 sumSqChunk = 0.0
                 chunkSamples = 0
@@ -3082,9 +3299,11 @@ class PikraService : Service() {
             GlassesManager.GlassesCommand.PHOTO -> "사진 찍어"
             GlassesManager.GlassesCommand.VIDEO_START -> "동영상 찍어"
             GlassesManager.GlassesCommand.VIDEO_STOP -> "녹화 그만"
+            GlassesManager.GlassesCommand.EXPLAIN -> "이거 뭐야"
+            GlassesManager.GlassesCommand.DELETE_LAST -> "방금 찍은 사진 삭제"
             else -> "음성 명령"
         }
-        setGeminiResultSummary("안경 명령 감지 — \$label")
+        setGeminiResultSummary("안경 명령 감지 — ${label}")
         // 원문 대신 정해진 명령 이름만 넘긴다(안경 로그·진단에 전사 원문이 남지 않게).
         handleGlassesVoiceCommand(cmd, label, now)
     }
@@ -3097,6 +3316,8 @@ class PikraService : Service() {
      */
     private fun matchGeminiVoiceCommand(compact: String): GlassesManager.GlassesCommand? {
         if (compact.isEmpty() || compact.length > GEMINI_VOICE_CMD_MAX_LEN) return null
+        if (GEMINI_DELETE_LAST_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.DELETE_LAST
+        if (GEMINI_EXPLAIN_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.EXPLAIN
         if (GEMINI_PHOTO_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.PHOTO
         if (GEMINI_VIDEO_STOP_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.VIDEO_STOP
         if (GEMINI_VIDEO_START_CMD_REGEX.matches(compact)) return GlassesManager.GlassesCommand.VIDEO_START
@@ -3274,6 +3495,7 @@ class PikraService : Service() {
             unregisterReceiver(screenStateReceiver)
         } catch (_: Exception) {
         }
+        unregisterAutoSyncReceiver()
         if (!keepStatusOnDestroy && PikraState.engineStatus != "듣기 꺼짐") {
             PikraState.setEngineStatus("서비스 종료됨", force = true)
         }
@@ -3299,11 +3521,7 @@ class PikraService : Service() {
         } catch (_: Exception) {
         }
         toneGenerator = null
-        try {
-            endTrack?.release()
-        } catch (_: Exception) {
-        }
-        endTrack = null
+        endToneStop = true
         try {
             endToneGenerator?.release()
         } catch (_: Exception) {
@@ -3409,6 +3627,28 @@ class PikraService : Service() {
         )
         private val GEMINI_VIDEO_STOP_CMD_REGEX = Regex(
             "^(?:(?:녹화|영상|동영상|비디오|촬영)(?:을)?(?:그만|그만해|그만해요|정지|스톱|멈춰|꺼|끝|종료)|(?:그만|그만해|정지|스톱|멈춰)(?:녹화|영상|동영상))$"
+        )
+
+        /**
+         * "이거 뭐야?" — 안경 카메라로 사진을 찍어 피크라 자체 Gemini로 설명하게 한다.
+         *  · 공백·구두점을 지운 **전체 문장**이 정해진 구와 정확히 일치할 때만(오탐 방지).
+         *    "이거 뭐야"·"이거 뭐냐"·"뭐야 이거"·"방금 뭐야"·"이거 설명해 줘"·"설명해 줘" 등 + 앞에 '피크라'가 붙은 형태.
+         *  · "오늘 뭐야"·"밥 뭐야"·"이거 뭐야 하는 거야" 같은 문장은 맡지 않는다.
+         */
+        private val GEMINI_EXPLAIN_CMD_REGEX = Regex(
+            "^(?:(?:피크라|피클아|피클라)[,.，·]?)?" +
+                "(?:(?:이거|이건|이게|저거|저건|저게|그거|그건|그게|여기|방금)(?:이|가|은|는)?(?:뭐야|뭐냐|뭐지|뭐임|뭐예요|뭐에요|무엇이야|뭔데)" +
+                "|(?:뭐야|뭐냐|뭐지|뭐임)(?:이거|이건|이게|저거|그거)" +
+                "|(?:이거|이건|이게|이것)(?:좀)?설명해(?:줘|줘요|주세요|줄래)" +
+                "|설명해(?:줘|줘요|주세요))$"
+        )
+
+        /** "방금 찍은 사진 삭제" — 안경에서 방금 찍은 사진 1장을 지우고 안경 스피커로 결과를 말한다. */
+        private val GEMINI_DELETE_LAST_CMD_REGEX = Regex(
+            "^(?:(?:피크라|피클아|피클라)[,.，·]?)?" +
+                "(?:(?:방금|방금전|조금전|아까|최근에?|마지막으로?)(?:찍은|찍은거|찍은것)?(?:사진|사진을|거|것|영상|동영상을?)" +
+                "|(?:방금|최근|마지막)(?:찍은)?사진)" +
+                "(?:삭제|삭제해|삭제해줘|삭제해줘요|삭제해주세요|지워|지워줘|지워줘요|지워주세요|지우세요|없애|없애줘)$"
         )
         const val VOSK_AMP_SOURCE_NAME = "증폭 마이크(VOICE_RECOGNITION→Vosk)"
         const val AMP_MODE_VOSK_ACTIVE = "오프라인 Vosk 증폭 감지 사용 중"
@@ -3563,6 +3803,12 @@ class PikraService : Service() {
         /** 종료음 AudioTrack을 못 쓸 때 쓰는 백업 소리 길이(ms). */
         const val END_TONE_MS = 380
 
+        /** 통화가 끝나며 오디오 모드가 NORMAL로 돌아오길 종료음이 기다려 주는 최대 시간(ms) — 짧게. */
+        const val END_TONE_MODE_WAIT_MS = 250L
+
+        /** 매일 자동 가져오기 주기 점검 간격(ms). */
+        const val AUTO_SYNC_TICK_MS = 60_000L
+
         /** 직전 종료음 재생 후 이 시간(3초) 안에는 다시 울리지 않는다 — 종료 감지와 버튼 끊기가 겹쳐도 한 번만. */
         private const val END_TONE_DEDUPE_MS = 3_000L
 
@@ -3629,6 +3875,8 @@ class PikraService : Service() {
             VOSK_PHOTO_CMD_REGEX.matches(compact) ||
                 VOSK_VIDEO_START_CMD_REGEX.matches(compact) ||
                 VOSK_VIDEO_STOP_CMD_REGEX.matches(compact) ||
+                (compact.length <= GEMINI_VOICE_CMD_MAX_LEN && GEMINI_EXPLAIN_CMD_REGEX.matches(compact)) ||
+                (compact.length <= GEMINI_VOICE_CMD_MAX_LEN && GEMINI_DELETE_LAST_CMD_REGEX.matches(compact)) ||
                 (compact in STOP_ONLY_WORDS && GlassesManager.videoActive)
 
         fun start(context: Context) {

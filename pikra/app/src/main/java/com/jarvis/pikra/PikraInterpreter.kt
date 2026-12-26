@@ -9,6 +9,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,9 +24,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  * · 번역할 언어(도착 언어)만 고르면 된다 — 기본 한국어.
  * · 받아쓴 원문·번역문 텍스트는 저장하지 않는다(오디오만 주고받는다).
  * · 통역 중에는 피크라 호출어 듣기를 잠시 멈춘다(같은 마이크) — [PikraService.interpPause]/[interpResume].
- * · 재생 중에는 마이크 전송을 잠시 멈춰 스피커 소리가 다시 들어가는 울림(에코)을 줄인다.
- * · 피크라 소리 크기 설정을 번역 출력에도 같은 비율로 적용한다.
- * · 통역은 피클↔자비스 통화와 동시에 쓸 수 없다(마이크·오디오를 통화가 쓰므로).
+ *
+ * 2026-12-26 무음 수정·진단:
+ *  · [start]는 호출어 서비스에 '마이크 놓기'를 요청한 뒤, PikraService가 stopCapture()+destroySpeechRecognizer()를
+ *    **완전히 끝내고 [PikraState.interpWakeReleasedAt]을 남길 때까지** 기다렸다가 AudioRecord를 연다(최대 1.5초).
+ *    (이전엔 비동기 요청 직후 바로 마이크를 열어, 안드로이드 16에서 호출어 AudioRecord가 아직 잡고 있는 동안
+ *     연 통역 AudioRecord가 무음(0)으로 들어가는 경쟁 상태가 있었다.)
+ *  · `[통역 로그]` 지표를 PikraDiag와 통역 탭 하단 한 줄에 바로 보인다:
+ *    setupComplete/재연결/오류(키 마스킹), 마이크 routedDevice·AudioManager.mode·최근/최대 RMS·전송 청크 수,
+ *    수신 오디오 조각/바이트·피크라 소리 크기 %·AudioTrack.write() 반환값/실패 수·출력 장치·STREAM_MUSIC 볼륨.
+ *  · 받아쓴 원문·번역문 텍스트는 절대 저장·로그하지 않는다.
+ *  · AudioRecord.read() 오류(<=0)·AudioTrack.write() 실패·STREAM_MUSIC 볼륨 0·track.play() 실패를 점검·기록한다.
  */
 object PikraInterpreter {
 
@@ -68,19 +79,105 @@ object PikraInterpreter {
 
     @Volatile var lastNote: String = ""
 
+    // ---- [통역 로그] 진단 지표 (받아쓴 원문·번역문 텍스트는 절대 저장하지 않는다) ----
+    @Volatile var micReleaseMs: Long = -1L
+    @Volatile var micRoutedText: String = "-"
+    @Volatile var audioModeAtStart: String = "-"
+    @Volatile var musicVolumeText: String = "-"
+    @Volatile var rmsNow: Double = 0.0
+    @Volatile var rmsMax: Double = 0.0
+    @Volatile var sentChunks: Int = 0
+    @Volatile var sendFails: Int = 0
+    @Volatile var recvChunks: Int = 0
+    @Volatile var recvBytes: Long = 0L
+    @Volatile var playedChunks: Int = 0
+    @Volatile var writeOk: Int = 0
+    @Volatile var writeFail: Int = 0
+    @Volatile var writeLast: Int = 0
+    @Volatile var outRoutedText: String = "-"
+    @Volatile var soundVolumePercent: Int = 100
+    @Volatile var setupComplete: Boolean = false
+    @Volatile var reconnectCount: Int = 0
+    @Volatile var lastServerError: String = ""
+    @Volatile var readErrors: Int = 0
+    @Volatile var skippedNotReady: Int = 0
+    @Volatile var skippedPlaying: Int = 0
+    @Volatile var micStartOk: Boolean = false
+    @Volatile var trackPlayOk: Boolean = false
+
+    private val logLines = ArrayDeque<String>()
+    private fun appendLog(line: String) {
+        val stamped = "${SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date())} $line"
+        synchronized(logLines) {
+            logLines.addLast(stamped)
+            while (logLines.size > 80) logLines.removeFirst()
+        }
+    }
+
+    fun logSnapshot(): List<String> = synchronized(logLines) { logLines.toList() }
+
+    private fun resetStats() {
+        micReleaseMs = -1L
+        micRoutedText = "-"
+        audioModeAtStart = "-"
+        musicVolumeText = "-"
+        rmsNow = 0.0
+        rmsMax = 0.0
+        sentChunks = 0
+        sendFails = 0
+        recvChunks = 0
+        recvBytes = 0L
+        playedChunks = 0
+        writeOk = 0
+        writeFail = 0
+        writeLast = 0
+        outRoutedText = "-"
+        soundVolumePercent = 100
+        setupComplete = false
+        reconnectCount = 0
+        lastServerError = ""
+        readErrors = 0
+        skippedNotReady = 0
+        skippedPlaying = 0
+        micStartOk = false
+        trackPlayOk = false
+    }
+
+    /** 통역 탭 하단에 보이는 짧은 한 줄 지표(토글 없음 · 토스 디자인 유지). */
+    fun oneLineDiag(): String {
+        if (!running) {
+            return "지금 꺼짐 · 마지막: setup ${if (setupComplete) "완료" else "없음"} · " +
+                "전송 $sentChunks · 수신 ${recvChunks}조각/${recvBytes / 1024}KB · " +
+                "오류 ${lastServerError.ifBlank { lastError }.ifBlank { "-" }.take(40)}"
+        }
+        return "마이크 $micRoutedText · mode $audioModeAtStart · RMS ${rmsNow.toInt()}/${rmsMax.toInt()} · " +
+            "전송 $sentChunks${if (sendFails > 0) "(실패 $sendFails)" else ""} · " +
+            "수신 ${recvChunks}조각/${recvBytes / 1024}KB · 출력 $soundVolumePercent% " +
+            "(write ${writeOk}성공/${writeFail}실패 · ${outRoutedText}) · " +
+            "setup ${if (setupComplete) "완료" else "대기"} · 오류 ${lastServerError.ifBlank { "-" }.take(40)}"
+    }
+
     /** 진단 로그 한 줄. */
     fun diagLine(context: Context): String {
         val settings = "듣는 언어=${sourceLabel(context)} → 번역할 언어=${targetLabel(context)}"
-        return if (running) {
-            "듣는 중 · $settings" + (if (lastError.isNotBlank()) " · 최근 오류: ${lastError.take(120)}" else "")
-        } else {
-            "꺼짐 ($settings)"
-        }
+        val state = if (running) "듣는 중" else "꺼짐"
+        val detail = "setup=${if (setupComplete) "✓" else "✗"}·재연결=${reconnectCount}회·" +
+            "마이크=$micRoutedText·해제대기=${if (micReleaseMs >= 0) "${micReleaseMs}ms" else "타임아웃"}·" +
+            "mode=$audioModeAtStart·RMS=${rmsNow.toInt()}/${rmsMax.toInt()}·" +
+            "전송=$sentChunks(실패 $sendFails·미준비 $skippedNotReady·재생중 $skippedPlaying)·" +
+            "수신=${recvChunks}조각/${recvBytes}B·write=${writeOk}/${writeFail}(마지막 $writeLast)·" +
+            "출력=$outRoutedText·소리크기=${soundVolumePercent}%·STREAM_MUSIC=$musicVolumeText" +
+            (if (lastServerError.isNotBlank()) "·최근오류=${lastServerError.take(120)}" else "") +
+            (if (lastError.isNotBlank()) "·오류=${lastError.take(120)}" else "")
+        return "$state · $settings · $detail"
     }
 
     private const val SAMPLE_RATE = 16000
     private const val CHUNK_SAMPLES = 1600 // 100ms @16kHz
     private const val CHUNK_BYTES = CHUNK_SAMPLES * 2
+
+    /** 호출어 마이크가 완전히 닫혔다고 알려 올 때까지 기다리는 최대 시간. */
+    private const val WAKE_RELEASE_TIMEOUT_MS = 1_500L
 
     @Volatile private var appContext: Context? = null
     private var client: GeminiLiveTranslateClient? = null
@@ -93,8 +190,9 @@ object PikraInterpreter {
     @Volatile private var lastAudioWrittenAt: Long = 0L
     @Volatile private var interrupted: Boolean = false
     private var pauseWakeRequested = false
+    @Volatile private var startGeneration: Int = 0
 
-    /** 통역 시작. 키·마이크 권한이 없으면 [lastError]를 남기고 false. */
+    /** 통역 시작. 키·마이크 권한이 없으면 [lastError]를 남기고 false. 실제 마이크·연결 준비는 작업 스래드에서 한다. */
     fun start(context: Context): Boolean {
         if (running) return true
         val ctx = context.applicationContext
@@ -114,101 +212,200 @@ object PikraInterpreter {
         lastNote = ""
         interrupted = false
         ready = false
+        resetStats()
         running = true
-        statusText = "연결 중…"
+        val gen = ++startGeneration
+        val needReleaseWait = PikraState.isListening
+        statusText = if (needReleaseWait) "호출어 마이크를 놓는 중…" else "연결 준비 중…"
+        appendLog("통역 시작 요청 (호출어 듣기=${if (needReleaseWait) "켜짐 → 마이크 해제 대기" else "꺼짐"})")
 
-        // 호출어 듣기 서비스가 돌고 있으면 같은 마이크를 쓰므로 잠시 멈춘다.
-        if (PikraState.isListening) {
+        // 호출어 듣기 서비스가 돌고 있으면 같은 마이크를 쓰므로 잠시 멈추고, 완전히 닫힐 때까지 기다린다.
+        if (needReleaseWait) {
             pauseWakeRequested = true
+            PikraState.interpPauseRequestedAt = System.currentTimeMillis()
+            PikraState.interpWakeReleasedAt = 0L
             try {
                 PikraService.interpPause(ctx)
             } catch (_: Exception) {
             }
         }
-
-        val sourceCode = PikraState.getInterpSourceCode(ctx)
-        val source = if (sourceCode == SOURCE_AUTO) null else language(sourceCode)
-        val target = language(PikraState.getInterpTargetCode(ctx))
-        val instruction = GeminiLiveTranslateClient.sourceInstructionFor(
-            sourceCode,
-            source?.englishName ?: "",
-            target.englishName
-        )
-
-        // ---- 오디오 출력(AudioTrack 24kHz) ----
-        val track = createPlaybackTrack()
-        if (track == null) {
-            lastError = "소리 출력(AudioTrack)을 열지 못했어요"
-            statusText = lastError
-            running = false
-            resumeWakeIfNeeded(ctx)
-            return false
-        }
-        audioTrack = track
-        try {
-            track.play()
-        } catch (_: Exception) {
-        }
-
-        // ---- 오디오 입력(AudioRecord 16kHz) ----
-        val record = createCaptureRecord(ctx)
-        if (record == null) {
-            lastError = "마이크를 열지 못했어요"
-            statusText = lastError
-            running = false
-            try {
-                track.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                track.release()
-            } catch (_: Exception) {
-            }
-            audioTrack = null
-            resumeWakeIfNeeded(ctx)
-            return false
-        }
-        audioRecord = record
-        try {
-            record.startRecording()
-        } catch (e: Exception) {
-            lastError = "마이크를 시작하지 못했어요 (${e.javaClass.simpleName})"
-            statusText = lastError
-            running = false
-            try {
-                record.release()
-            } catch (_: Exception) {
-            }
-            audioRecord = null
-            try {
-                track.stop()
-                track.release()
-            } catch (_: Exception) {
-            }
-            audioTrack = null
-            resumeWakeIfNeeded(ctx)
-            return false
-        }
-
-        val c = GeminiLiveTranslateClient(key, target.bcp47, instruction, listener)
-        client = c
-        captureFlag.set(true)
-        audioQueue.clear()
-        c.start()
-        captureThread = Thread({ captureLoop(record) }, "pikra-interp-mic").apply {
-            priority = Thread.NORM_PRIORITY + 2
-            start()
-        }
-        playbackThread = Thread({ playbackLoop(track) }, "pikra-interp-out").apply {
-            priority = Thread.NORM_PRIORITY + 1
-            start()
-        }
+        Thread({ startInternal(ctx, gen, key, needReleaseWait) }, "pikra-interp-start").start()
         return true
+    }
+
+    private fun startInternal(ctx: Context, gen: Int, key: String, waitWakeRelease: Boolean) {
+        try {
+            // ---- 1) 호출어 마이크가 완전히 닫혔는지 확인 ----
+            if (waitWakeRelease) {
+                val reqAt = PikraState.interpPauseRequestedAt
+                val deadline = System.currentTimeMillis() + WAKE_RELEASE_TIMEOUT_MS
+                var released = false
+                while (running && gen == startGeneration && System.currentTimeMillis() < deadline) {
+                    val at = PikraState.interpWakeReleasedAt
+                    if (at >= reqAt && at > 0L) {
+                        released = true
+                        break
+                    }
+                    try {
+                        Thread.sleep(30L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                micReleaseMs = if (released) System.currentTimeMillis() - reqAt else -1L
+                appendLog(
+                    if (released) "호출어 마이크 완전 해제 확인(${micReleaseMs}ms) — 통역 마이크를 연다"
+                    else "호출어 마이크 해제 신호 없음(타임아웃 ${WAKE_RELEASE_TIMEOUT_MS}ms) — 그대로 마이크를 연다"
+                )
+                if (!running || gen != startGeneration) return
+                try {
+                    Thread.sleep(80L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            } else {
+                micReleaseMs = 0L
+                appendLog("호출어 듣기 꺼짐 — 바로 통역 마이크를 연다")
+                try {
+                    Thread.sleep(150L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+            if (!running || gen != startGeneration) return
+
+            // ---- 2) 오디오 상태 기록 (AudioManager.mode·STREAM_MUSIC 볼륨 0 여부) ----
+            recordAudioState(ctx)
+
+            val sourceCode = PikraState.getInterpSourceCode(ctx)
+            val source = if (sourceCode == SOURCE_AUTO) null else language(sourceCode)
+            val target = language(PikraState.getInterpTargetCode(ctx))
+            val instruction = GeminiLiveTranslateClient.sourceInstructionFor(
+                sourceCode,
+                source?.englishName ?: "",
+                target.englishName
+            )
+            appendLog("설정: 듣는 언어=${if (source == null) "자동 감지" else source.label} → ${target.label}")
+
+            // ---- 3) 오디오 출력(AudioTrack 24kHz) ----
+            val track = createPlaybackTrack()
+            if (track == null) {
+                failStart(ctx, "소리 출력(AudioTrack)을 열지 못했어요", gen)
+                return
+            }
+            audioTrack = track
+            trackPlayOk = try {
+                track.play()
+                true
+            } catch (e: Exception) {
+                appendLog("AudioTrack.play() 예외: ${e.javaClass.simpleName}")
+                false
+            }
+            if (!trackPlayOk) {
+                appendLog("AudioTrack.play() 실패 — state=${track.state} playState=${track.playState}")
+            } else {
+                appendLog("AudioTrack(MODE_STREAM 24k) 재생 시작 · state=${track.state} playState=${track.playState}")
+            }
+
+            // ---- 4) 오디오 입력(AudioRecord 16kHz) ----
+            val record = createCaptureRecord(ctx)
+            if (record == null) {
+                try {
+                    track.stop()
+                    track.release()
+                } catch (_: Exception) {
+                }
+                audioTrack = null
+                failStart(ctx, "마이크를 열지 못했어요", gen)
+                return
+            }
+            audioRecord = record
+            try {
+                record.startRecording()
+            } catch (e: Exception) {
+                try {
+                    record.release()
+                } catch (_: Exception) {
+                }
+                audioRecord = null
+                try {
+                    track.stop()
+                    track.release()
+                } catch (_: Exception) {
+                }
+                audioTrack = null
+                failStart(ctx, "마이크를 시작하지 못했어요 (${e.javaClass.simpleName})", gen)
+                return
+            }
+            micStartOk = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            appendLog("AudioRecord 시작 · recordingState=${record.recordingState} (RECORDING=${AudioRecord.RECORDSTATE_RECORDING}) · routed=$micRoutedText")
+
+            // ---- 5) Gemini Live Translate 클라이언트 + 캡처·재생 스래드 ----
+            val c = GeminiLiveTranslateClient(key, target.bcp47, instruction, listener)
+            client = c
+            ready = false
+            setupComplete = false
+            statusText = "연결 중…"
+            captureFlag.set(true)
+            audioQueue.clear()
+            lastAudioWrittenAt = 0L
+            c.start()
+            captureThread = Thread({ captureLoop(record) }, "pikra-interp-mic").apply {
+                priority = Thread.NORM_PRIORITY + 2
+                start()
+            }
+            playbackThread = Thread({ playbackLoop(track) }, "pikra-interp-out").apply {
+                priority = Thread.NORM_PRIORITY + 1
+                start()
+            }
+            appendLog("통역 대기 시작 — WebSocket 연결·캡처·재생 스래드 시작")
+        } catch (e: Exception) {
+            appendLog("시작 예외: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+            if (gen == startGeneration) {
+                failStart(ctx, "통역을 시작하지 못했어요 (${e.javaClass.simpleName})", gen)
+            }
+        }
+    }
+
+    private fun failStart(ctx: Context, message: String, gen: Int) {
+        if (gen != startGeneration) return
+        lastError = message
+        statusText = message
+        running = false
+        ready = false
+        captureFlag.set(false)
+        appendLog("시작 실패: $message")
+        resumeWakeIfNeeded(ctx)
+    }
+
+    private fun recordAudioState(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioModeAtStart = when (am.mode) {
+                AudioManager.MODE_NORMAL -> "NORMAL(0)"
+                AudioManager.MODE_RINGTONE -> "RINGTONE(1)"
+                AudioManager.MODE_IN_CALL -> "IN_CALL(2)"
+                AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION(3)"
+                else -> "mode=${am.mode}"
+            }
+            @Suppress("DEPRECATION")
+            val mute = am.isStreamMute(AudioManager.STREAM_MUSIC)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            musicVolumeText = "$cur/$max" + (if (mute) "(음소거)" else "")
+            if (cur <= 0 || mute) {
+                appendLog("주의: STREAM_MUSIC 볼륨이 0(또는 음소거) — 통역 소리가 들리지 않을 수 있어요 ($musicVolumeText)")
+            }
+        } catch (_: Exception) {
+            audioModeAtStart = "-"
+            musicVolumeText = "-"
+        }
+        appendLog("시작 시 오디오: mode=$audioModeAtStart · STREAM_MUSIC=$musicVolumeText")
     }
 
     /** 통역 중지 — 스트림·마이크·출력 정리 후 호출어 듣기를 다시 켠다. */
     fun stop(context: Context? = null) {
-        val wasRunning = running
+        startGeneration++
         running = false
         ready = false
         captureFlag.set(false)
@@ -267,6 +464,7 @@ object PikraInterpreter {
         }
         audioQueue.clear()
         statusText = "꺼짐"
+        appendLog("통역 중지 · setup=$setupComplete · 전송 $sentChunks · 수신 ${recvChunks}조각/${recvBytes}B · write ${writeOk}/${writeFail}")
         val ctx = context?.applicationContext ?: appContext
         if (ctx != null) resumeWakeIfNeeded(ctx)
     }
@@ -290,35 +488,46 @@ object PikraInterpreter {
         override fun onConnecting(reconnectCount: Int) {
             if (!running) return
             ready = false
+            this@PikraInterpreter.reconnectCount = reconnectCount
             statusText = if (reconnectCount > 0) "다시 연결 중… ($reconnectCount)" else "연결 중…"
+            appendLog("연결 시도 #${reconnectCount + 1}…")
         }
 
         override fun onReady(resumed: Boolean, reconnectCount: Int) {
             if (!running) return
             ready = true
+            setupComplete = true
+            this@PikraInterpreter.reconnectCount = reconnectCount
             lastError = ""
             statusText = "듣는 중 — 말하면 번역해서 읽어 줘요"
+            appendLog("setupComplete 수신 — 번역 오디오 준비 완료 (재연결 ${reconnectCount}회, 재개=${resumed})")
         }
 
         override fun onAudio(pcm: ByteArray) {
             if (!running) return
+            recvChunks++
+            recvBytes += pcm.size
             audioQueue.offer(pcm)
         }
 
         override fun onInterrupted() {
             clearPlayback()
+            appendLog("서버 interrupted — 재생 큐 비움")
         }
 
         override fun onFailure(reason: String, retryInMs: Long?, reconnectCount: Int) {
             if (!running) return
             ready = false
-            lastError = GeminiLiveWakeClient.maskKey(reason).take(160)
+            lastServerError = GeminiLiveWakeClient.maskKey(reason).take(160)
+            this@PikraInterpreter.reconnectCount = reconnectCount
             statusText = "연결 오류 — 잠시 뒤 다시 시도 (${(retryInMs ?: 1000L) / 1000}초)"
+            appendLog("연결 오류: ${lastServerError} (재시도 ${(retryInMs ?: 1000L) / 1000}초 · #$reconnectCount)")
         }
 
         override fun onGivingUp(reason: String, reconnectCount: Int) {
             if (!running) return
-            lastError = GeminiLiveWakeClient.maskKey(reason).take(160)
+            lastServerError = GeminiLiveWakeClient.maskKey(reason).take(160)
+            appendLog("연결 실패(포기): $lastServerError (재연결 ${reconnectCount}회)")
             statusText = "연결에 실패했어요 — 네트워크와 API 키를 확인해 주세요"
             stop(appContext)
             statusText = "연결에 실패했어요 — 네트워크와 API 키를 확인해 주세요"
@@ -326,6 +535,7 @@ object PikraInterpreter {
 
         override fun onNote(note: String) {
             lastNote = note
+            appendLog(note.take(160))
         }
     }
 
@@ -349,13 +559,25 @@ object PikraInterpreter {
                 )
                 if (record.state == AudioRecord.STATE_INITIALIZED) {
                     preferBuiltinMicIfConfigured(ctx, record)
+                    val dev = try {
+                        record.routedDevice
+                    } catch (_: Exception) {
+                        null
+                    }
+                    micRoutedText = if (dev != null) {
+                        PikraState.audioDeviceTypeLabel(dev.type) +
+                            "(" + (dev.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
+                    } else "미확인"
+                    appendLog("AudioRecord 열림(source=$source) · routed=${micRoutedText}")
                     return record
                 }
+                appendLog("AudioRecord 초기화 실패(source=$source · state=${record.state})")
                 try {
                     record.release()
                 } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                appendLog("AudioRecord 예외(source=$source): ${e.javaClass.simpleName}")
             }
         }
         return null
@@ -382,7 +604,10 @@ object PikraInterpreter {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuf <= 0) return null
+        if (minBuf <= 0) {
+            appendLog("AudioTrack.getMinBufferSize 실패($minBuf)")
+            return null
+        }
         val attrs = AudioAttributes.Builder()
             // USAGE_MEDIA + CONTENT_TYPE_SPEECH = 미디어 볼륨·라우팅(폰 스피커·블루투스·안경)을 그대로 탄다.
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -400,6 +625,7 @@ object PikraInterpreter {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         if (track.state != AudioTrack.STATE_INITIALIZED) {
+            appendLog("AudioTrack 초기화 실패(state=${track.state})")
             try {
                 track.release()
             } catch (_: Exception) {
@@ -410,30 +636,108 @@ object PikraInterpreter {
     }
 
     private fun captureLoop(record: AudioRecord) {
+        var rec = record
+        val ctx = appContext
         val samples = ShortArray(CHUNK_SAMPLES)
         val bytes = ByteArray(CHUNK_BYTES)
+        var lastReopenAt = 0L
         try {
             while (captureFlag.get() && running) {
                 var filled = 0
                 while (filled < CHUNK_SAMPLES && captureFlag.get() && running) {
-                    val read = record.read(samples, filled, CHUNK_SAMPLES - filled)
-                    if (read <= 0) {
-                        if (read < 0) return
+                    val read = try {
+                        rec.read(samples, filled, CHUNK_SAMPLES - filled)
+                    } catch (e: Exception) {
+                        -100
+                    }
+                    if (read < 0) {
+                        readErrors++
+                        if (readErrors == 1 || readErrors % 20 == 0) {
+                            appendLog("마이크 읽기 오류(read=$read) — 누적 ${readErrors}회")
+                        }
+                        // 잠깐 쉬고 재시도. 계속 실패하면(>=10회) 마이크를 한 번 다시 열어 본다.
+                        try {
+                            Thread.sleep(30L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        val now = System.currentTimeMillis()
+                        if (readErrors >= 10 && ctx != null && now - lastReopenAt > 3_000L) {
+                            lastReopenAt = now
+                            appendLog("마이크 재열기 시도 (누적 오류 ${readErrors}회)")
+                            try {
+                                rec.stop()
+                            } catch (_: Exception) {
+                            }
+                            try {
+                                rec.release()
+                            } catch (_: Exception) {
+                            }
+                            val nr = createCaptureRecord(ctx)
+                            if (nr != null) {
+                                try {
+                                    nr.startRecording()
+                                    rec = nr
+                                    audioRecord = nr
+                                    readErrors = 0
+                                    micStartOk = nr.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                                    appendLog("마이크 재열기 성공 · recordingState=${nr.recordingState}")
+                                } catch (e: Exception) {
+                                    appendLog("마이크 재열기 시작 실패: ${e.javaClass.simpleName}")
+                                    try {
+                                        nr.release()
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            } else {
+                                appendLog("마이크 재열기 실패(열 수 있는 마이크 없음)")
+                            }
+                        }
+                        continue
+                    }
+                    if (read == 0) {
+                        // 데이터가 아직 없음 — 바쁜 루프(busy-wait)를 막기 위해 아주 짧게 쉰다.
+                        try {
+                            Thread.sleep(5L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                         continue
                     }
                     filled += read
                 }
                 if (filled < CHUNK_SAMPLES || !running) continue
+                // RMS(16bit 선형)
+                var sum = 0.0
+                for (i in 0 until CHUNK_SAMPLES) {
+                    val v = samples[i].toDouble()
+                    sum += v * v
+                }
+                val rms = Math.sqrt(sum / CHUNK_SAMPLES)
+                rmsNow = rms
+                if (rms > rmsMax) rmsMax = rms
                 // 번역 소리가 재생 중이면 그 소리가 마이크로 다시 들어가지 않게 잠시 보내지 않는다.
-                if (isPlayingBack()) continue
-                val c = client ?: continue
-                if (!c.isReady()) continue
+                if (isPlayingBack()) {
+                    skippedPlaying++
+                    continue
+                }
+                val c = client
+                if (c == null) continue
+                if (!c.isReady()) {
+                    skippedNotReady++
+                    continue
+                }
                 for (i in 0 until CHUNK_SAMPLES) {
                     val v = samples[i].toInt()
                     bytes[i * 2] = (v and 0xFF).toByte()
                     bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
                 }
-                c.sendAudio(bytes)
+                if (c.sendAudio(bytes)) {
+                    sentChunks++
+                } else {
+                    sendFails++
+                    if (sendFails == 1 || sendFails % 20 == 0) appendLog("전송 실패 — 누적 ${sendFails}회")
+                }
             }
         } catch (_: Exception) {
         }
@@ -451,15 +755,43 @@ object PikraInterpreter {
                 val chunk = audioQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                 if (chunk.isEmpty()) continue // 깨우기 신호
                 if (!running) break
+                val ctx = appContext
+                val volPct = if (ctx != null) PikraState.getPikraSoundVolumePercent(ctx) else 100
+                soundVolumePercent = volPct
                 val scaled = applyPikraSoundGain(chunk)
                 var off = 0
                 while (off < scaled.size && running) {
-                    val written = track.write(scaled, off, scaled.size - off)
-                    if (written <= 0) break
+                    val written = try {
+                        track.write(scaled, off, scaled.size - off)
+                    } catch (e: Exception) {
+                        -100
+                    }
+                    writeLast = written
+                    if (written <= 0) {
+                        writeFail++
+                        if (writeFail == 1 || writeFail % 10 == 0) {
+                            appendLog("AudioTrack.write 실패($written) — 누적 ${writeFail}회 · playState=${track.playState}")
+                        }
+                        break
+                    }
+                    writeOk++
                     off += written
                     lastAudioWrittenAt = System.currentTimeMillis()
                 }
+                playedChunks++
                 lastAudioWrittenAt = System.currentTimeMillis()
+                // 출력 장치(routedDevice)는 처음·가끔만 기록한다.
+                if (outRoutedText == "-" || playedChunks % 20 == 1) {
+                    val d = try {
+                        track.routedDevice
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (d != null) {
+                        outRoutedText = PikraState.audioDeviceTypeLabel(d.type) +
+                            "(" + (d.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
+                    }
+                }
             }
         } catch (_: Exception) {
         }

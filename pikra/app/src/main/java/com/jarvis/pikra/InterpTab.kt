@@ -22,6 +22,7 @@ class InterpTab(private val activity: MainActivity) : PikraTab {
     private lateinit var targetValue: TextView
     private lateinit var toggleButton: TextView
     private lateinit var statusView: TextView
+    private lateinit var debugView: TextView
 
     override val view: View by lazy { build() }
 
@@ -62,6 +63,17 @@ class InterpTab(private val activity: MainActivity) : PikraTab {
             setLineSpacing(ui.dp(3).toFloat(), 1f)
         }
         content.addView(statusView)
+
+        // 짧은 한 줄 지표(토글 없음 — 토스 심플 디자인 유지): setup/전송/수신/RMS/소리크기/write/오류.
+        debugView = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(ui.sub)
+            gravity = Gravity.CENTER
+            setPadding(0, ui.dp(8), 0, 0)
+            setLineSpacing(ui.dp(2).toFloat(), 1f)
+            alpha = 0.85f
+        }
+        content.addView(debugView)
 
         content.addView(ui.hint("통역 중에는 '피크라' 호출어 듣기가 잠시 멈춰요. 피클 통화·전화와는 동시에 쓸 수 없어요."))
         content.addView(ui.spacer(24))
@@ -184,5 +196,6 @@ class InterpTab(private val activity: MainActivity) : PikraTab {
             PikraInterpreter.lastError.takeIf { it.isNotBlank() } ?: "꺼짐"
         }
         statusView.setTextColor(if (running) ui.ok else ui.sub)
+        debugView.text = PikraInterpreter.oneLineDiag()
     }
 }

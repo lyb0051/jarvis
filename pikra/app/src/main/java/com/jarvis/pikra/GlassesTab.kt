@@ -209,15 +209,16 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        deleteTitleRow.addView(ui.badge("시험용 · 미검증", false))
+        deleteTitleRow.addView(ui.badge("0x39 · 최신 사진 1장", false))
         deleteCard.addView(deleteTitleRow)
         deleteHint = TextView(activity).apply {
             textSize = 13f
             setTextColor(ui.sub)
             setPadding(0, ui.dp(8), 0, ui.dp(12))
             setLineSpacing(ui.dp(3).toFloat(), 1f)
-            text = "연구 노트 기준 삭제는 0x44 + 30 00(전송 완료 통지)로만 가능하고, 자동으로 보내면 안 돼요. " +
-                "확인 창을 거쳐 한 번만 보내고, 보낸 프레임을 로그에 남겨요. 이 안경에서 실제로 지워지는지는 아직 확인 전이에요."
+            text = "HeyCyan 삭제 명령(BC 39 … 01 <파일명>)으로 안경의 최신 사진 1장을 지워요. " +
+                "목록(/files/media.config)을 아직 안 받았으면 먼저 '사진·동영상 가져오기'를 눌러 주세요. " +
+                "보낸 프레임은 로그에 남고, 말로 하는 '방금 찍은 사진 삭제'는 삭제 후 정말 사라졌는지 다시 확인해 알려 줘요."
         }
         deleteCard.addView(deleteHint)
         deleteCard.addView(ui.dangerButton("안경 사진·동영상 삭제 (확인 필요)") { onDelete() })
@@ -296,8 +297,9 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
 
     private fun onDelete() {
         val message = "정말 안경에서 지울까요?\n\n" +
-            "· 보낼 프레임(0x44 + 30 00)은 진단 로그에 남아요.\n" +
-            "· 이 안경에서 실제로 지워지는지는 아직 확인되지 않았어요(시험용).\n" +
+            "· HeyCyan 검증된 0x39 형식(BC 39 … 01 + 파일명)으로 안경의 **최신 사진 1장**을 지워요.\n" +
+            "· 목록을 먼저 받지 않았으면 파일명을 알 수 없어 실패할 수 있어요.\n" +
+            "· 보낸 프레임은 진단 로그에 남아요.\n" +
             "· 이미 폰으로 받아 둔 파일은 그대로 남아요."
         AlertDialog.Builder(activity)
             .setTitle("안경 데이터 삭제")
@@ -305,7 +307,7 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
             .setPositiveButton("지우기") { _, _ ->
                 val frame = GlassesManager.sendDeleteCommand(activity)
                 lastDeleteFrame = frame ?: "전송 실패"
-                activity.toast(if (frame != null) "삭제 명령을 보냈어요 (시험용·미검증)" else "삭제 명령을 보내지 못했어요")
+                activity.toast(if (frame != null) "안경 최신 사진 삭제를 요청했어요 (0x39)" else "삭제 명령을 보내지 못했어요")
             }
             .setNegativeButton("취소", null)
             .show()
@@ -459,7 +461,7 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
         downloadAllButton.alpha = if (busy) 0.5f else 1f
         downloadText.text = GlassesWifi.downloadText
         if (lastDeleteFrame.isNotBlank()) {
-            deleteHint.text = "마지막 삭제 프레임: $lastDeleteFrame (시험용·미검증 · 로그에 기록됨)"
+            deleteHint.text = "마지막 삭제 프레임: $lastDeleteFrame (0x39 · 로그에 기록됨)"
         }
         val logs = GlassesManager.logSnapshot()
         logView.text = if (logs.isEmpty()) "아직 기록이 없어요" else logs.takeLast(20).joinToString("\n")

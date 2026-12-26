@@ -81,7 +81,11 @@ object GlassesManager {
     enum class GlassesCommand(val label: String, val signal: String) {
         PHOTO("사진 찍는 중…", "pikra:photo"),
         VIDEO_START("동영상 찍는 중…", "pikra:video-start"),
-        VIDEO_STOP("정지했어요", "pikra:video-stop")
+        VIDEO_STOP("정지했어요", "pikra:video-stop"),
+        /** "이거 뭐야?" — 안경으로 사진을 찍고 피크라 자체 Gemini로 설명해 안경 스피커로 읽어 준다. */
+        EXPLAIN("사진 찍고 설명하는 중…", "pikra:explain"),
+        /** "방금 찍은 사진 삭제" — 안경에서 방금 찍은 사진 1장을 지우고 결과를 말로 알린다. */
+        DELETE_LAST("방금 찍은 사진 삭제 중…", "pikra:delete-last")
     }
 
     data class FoundDevice(
@@ -160,6 +164,13 @@ object GlassesManager {
     /** 마지막으로 안경 내장 음성 녹음 시작(0x73 03 01) / 종료(0x73 0A 01)를 본 시각(진단 로그용). */
     @Volatile var lastRecordingStartAt: Long = 0L
     @Volatile var lastRecordingStopAt: Long = 0L
+
+    /** 안경 사진 촬영 완료 알림(0x73 01 계열)을 마지막으로 본 시각과 원문(진단 로그용). */
+    @Volatile var lastPhotoEventAt: Long = 0L
+    @Volatile var lastPhotoEventHex: String = ""
+
+    /** 안경 BLE 알림 구독이 끝나 실제로 연결된 순간 콜백 — 매일 자동 가져오기 트리거용. */
+    @Volatile var onConnected: (() -> Unit)? = null
 
     @Volatile var scanning: Boolean = false
     @Volatile var scanMessage: String = ""
@@ -394,11 +405,13 @@ object GlassesManager {
             GlassesCommand.PHOTO -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x01))
             GlassesCommand.VIDEO_START -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x02))
             GlassesCommand.VIDEO_STOP -> buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x03))
+            GlassesCommand.EXPLAIN, GlassesCommand.DELETE_LAST -> null
         }
         FAMILY_EYEVUE -> when (kind) {
             GlassesCommand.PHOTO -> buildEyeVueFrame(0x22, byteArrayOf(0x31))
             GlassesCommand.VIDEO_START -> buildEyeVueFrame(0x23, byteArrayOf(0x00))
             GlassesCommand.VIDEO_STOP -> buildEyeVueFrame(0x24, byteArrayOf(0x00))
+            GlassesCommand.EXPLAIN, GlassesCommand.DELETE_LAST -> null
         }
         else -> null
     }
@@ -903,6 +916,13 @@ object GlassesManager {
                         val now = SystemClock.elapsedRealtime()
                         nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
                         nextBatteryPollAt = now + BATTERY_POLL_INTERVAL_MS
+                        // 안경 BLE 연결이 완료됨 — 매일 자동 가져오기 트리거(날짜가 바뀌었거나 대기 플래그가 있으면 실행).
+                        try {
+                            val cb = onConnected
+                            if (cb != null) mainHandler.post { cb() }
+                            else appContext?.let { c -> PikraAutoSync.maybeRun(c, "안경 연결") }
+                        } catch (_: Exception) {
+                        }
                         val w = writeCharUuid
                         if (w != null) {
                             val frame = if (family == FAMILY_EYEVUE) {
@@ -1088,6 +1108,13 @@ object GlassesManager {
                             " · ${hex.take(120)}"
                     )
                 }
+                // 촬영 완료 알림(0x73 01 계열) — 15:12:42 `pikra:photo` 전송 뒤 2초 후(15:12:44)
+                // `BC 73 08 00 63 C7 01 02 00 00 00 00 00 01`(payload 01 02 …) 프레임이 실제로 도착했다.
+                payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x01 -> {
+                    lastPhotoEventAt = System.currentTimeMillis()
+                    lastPhotoEventHex = hex.take(120)
+                    appendLog("${nowTime()} 촬영 완료 알림(0x73 01): ${hex.take(120)}")
+                }
                 // 볼륨·모드 알림(공식 앱 레이아웃: 음악 [2..4], 통화 [6..8], 시스템 [10..12], 모드 [13])
                 payload.size >= 14 && (payload[0].toInt() and 0xFF) == 0x12 -> {
                     val musicCur = payload[4].toInt() and 0xFF
@@ -1193,6 +1220,17 @@ object GlassesManager {
             return false
         }
         val fam = family.ifBlank { FAMILY_HEYCYAN }
+        // "이거 뭐야?"·"방금 찍은 사진 삭제" — 여러 단계(촬영 대기 → Wi-Fi 최신 사진 → Gemini → TTS / 0x39 삭제 → 재조회)를
+        // PikraVision이 전담한다. BLE 프레임을 보내는 기존 명령과 달리 여기서는 흐름만 시작한다.
+        if (kind == GlassesCommand.EXPLAIN || kind == GlassesCommand.DELETE_LAST) {
+            lastActionText = kind.label
+            lastActionAt = now
+            saveLastAction(kind.label, now)
+            appendLog("${nowTime(now)} $source 신호 수신: ${kind.signal} → ${kind.label}")
+            if (kind == GlassesCommand.EXPLAIN) PikraVision.startExplain(context, source)
+            else PikraVision.startDeleteLast(context, source)
+            return true
+        }
         val frame = frameFor(kind, fam)
         if (frame == null) {
             val msg = "안경 계열을 몰라 명령을 보낼 수 없어요"
@@ -1208,6 +1246,7 @@ object GlassesManager {
             GlassesCommand.VIDEO_START -> true
             GlassesCommand.VIDEO_STOP -> false
             GlassesCommand.PHOTO -> videoActive
+            GlassesCommand.EXPLAIN, GlassesCommand.DELETE_LAST -> videoActive
         }
         lastActionText = kind.label
         lastActionAt = now
@@ -1273,7 +1312,30 @@ object GlassesManager {
         lastWifiErrorCode = -1
     }
 
-    /** 안경 파일 삭제(0x44 + [0x30, 0x00], 연구 노트 기준 — EyeVue 문서값, HeyCyan은 시험용·미검증). 반드시 사용자 확인 뒤에만 보낸다. */
+    /**
+     * 사진 촬영 명령을 보낸 뒤 안경의 촬영 완료 알림(0x73 01 계열)을 기다린다.
+     * [sinceAt] 이후에 도착한 알림만 인정한다. [timeoutMs] 안에 오지 않으면 false.
+     */
+    fun waitForPhotoCaptured(sinceAt: Long, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (lastPhotoEventAt >= sinceAt && lastPhotoEventAt > 0L) return true
+            try {
+                Thread.sleep(100L)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        return lastPhotoEventAt >= sinceAt && lastPhotoEventAt > 0L
+    }
+
+    /**
+     * 수동 '안경 사진·동영상 삭제' 버튼.
+     * 2026-12-26 수정: HeyCyan에 EyeVue(E09)용 `BC 44 02 00 15 B0 30 00`(미검증)을 보내던 오적용을 고쳐,
+     * HeyCyan에서 검증된 삭제 형식 `BC 39 <len> <crc16> 01 <파일명 UTF-8>`으로 바꿘다.
+     *  · 0x39는 파일명이 필요하므로 목록의 최신 사진(또는 마지막으로 찍은/가져온 파일명) 1장을 지운다.
+     *  · 파일명을 모르면 실패를 돌려준다(목록을 먼저 받게 안내). EyeVue는 기존 형식을 그대로 쓴다.
+     */
     fun sendDeleteCommand(context: Context): String? {
         init(context)
         val now = System.currentTimeMillis()
@@ -1288,17 +1350,36 @@ object GlassesManager {
             return null
         }
         val fam = family.ifBlank { FAMILY_HEYCYAN }
-        val frame = if (fam == FAMILY_EYEVUE) {
-            buildEyeVueFrame(0x44, byteArrayOf(0x30, 0x00))
-        } else {
-            buildHeyCyanFrame(0x44, byteArrayOf(0x30, 0x00))
+        if (fam == FAMILY_EYEVUE) {
+            val frame = buildEyeVueFrame(0x44, byteArrayOf(0x30, 0x00))
+            lastTxHex = toHex(frame)
+            lastTxName = "삭제(EyeVue 0x44 · $fam)"
+            lastTxAt = now
+            appendLog("${nowTime(now)} 삭제 명령(EyeVue 0x44) 전송 프레임: ${lastTxHex}")
+            enqueueOp(Op.Write(w, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
+            val msg = "삭제 명령을 보냈어요"
+            lastActionText = msg
+            lastActionAt = now
+            saveLastAction(msg, now)
+            return lastTxHex
         }
+        val name = GlassesWifi.latestPhotoName()
+        if (name.isBlank()) {
+            val msg = "삭제할 사진 이름을 알 수 없어요 — '사진·동영상 가져오기'로 목록을 먼저 받아 주세요"
+            lastActionText = msg
+            lastActionAt = now
+            saveLastAction(msg, now)
+            appendLog("${nowTime(now)} 수동 삭제 실패: 최신 사진 이름 없음")
+            PikraNotify.postAlert(context, msg)
+            return null
+        }
+        val frame = buildHeyCyanFrame(0x39, byteArrayOf(0x01) + name.toByteArray(Charsets.UTF_8))
         lastTxHex = toHex(frame)
-        lastTxName = "삭제(시험용·미검증 · $fam)"
+        lastTxName = "수동 삭제(HeyCyan 0x39 · ${name.take(40)})"
         lastTxAt = now
-        appendLog("${nowTime(now)} 삭제 명령(시험용·미검증 · $fam) 전송 프레임: ${lastTxHex}")
+        appendLog("${nowTime(now)} 수동 삭제 명령(HeyCyan 0x39) 전송: $name · ${lastTxHex}")
         enqueueOp(Op.Write(w, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
-        val msg = "삭제 명령을 보냈어요 (시험용·미검증)"
+        val msg = "안경에서 최신 사진 1장 삭제를 요청했어요 ($name)"
         lastActionText = msg
         lastActionAt = now
         saveLastAction(msg, now)

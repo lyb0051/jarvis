@@ -567,7 +567,9 @@ class PikraAccessibilityService : AccessibilityService() {
         private val SIGNAL_TOKENS = listOf(
             "pikra:video-start" to GlassesManager.GlassesCommand.VIDEO_START,
             "pikra:video-stop" to GlassesManager.GlassesCommand.VIDEO_STOP,
-            "pikra:photo" to GlassesManager.GlassesCommand.PHOTO
+            "pikra:photo" to GlassesManager.GlassesCommand.PHOTO,
+            "pikra:explain" to GlassesManager.GlassesCommand.EXPLAIN,
+            "pikra:delete-last" to GlassesManager.GlassesCommand.DELETE_LAST
         )
 
         private val NOTIFICATION_TEXT_KEYS = arrayOf(

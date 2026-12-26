@@ -203,6 +203,7 @@ class GeminiLiveTranslateClient(
             handler.post {
                 if (this@GeminiLiveTranslateClient.webSocket === webSocket && !stopped) {
                     connecting = false
+                    listener.onNote("WebSocket 열림(HTTP ${response.code}) — setup 전송")
                     sendSetup(webSocket)
                 }
             }
@@ -257,7 +258,9 @@ class GeminiLiveTranslateClient(
         } catch (_: Exception) {
             false
         }
-        if (!ok) {
+        if (ok) {
+            listener.onNote("setup 전송 — setupComplete 대기")
+        } else {
             webSocket = null
             connecting = false
             ready = false

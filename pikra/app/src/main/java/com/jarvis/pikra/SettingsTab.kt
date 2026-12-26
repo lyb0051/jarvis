@@ -21,10 +21,13 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var amplifyRow: LinearLayout
     private lateinit var glassesButtonRow: LinearLayout
     private lateinit var glassesDeleteRow: LinearLayout
+    private lateinit var autoSyncRow: LinearLayout
     private lateinit var engineAutoRow: LinearLayout
     private lateinit var engineVoskRow: LinearLayout
     private lateinit var micAutoRow: LinearLayout
     private lateinit var micBuiltinRow: LinearLayout
+    private lateinit var sensSensitiveRow: LinearLayout
+    private lateinit var sensSaveRow: LinearLayout
     private lateinit var geminiKeyInput: EditText
     private lateinit var geminiKeyStatus: TextView
     private var geminiStatusMessage: String? = null
@@ -124,6 +127,24 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             refresh()
         }
         glassesCard.addView(glassesDeleteRow)
+        glassesCard.addView(ui.divider())
+        autoSyncRow = toggleRow(
+            "매일 자동 가져오기 (날짜 변경 시)",
+            "날짜가 바뀌거나 안경이 다시 연결될 때·Wi-Fi가 켜질 때 그날 안경에서 찍은 사진·영상을 전부 폰 갤러리로 자동으로 옮겨요 · '가져온 뒤 안경에서 삭제' 설정을 그대로 따라요"
+        ) {
+            val next = !PikraState.isAutoSyncEnabled(activity)
+            PikraState.setAutoSyncEnabled(activity, next)
+            activity.toast(
+                if (next) "매일 자동 가져오기를 켰어요 (날짜가 바뀌면 자동으로 가져와요)"
+                else "매일 자동 가져오기를 껐어요"
+            )
+            if (next) {
+                PikraState.setAutoSyncPending(activity, true)
+                PikraAutoSync.maybeRun(activity, "설정 켜짐")
+            }
+            refresh()
+        }
+        glassesCard.addView(autoSyncRow)
         content.addView(glassesCard)
 
         // ---- 음성 인식 (호출어) ----
@@ -157,6 +178,21 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         ) { selectMic(PikraState.WAKE_MIC_BUILTIN) }
         micCard.addView(micBuiltinRow)
         content.addView(micCard)
+
+        // ---- 호출어 민감도 (기본: 민감 = 2026-12-26 2배 상향값 유지 / 절약 = 이전 게이트 40) ----
+        val sensCard = ui.card(padV = 6)
+        sensSensitiveRow = choiceRow(
+            "호출어 민감도: 민감 (기본 · RMS 게이트 22)",
+            "잠금 화면·작은 목소리도 잘 들어요 (2026-12-26 2배 상향한 기본값). Gemini 서버 전송이 좀 더 자주 일어나요"
+        ) { selectSensitivity(PikraState.WAKE_SENS_SENSITIVE) }
+        sensCard.addView(sensSensitiveRow)
+        sensCard.addView(ui.divider())
+        sensSaveRow = choiceRow(
+            "호출어 민감도: 절약 (RMS 게이트 40)",
+            "조용한 소리는 거의 보내지 않아 배터리·데이터를 아껴요 — 대신 작은 목소리의 호출어는 덜 잡혀요"
+        ) { selectSensitivity(PikraState.WAKE_SENS_SAVE) }
+        sensCard.addView(sensSaveRow)
+        content.addView(sensCard)
 
         val geminiCard = ui.card()
         geminiCard.addView(ui.body("Gemini API 키", 16f).apply {
@@ -401,6 +437,16 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         refresh()
     }
 
+    private fun selectSensitivity(mode: String) {
+        PikraState.setWakeSensitivity(activity, mode)
+        activity.toast(
+            if (mode == PikraState.WAKE_SENS_SAVE) "호출어 민감도: 절약 (RMS 게이트 40)"
+            else "호출어 민감도: 민감 (RMS 게이트 22, 기본)"
+        )
+        PikraService.reapplyPath(activity)
+        refresh()
+    }
+
     private fun saveGeminiKey() {
         val key = geminiKeyInput.text.toString().trim()
         if (key.isEmpty()) {
@@ -509,12 +555,21 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.setTextColor(if (deleteAfter) ui.ok else ui.sub)
             it.background = ui.rounded(if (deleteAfter) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
+        val autoSync = PikraState.isAutoSyncEnabled(activity)
+        (autoSyncRow.tag as? TextView)?.let {
+            it.text = if (autoSync) "켜짐" else "꺼짐"
+            it.setTextColor(if (autoSync) ui.ok else ui.sub)
+            it.background = ui.rounded(if (autoSync) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
         val engineMode = PikraState.getWakeEngineMode(activity)
         (engineAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_AUTO) }
         (engineVoskRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_VOSK) }
         val micMode = PikraState.getWakeMicMode(activity)
         (micAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, micMode == PikraState.WAKE_MIC_AUTO) }
         (micBuiltinRow.tag as? TextView)?.let { applyChoiceBadge(it, micMode == PikraState.WAKE_MIC_BUILTIN) }
+        val sensMode = PikraState.getWakeSensitivity(activity)
+        (sensSensitiveRow.tag as? TextView)?.let { applyChoiceBadge(it, sensMode == PikraState.WAKE_SENS_SENSITIVE) }
+        (sensSaveRow.tag as? TextView)?.let { applyChoiceBadge(it, sensMode == PikraState.WAKE_SENS_SAVE) }
         if (::soundVolumeSeek.isInitialized) {
             val vol = PikraState.getPikraSoundVolumePercent(activity)
             if (soundVolumeSeek.progress != vol) soundVolumeSeek.progress = vol

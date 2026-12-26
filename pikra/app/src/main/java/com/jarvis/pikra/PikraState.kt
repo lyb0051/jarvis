@@ -582,6 +582,8 @@ object PikraState {
     /** AudioDeviceInfo.type → 진단용 짧은 이름. */
     fun audioDeviceTypeLabel(type: Int): String = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_MIC -> "내장 마이크"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "내장 스피커"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "수화부(이어피스)"
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "블루투스 통화 마이크(SCO)"
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "블루투스(A2DP)"
         AudioDeviceInfo.TYPE_WIRED_HEADSET -> "유선 헤드셋"
@@ -651,4 +653,108 @@ object PikraState {
     fun clearGeminiApiKey(context: Context) {
         secretPrefs(context).edit().remove(KEY_GEMINI_API_KEY).apply()
     }
+
+    // ---- 호출어 민감도 선택 (2026-12-26: 배터리 절약 ↔ 민감, 기본은 민감) ----
+    //  '민감'(기본): e6d2e65에서 올린 값(게이트 22 등, 약 2배 민감 — 잠금 화면 작은 목소리용).
+    //  '절약': 이전 값(게이트 40 등)으로 되돌려 조용한 소리에 서버를 덜 깨운다.
+    const val WAKE_SENS_SENSITIVE = "sensitive"
+    const val WAKE_SENS_SAVE = "save"
+    private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity_v1"
+
+    fun getWakeSensitivity(context: Context): String {
+        val v = prefs(context).getString(KEY_WAKE_SENSITIVITY, WAKE_SENS_SENSITIVE) ?: WAKE_SENS_SENSITIVE
+        return if (v == WAKE_SENS_SAVE) WAKE_SENS_SAVE else WAKE_SENS_SENSITIVE
+    }
+
+    fun setWakeSensitivity(context: Context, value: String) {
+        val v = if (value == WAKE_SENS_SAVE) WAKE_SENS_SAVE else WAKE_SENS_SENSITIVE
+        prefs(context).edit().putString(KEY_WAKE_SENSITIVITY, v).apply()
+    }
+
+    fun isWakeSensitivitySave(context: Context): Boolean = getWakeSensitivity(context) == WAKE_SENS_SAVE
+
+    /** Gemini Live 오디오 게이트 RMS: 민감 22 / 절약 40. */
+    fun wakeGeminiGateRms(context: Context): Double = if (isWakeSensitivitySave(context)) 40.0 else 22.0
+
+    /** 구글/Vosk 마이크 묵음 게이트 RMS: 민감 28 / 절약 50. */
+    fun wakeMicGateRms(context: Context): Double = if (isWakeSensitivitySave(context)) 50.0 else 28.0
+
+    /** Vosk 말소리 기준 RMS: 민감 9 / 절약 15. */
+    fun wakeVoskSpeechRms(context: Context): Double = if (isWakeSensitivitySave(context)) 15.0 else 9.0
+
+    /** Vosk 증폭 묵음 게이트 RMS: 민감 2 / 절약 4. */
+    fun wakeVoskAmpMinRms(context: Context): Double = if (isWakeSensitivitySave(context)) 4.0 else 2.0
+
+    fun wakeSensitivityLabel(context: Context): String =
+        if (isWakeSensitivitySave(context)) "절약 (RMS 게이트 ${wakeGeminiGateRms(context).toInt()})"
+        else "민감 (기본 · RMS 게이트 ${wakeGeminiGateRms(context).toInt()})"
+
+    // ---- 매일 자동 가져오기 (날짜 변경·재연결·Wi-Fi 켜짐) ----
+    // 2026-12-26 영빈님: "그날 안경에서 찍은거 전부 내폰 갤러리로 넘겨줘, 날이 바뀌고 자동으로, 와이파이 없으면 켜질때."
+    private const val KEY_AUTO_SYNC_ENABLED = "glasses_auto_sync_enabled_v1"
+    private const val KEY_AUTO_SYNC_LAST_DATE = "glasses_auto_sync_last_date"
+    private const val KEY_AUTO_SYNC_PENDING = "glasses_auto_sync_pending"
+    private const val KEY_AUTO_SYNC_RETRY_AT = "glasses_auto_sync_retry_at"
+
+    /** 진단 로그에 한 줄로 보이는 마지막 자동 동기화 결과. */
+    @Volatile
+    var lastAutoSyncNote: String = ""
+
+    fun isAutoSyncEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_SYNC_ENABLED, true)
+
+    fun setAutoSyncEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_SYNC_ENABLED, enabled).apply()
+    }
+
+    fun getLastAutoSyncDate(context: Context): String =
+        prefs(context).getString(KEY_AUTO_SYNC_LAST_DATE, "") ?: ""
+
+    fun setLastAutoSyncDate(context: Context, date: String) {
+        prefs(context).edit().putString(KEY_AUTO_SYNC_LAST_DATE, date).apply()
+    }
+
+    fun isAutoSyncPending(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_SYNC_PENDING, false)
+
+    fun setAutoSyncPending(context: Context, pending: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_SYNC_PENDING, pending).apply()
+    }
+
+    fun getAutoSyncRetryAt(context: Context): Long = prefs(context).getLong(KEY_AUTO_SYNC_RETRY_AT, 0L)
+
+    fun setAutoSyncRetryAt(context: Context, at: Long) {
+        prefs(context).edit().putLong(KEY_AUTO_SYNC_RETRY_AT, at).apply()
+    }
+
+    fun todayDateString(now: Long = System.currentTimeMillis()): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.KOREA).format(Date(now))
+
+    // ---- 통화·종료음 진단 (재생 순간의 오디오 모드·SCO·출력 장치·write 결과) ----
+    @Volatile
+    var lastEndToneDiag: String = ""
+
+    // ---- 실시간 통역: 호출어 마이크 완전 해제 핸드셰이크 ----
+    /** 통역 시작 요청 시각 — [interpWakeReleasedAt]이 이 값 이상이면 호출어 마이크가 완전히 닫힌 것. */
+    @Volatile
+    var interpPauseRequestedAt: Long = 0L
+
+    /** PikraService가 통역 시작 요청을 받아 호출어 AudioRecord·인식기를 완전히 닫은 시각. */
+    @Volatile
+    var interpWakeReleasedAt: Long = 0L
+
+    /** 서비스가 지금 통역을 위해 호출어 듣기를 멈춘 상태인지. */
+    @Volatile
+    var interpPausedByService: Boolean = false
+
+    /** PikraService의 isInCall() 최신 결과 — 자동 동기화가 통화 중을 피할 때 쓴다. */
+    @Volatile
+    var inCall: Boolean = false
+
+    // ---- 사진 설명("이거 뭐야?")·방금 찍은 사진 삭제 진단 한 줄 (사진 내용·설명 원문은 저장하지 않는다) ----
+    @Volatile
+    var lastVisionNote: String = ""
+
+    @Volatile
+    var lastVisionNoteAt: Long = 0L
 }

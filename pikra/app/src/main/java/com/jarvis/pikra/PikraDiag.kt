@@ -120,7 +120,7 @@ object PikraDiag {
         }
     }
 
-    /** 최근 Gemini 인식 결과 요약 한 줄 — 전사 원문은 남기지 않고 요약과 시각만 보인다. */
+    /** 최근 Gemini 인식 결과 요약 한 줄 — 화면에는 전사 원문 없이 요약과 시각만 보인다([호출어 원문 로그]는 진단 내보내기 전용). */
     private fun geminiResultLine(now: Long): String {
         val at = PikraState.geminiLastResultAt
         val summary = PikraState.geminiLastResultSummary
@@ -245,6 +245,9 @@ object PikraDiag {
         for (line in stateLines(context)) sb.appendLine(line)
         sb.appendLine("[기록]")
         sb.appendLine(recentRecords(context))
+        sb.appendLine("[호출어 원문 로그]")
+        val wakeOrigins = PikraService.wakeOriginLogSnapshot()
+        if (wakeOrigins.isEmpty()) sb.appendLine("(아직 없음)") else for (line in wakeOrigins) sb.appendLine(line)
         sb.appendLine("[권한]")
         sb.appendLine("마이크: ${if (PikraPerms.hasMic(context)) "허용" else "꺼짐"}")
         sb.appendLine("알림: ${if (PikraPerms.hasNotification(context)) "허용" else "꺼짐"}")

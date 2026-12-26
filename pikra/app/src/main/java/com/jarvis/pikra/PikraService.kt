@@ -3468,7 +3468,8 @@ class PikraService : Service() {
         }
     }
 
-    /** Gemini 인식 결과 요약만 남긴다 — 받아쓴 원문은 절대 저장·기록하지 않는다. */
+    /** Gemini 인식 결과 요약만 남긴다 — 일반 대화·명령의 받아쓴 원문은 저장·기록하지 않는다.
+     *  (호출어 매칭·유사어 판정으로 분류된 원문만 [recordWakeOrigin]이 진단용 링 버퍼에 남긴다.) */
     private fun setGeminiResultSummary(summary: String) {
         PikraState.geminiLastResultSummary = summary
         PikraState.geminiLastResultAt = System.currentTimeMillis()
@@ -3479,10 +3480,23 @@ class PikraService : Service() {
         text.replace(WHITESPACE_REGEX, "")
             .trim('.', ',', '!', '?', '~', '…', '"', '\'', '“', '”', '‘', '’', '·', '-')
 
-    /** 호출어처럼 보이는 조각(피크·피클·크라·켜라)이 들어 있는지 — 진단 요약 분류용(원문 미저장). */
+    /** 호출어처럼 보이는 조각(피크·피클·크라·켜라)이 들어 있는지 — 진단 요약 분류용. */
     private fun looksWakeLike(compact: String): Boolean =
         compact.contains("피크") || compact.contains("피클") ||
             compact.contains("크라") || compact.contains("켜라")
+
+    /**
+     * 호출어 판정에 쓰인 Gemini 받아쓴 원문을 진단 로그 링 버퍼([wakeOriginLogs])에 남긴다.
+     *  · 호출어 매칭(발동·쿨다운 중 감지)과 유사어(호출어 아님) 판정에만 쓴다.
+     *  · 일반 대화·안경 명령·통역·사진 설명 원문은 여기로 넘기지 않는다.
+     *  · 한 줄로 펴고 [WAKE_ORIGIN_TEXT_MAX]자로 잘라 최근 [WAKE_ORIGIN_LOG_MAX]건만 보관한다.
+     */
+    private fun recordWakeOrigin(kind: String, original: String, at: Long, len: Int) {
+        val oneLine = original.replace(WHITESPACE_REGEX, " ").trim()
+        val clipped = if (oneLine.length > WAKE_ORIGIN_TEXT_MAX) oneLine.take(WAKE_ORIGIN_TEXT_MAX) + "…" else oneLine
+        val escaped = clipped.replace("\"", "\\\"")
+        appendWakeOriginLog("${PikraDiag.formatTime(at)} · $kind · 원문=\"$escaped\" (${len}자)")
+    }
 
     /** 발동 직후 interim 확인 상태를 비운다. */
     private fun resetGeminiInterimWake() {
@@ -3509,7 +3523,10 @@ class PikraService : Service() {
         val wake = GEMINI_WAKE_REGEX.matches(compact)
         if (wake) {
             if (now < cooldownUntil) {
-                if (isFinal) setGeminiResultSummary("호출어 감지 (${len}자) · 쿨다운 중")
+                if (isFinal) {
+                    recordWakeOrigin("호출어 매칭(쿨다운 중 · final)", cleaned, now, len)
+                    setGeminiResultSummary("호출어 감지 (${len}자) · 쿨다운 중")
+                }
                 return
             }
             if (isFinal) {
@@ -3517,6 +3534,7 @@ class PikraService : Service() {
                 PikraState.lastMatchedText = "호출어 (Gemini final)"
                 PikraState.lastMatchedAt = now
                 setGeminiResultSummary("호출어 감지 — 피크라 (final)")
+                recordWakeOrigin("호출어 매칭(발동 · final)", cleaned, now, len)
                 cooldownUntil = now + WAKE_COOLDOWN_MS
                 triggerPickleCall()
                 return
@@ -3532,6 +3550,7 @@ class PikraService : Service() {
                 PikraState.lastMatchedText = "호출어 (Gemini interim)"
                 PikraState.lastMatchedAt = now
                 setGeminiResultSummary("호출어 감지 — 피크라 (interim ${GEMINI_INTERIM_CONFIRM_COUNT}회 연속)")
+                recordWakeOrigin("호출어 매칭(발동 · interim ${GEMINI_INTERIM_CONFIRM_COUNT}회 연속)", cleaned, now, len)
                 cooldownUntil = now + WAKE_COOLDOWN_MS
                 triggerPickleCall()
             } else {
@@ -3546,17 +3565,23 @@ class PikraService : Service() {
         }
         resetGeminiInterimWake()
         if (now < cooldownUntil) {
-            setGeminiResultSummary(if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자) · 쿨다운 중" else "명령 아님 (잡음/일반말, ${len}자) · 쿨다운 중")
+            val wakeLike = looksWakeLike(compact)
+            if (wakeLike) recordWakeOrigin("유사어(호출어 아님)", cleaned, now, len)
+            setGeminiResultSummary(if (wakeLike) "호출어 아님 (유사어, ${len}자) · 쿨다운 중" else "명령 아님 (잡음/일반말, ${len}자) · 쿨다운 중")
             return
         }
         if (now < pausedUntil || isInCall() || now < voiceCommandCooldownUntil) {
-            setGeminiResultSummary(if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자)" else "명령 아님 (잡음/일반말, ${len}자)")
+            val wakeLike = looksWakeLike(compact)
+            if (wakeLike) recordWakeOrigin("유사어(호출어 아님)", cleaned, now, len)
+            setGeminiResultSummary(if (wakeLike) "호출어 아님 (유사어, ${len}자)" else "명령 아님 (잡음/일반말, ${len}자)")
             return
         }
         val cmd = matchGeminiVoiceCommand(compact)
         if (cmd == null) {
+            val wakeLike = looksWakeLike(compact)
+            if (wakeLike) recordWakeOrigin("유사어(호출어 아님)", cleaned, now, len)
             setGeminiResultSummary(
-                if (looksWakeLike(compact)) "호출어 아님 (유사어, ${len}자)"
+                if (wakeLike) "호출어 아님 (유사어, ${len}자)"
                 else "명령 아님 (잡음/일반말, ${len}자)"
             )
             return
@@ -3871,6 +3896,12 @@ class PikraService : Service() {
         const val GEMINI_TAIL_CHUNKS = 10
         const val GEMINI_KEEPALIVE_MS = 60_000L
         const val GEMINI_VOICE_CMD_MAX_LEN = 16
+
+        /** 호출어 판정 원문 로그 — 오인식 원인 추적용. 최근 이만큼만 링 버퍼로 보관한다. */
+        const val WAKE_ORIGIN_LOG_MAX = 10
+
+        /** 호출어 원문 로그에 남기는 한 줄 최대 글자 수(넘으면 잘라서 남긴다). */
+        const val WAKE_ORIGIN_TEXT_MAX = 120
 
         /**
          * Gemini Live 실시간 인식 결과의 호출어 — **오발동 방지 최우선**이라 아주 좁게 잡는다.
@@ -4217,6 +4248,19 @@ class PikraService : Service() {
                     Intent(context, PikraService::class.java).apply { action = ACTION_INTERP_RESUME }
                 )
             } catch (_: Exception) {
+            }
+        }
+
+        /** 호출어 매칭·유사어 판정의 Gemini 받아쓴 원문(최대 [WAKE_ORIGIN_LOG_MAX]건). 진단 내보내기 전용. */
+        private val wakeOriginLogs = ArrayDeque<String>()
+
+        /** [호출어 원문 로그] 섹션용 스냅샷 — 오래된 것부터 최신 순. */
+        fun wakeOriginLogSnapshot(): List<String> = synchronized(wakeOriginLogs) { wakeOriginLogs.toList() }
+
+        private fun appendWakeOriginLog(line: String) {
+            synchronized(wakeOriginLogs) {
+                wakeOriginLogs.addLast(line)
+                while (wakeOriginLogs.size > WAKE_ORIGIN_LOG_MAX) wakeOriginLogs.removeFirst()
             }
         }
     }

@@ -274,13 +274,16 @@ object PikraDiag {
         }
         sb.appendLine("[안경 Wi-Fi 가져오기]")
         sb.appendLine("단계: ${GlassesWifi.stage} · 연결: ${if (GlassesWifi.wifiConnected) "연결됨(${GlassesWifi.wifiNetworkName})" else "끊김"}")
+        sb.appendLine("연결 상태: ${GlassesWifi.linkStateText.ifBlank { "-" }} · 방식: ${GlassesWifi.transportText.ifBlank { "-" }}")
         sb.appendLine("목록 경로: ${GlassesWifi.listPath.ifBlank { "-" }} · 파일 ${GlassesWifi.files.size}개")
+        sb.appendLine("썸네일: ${GlassesWifi.thumbText.ifBlank { if (GlassesWifi.thumbBusy) "불러오는 중" else "-" }}")
+        sb.appendLine("가져온 뒤 안경에서 삭제: ${if (PikraState.isDeleteAfterDownloadEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("다운로드: ${GlassesWifi.downloadText.ifBlank { "-" }}")
         if (GlassesWifi.lastError.isNotBlank()) sb.appendLine("오류: ${GlassesWifi.lastError}")
         sb.appendLine("[안경·문자 로그]")
         for (line in GlassesManager.logSnapshot().takeLast(40)) sb.appendLine(line)
         sb.appendLine("[Wi-Fi 로그]")
-        for (line in GlassesWifi.logSnapshot().takeLast(30)) sb.appendLine(line)
+        for (line in GlassesWifi.logSnapshot().takeLast(45)) sb.appendLine(line)
         return sb.toString().trimEnd()
     }
 

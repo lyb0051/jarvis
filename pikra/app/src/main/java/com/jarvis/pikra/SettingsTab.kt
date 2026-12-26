@@ -20,6 +20,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var alwaysOfflineRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
     private lateinit var glassesButtonRow: LinearLayout
+    private lateinit var glassesDeleteRow: LinearLayout
     private lateinit var engineAutoRow: LinearLayout
     private lateinit var engineVoskRow: LinearLayout
     private lateinit var micAutoRow: LinearLayout
@@ -109,6 +110,20 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             refresh()
         }
         glassesCard.addView(glassesButtonRow)
+        glassesCard.addView(ui.divider())
+        glassesDeleteRow = toggleRow(
+            "가져온 뒤 안경에서 삭제",
+            "폰에 저장이 확인된 사진·동영상만 안경에서 지워요 · 실패한 파일은 절대 지우지 않아요 (기본 켜짐)"
+        ) {
+            val next = !PikraState.isDeleteAfterDownloadEnabled(activity)
+            PikraState.setDeleteAfterDownloadEnabled(activity, next)
+            activity.toast(
+                if (next) "가져온 뒤 안경에서 삭제를 켰어요 (저장 성공한 파일만)"
+                else "가져온 뒤 안경에서 삭제를 껐어요"
+            )
+            refresh()
+        }
+        glassesCard.addView(glassesDeleteRow)
         content.addView(glassesCard)
 
         // ---- 음성 인식 (호출어) ----
@@ -487,6 +502,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (glassesButton) "켜짐" else "꺼짐"
             it.setTextColor(if (glassesButton) ui.ok else ui.sub)
             it.background = ui.rounded(if (glassesButton) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val deleteAfter = PikraState.isDeleteAfterDownloadEnabled(activity)
+        (glassesDeleteRow.tag as? TextView)?.let {
+            it.text = if (deleteAfter) "켜짐" else "꺼짐"
+            it.setTextColor(if (deleteAfter) ui.ok else ui.sub)
+            it.background = ui.rounded(if (deleteAfter) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
         val engineMode = PikraState.getWakeEngineMode(activity)
         (engineAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_AUTO) }

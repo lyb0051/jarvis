@@ -3377,7 +3377,9 @@ class PikraService : Service() {
         /** Gemini 경로 오디오 게이트: 16kHz mono PCM(20ms=320샘플) 100ms(5프레임=3,200B) 덩어리. */
         const val GEMINI_FRAME_SAMPLES = 320
         const val GEMINI_CHUNK_FRAMES = 5
-        const val GEMINI_AUDIO_GATE_RMS = 40.0
+        /** 2026-12-26: 잠금 화면 작은 목소리(RMS 18~44)가 Gemini로 잘 안 실리던 문제 → 게이트 40→22 (약 1.8배 민감).
+         *  호출어 판정 정밀도(GEMINI_WAKE_REGEX·interim 2회 확인)는 그대로 둔다. */
+        const val GEMINI_AUDIO_GATE_RMS = 22.0
         const val GEMINI_PREROLL_CHUNKS = 5
         const val GEMINI_TAIL_CHUNKS = 10
         const val GEMINI_KEEPALIVE_MS = 60_000L
@@ -3464,10 +3466,11 @@ class PikraService : Service() {
             (VOSK_WAKE_PHRASES + VOSK_CMD_PHRASES + VOSK_WAKE_DISTRACTORS + listOf("[unk]", "<UNK>"))
                 .joinToString(prefix = "[", postfix = "]", separator = ", ") { "\"$it\"" }
 
-        /** 2026-12-25 실기(화면 꺼짐 작은 목소리 입력 RMS 18~44) 반영: 최대 게인 10→30배, 묵음 게이트 25→4, 말소리 기준 45→15. */
+        /** 2026-12-25 실기(화면 꺼짐 작은 목소리 입력 RMS 18~44) 반영: 최대 게인 10→30배, 묵음 게이트 25→4, 말소리 기준 45→15.
+         *  2026-12-26: 잠금 화면 호출 민감도 1.5~2배 상향 — 묵음 게이트 4→2, 말소리 기준 15→9 (정밀도 기준 conf 0.60 등은 유지). */
         const val VOSK_AMP_MAX_GAIN = 30.0
-        const val VOSK_AMP_MIN_INPUT_RMS = 4.0
-        const val VOSK_WAKE_MIN_SPEECH_RMS = 15.0
+        const val VOSK_AMP_MIN_INPUT_RMS = 2.0
+        const val VOSK_WAKE_MIN_SPEECH_RMS = 9.0
         const val VOSK_WAKE_SPEECH_WINDOW_MS = 2_000L
         const val VOSK_WAKE_MIN_CONF = 0.60
         const val SCREEN_OFF_VOSK_FAIL_BACKOFF_MS = 60_000L
@@ -3581,9 +3584,10 @@ class PikraService : Service() {
         /** RMS 표시를 갱신하는 최소 간격(0.2~0.3초 — 화면이 너무 자주 흔들리지 않게). */
         const val RMS_UPDATE_INTERVAL_MS = 250L
 
-        /** 프리게인과 묵음 게이트. 0.1.1: 게이트를 130→50으로 낮춰 작은 목소리·먼 거리·블루투스 마이크도 Vosk에 들어가게. */
+        /** 프리게인과 묵음 게이트. 0.1.1: 게이트를 130→50으로 낮춰 작은 목소리·먼 거리·블루투스 마이크도 Vosk에 들어가게.
+         *  2026-12-26: 50→28 (약 1.8배 민감, 잠금 화면 작은 목소리용). */
         const val MIC_GAIN = 2.0f
-        const val MIC_GATE_RMS = 50.0
+        const val MIC_GATE_RMS = 28.0
 
         /**
          * '피크라' 호출어 변형(구글 SpeechRecognizer 실기 오인식 대응).

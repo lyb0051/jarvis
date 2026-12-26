@@ -1305,6 +1305,34 @@ object GlassesManager {
         return lastTxHex
     }
 
+    /**
+     * 안경에서 파일 **하나** 삭제 — HeyCyan 벤더 SDK(glasses_sdk_20250723_v01.aar, FileHandle.executeFileDelete)와
+     * 같은 프레임: `BC 39 <len> <crc16> 01 <파일명 UTF-8>` (payload = 0x01 + 이름).
+     * 자동 삭제(가져오기 성공한 파일만)와 파일 지정 삭제가 이 경로를 쓴다. 반환값은 보낸 프레임 hex(실패 null).
+     * 안경이 실제로 지웠는지 확인하는 응답은 아직 확인되지 않았다(시험용 기록).
+     */
+    fun sendDeleteFileCommand(context: Context, fileName: String): String? {
+        init(context)
+        val now = System.currentTimeMillis()
+        val fam = family.ifBlank { FAMILY_HEYCYAN }
+        val w = (if (fam == FAMILY_EYEVUE) (evWriteCharUuid ?: writeCharUuid) else (hcWriteCharUuid ?: writeCharUuid)) ?: writeCharUuid
+        val clean = fileName.replace("\\", "/").substringAfterLast('/')
+        if (!connected || w == null || clean.isBlank()) {
+            appendLog("${nowTime(now)} 파일 삭제 명령 실패(BLE 끊김 또는 이름 없음): ${clean.ifBlank { fileName }}")
+            return null
+        }
+        val frame = if (fam == FAMILY_EYEVUE) {
+            buildEyeVueFrame(0x44, byteArrayOf(0x30, 0x00))
+        } else {
+            buildHeyCyanFrame(0x39, byteArrayOf(0x01) + clean.toByteArray(Charsets.UTF_8))
+        }
+        sendFrameToChar(w, frame, "파일 삭제(${clean.take(40)})")
+        lastActionText = "안경에서 삭제 요청: $clean"
+        lastActionAt = now
+        appendLog("${nowTime(now)} 안경 파일 삭제 명령($fam, 0x39) 전송: $clean · ${toHex(frame)}")
+        return toHex(frame)
+    }
+
     /** Wi-Fi 전송 정지(HeyCyan 0x41 모드 09 / EyeVue는 문서상 정지 명령 없음 — 기록만). */
     fun stopWifiTransfer(context: Context): Boolean {
         init(context)

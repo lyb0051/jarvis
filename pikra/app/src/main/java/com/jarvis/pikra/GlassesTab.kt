@@ -1,11 +1,14 @@
 package com.jarvis.pikra
 
 import android.app.AlertDialog
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.CheckBox
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -36,10 +39,13 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
     private lateinit var downloadSelectedButton: TextView
     private lateinit var downloadAllButton: TextView
     private lateinit var downloadText: TextView
+    private lateinit var thumbButton: TextView
+    private lateinit var thumbText: TextView
     private lateinit var deleteHint: TextView
     private lateinit var logView: TextView
 
     private var renderedVersion = -1
+    private var renderedThumbVersion = -1
     private var renderedDevicesSignature = ""
     private val selected = LinkedHashSet<String>()
     private var lastDeleteFrame = ""
@@ -125,7 +131,7 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
         mediaCard.addView(ui.body("안경에 들어 있는 사진과 동영상", 17f).apply {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         })
-        mediaCard.addView(ui.hint("안경의 Wi-Fi로 목록을 받아 와요. 받은 파일은 Pictures/자비스 안경(사진), Movies/자비스 안경(동영상)에 저장돼요."))
+        mediaCard.addView(ui.hint("안경의 Wi-Fi로 목록을 받아 와요. 한 줄에 3장씩 앨범처럼 보여 주고, 받은 파일은 Pictures/자비스 안경(사진)·Movies/자비스 안경(동영상)·Music/자비스 안경(소리)에 저장돼요. '썸네일 불러오기'를 누르면 사진이 실제로 보여요(사진 원본을 받아 축소본만 캐시)."))
         mediaStatus = TextView(activity).apply {
             textSize = 14f
             setTextColor(ui.sub)
@@ -155,6 +161,20 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
             setPadding(0, ui.dp(8), 0, 0)
         }
         mediaCard.addView(filesContainer)
+
+        thumbButton = ui.smallButton("썸네일 불러오기") { GlassesWifi.loadThumbnails(activity) }
+        thumbButton.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = ui.dp(8) }
+        thumbButton.visibility = View.GONE
+        mediaCard.addView(thumbButton)
+        thumbText = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(ui.sub)
+            setPadding(0, ui.dp(6), 0, 0)
+        }
+        mediaCard.addView(thumbText)
 
         selectionRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -388,6 +408,7 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
             GlassesWifi.stage == "connecting" -> "안경 Wi-Fi 연결 중…"
             GlassesWifi.stage == "listing" -> "파일 목록 받는 중…"
             GlassesWifi.stage == "downloading" -> "내려받는 중…"
+            GlassesWifi.thumbBusy -> "썸네일 불러오는 중…"
             else -> "사진·동영상 가져오기"
         }
         cancelButton.visibility = if (busy || GlassesWifi.wifiConnected) View.VISIBLE else View.GONE
@@ -412,10 +433,25 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
         if (renderedVersion != GlassesWifi.filesVersion) {
             renderedVersion = GlassesWifi.filesVersion
             selected.clear()
+            renderedThumbVersion = GlassesWifi.thumbVersion
+            rebuildFileList()
+        } else if (renderedThumbVersion != GlassesWifi.thumbVersion) {
+            renderedThumbVersion = GlassesWifi.thumbVersion
             rebuildFileList()
         }
         filesEmpty.visibility = if (GlassesWifi.files.isEmpty()) View.VISIBLE else View.GONE
         selectionRow.visibility = if (GlassesWifi.files.isEmpty()) View.GONE else View.VISIBLE
+        val photoCount = GlassesWifi.files.count { it.isPhoto }
+        val missingThumbs = if (photoCount > 0) GlassesWifi.missingThumbCount(activity) else 0
+        thumbButton.visibility = if (photoCount > 0) View.VISIBLE else View.GONE
+        thumbButton.isEnabled = !busy && missingThumbs > 0
+        thumbButton.alpha = if (!busy && missingThumbs > 0) 1f else 0.5f
+        thumbButton.text = when {
+            photoCount == 0 -> "썸네일 불러오기"
+            missingThumbs == 0 -> "썸네일 준비됨 (${photoCount}장)"
+            else -> "썸네일 불러오기 (${missingThumbs}장 · 사진 원본을 받아 축소본만 캐시)"
+        }
+        thumbText.text = GlassesWifi.thumbText
         downloadSelectedButton.text = "선택한 파일 받기 (${selected.size})"
         downloadSelectedButton.isEnabled = selected.isNotEmpty() && !busy
         downloadSelectedButton.alpha = if (selected.isNotEmpty() && !busy) 1f else 0.5f
@@ -429,43 +465,167 @@ class GlassesTab(private val activity: MainActivity) : PikraTab {
         logView.text = if (logs.isEmpty()) "아직 기록이 없어요" else logs.takeLast(20).joinToString("\n")
     }
 
+    /** 앨범 격자 — 한 줄에 3칸. 각 칸은 왼쪽에 아주 작은 촬영 일시(파일명 숫자 대신 “12/24 23:25”), 오른쪽에 정사각형 썸네일. */
     private fun rebuildFileList() {
         filesContainer.removeAllViews()
         val list = GlassesWifi.files
-        for ((idx, f) in list.withIndex()) {
+        if (list.isEmpty()) return
+        // 화면 폭에서 3칸 폭을 계산: 바깥 여백 20+20 + 카드 안쪽 20+20 + 칸 사이 8dp*2
+        val dm = activity.resources.displayMetrics
+        val screenDp = (dm.widthPixels / dm.density).toInt()
+        val cellDp = ((screenDp - 80 - 16) / 3).coerceAtLeast(84)
+        val labelDp = 32
+        val gapDp = 4
+        val thumbDp = (cellDp - labelDp - gapDp).coerceAtLeast(48)
+        val rows = (list.size + 2) / 3
+        for (r in 0 until rows) {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, ui.dp(6), 0, ui.dp(6))
+                setPadding(0, ui.dp(5), 0, ui.dp(5))
             }
-            val check = CheckBox(activity).apply {
-                isChecked = selected.contains(keyOf(f))
-                setOnCheckedChangeListener { _, checked ->
-                    if (checked) selected.add(keyOf(f)) else selected.remove(keyOf(f))
-                    downloadSelectedButton.text = "선택한 파일 받기 (${selected.size})"
-                    downloadSelectedButton.isEnabled = selected.isNotEmpty()
+            for (c in 0 until 3) {
+                val idx = r * 3 + c
+                if (c > 0) {
+                    row.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(ui.dp(8), 1) })
+                }
+                if (idx < list.size) {
+                    row.addView(buildCell(list[idx], cellDp, labelDp, thumbDp, gapDp))
+                } else {
+                    row.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(ui.dp(cellDp), 1) })
                 }
             }
-            row.addView(check)
-            val col = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            col.addView(TextView(activity).apply {
-                text = f.name.substringAfterLast('/')
-                textSize = 14f
+            filesContainer.addView(row)
+        }
+    }
+
+    private fun buildCell(
+        f: GlassesWifi.GlassesFile,
+        cellDp: Int,
+        labelDp: Int,
+        thumbDp: Int,
+        gapDp: Int
+    ): View {
+        val key = keyOf(f)
+        val cell = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ui.dp(cellDp), ui.dp(thumbDp))
+        }
+        // 왼쪽: 아주 작은 촬영 일시 두 줄 (파일명 원문은 쓰지 않는다)
+        val label = f.shortLabel()
+        val parts = label.split(" ", limit = 2)
+        val labelCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ui.dp(labelDp), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        labelCol.addView(TextView(activity).apply {
+            text = parts.getOrElse(0) { label }
+            textSize = if ((parts.getOrElse(0) { label }).length > 5) 8f else 9f
+            setTextColor(ui.sub)
+            maxLines = 1
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(ui.dp(labelDp), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+        if (parts.size > 1) {
+            labelCol.addView(TextView(activity).apply {
+                text = parts[1]
+                textSize = 9.5f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 setTextColor(ui.textColor)
                 maxLines = 1
+                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(ui.dp(labelDp), ViewGroup.LayoutParams.WRAP_CONTENT)
             })
-            col.addView(TextView(activity).apply {
-                text = "${if (f.isVideo) "동영상" else "사진"} · ${GlassesWifi.formatSize(f.size)} · ${f.timeText}"
-                textSize = 12f
+        }
+        cell.addView(labelCol)
+        cell.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(ui.dp(gapDp), 1) })
+
+        // 오른쪽: 정사각형 썸네일(없으면 종류 플레이스홀더) + 선택 체크
+        val isSelected = selected.contains(key)
+        val frame = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ui.dp(thumbDp), ui.dp(thumbDp))
+            background = ui.rounded(ui.primaryWeak, 14f)
+            foreground = if (isSelected) ui.rounded(Color.TRANSPARENT, 14f, ui.primary, 2.5f) else null
+        }
+        val bmp = if (f.isPhoto) GlassesWifi.thumbnailOf(activity, f.name) else null
+        if (bmp != null) {
+            frame.addView(ImageView(activity).apply {
+                setImageBitmap(bmp)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = ui.rounded(ui.primaryWeak, 14f)
+                clipToOutline = true
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            })
+        } else {
+            frame.addView(TextView(activity).apply {
+                text = when (f.kind) {
+                    "video" -> "▶"
+                    "audio" -> "♪"
+                    else -> "사진"
+                }
+                textSize = if (f.kind == "photo") 11f else 20f
                 setTextColor(ui.sub)
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             })
-            row.addView(col)
-            row.addView(ui.badge(if (f.isVideo) "동영상" else "사진", true))
-            filesContainer.addView(row)
-            if (idx < list.size - 1) filesContainer.addView(ui.divider())
+        }
+        // 종류 배지 — opus 녹음 등은 '사진'이 아니라 '소리', 영상은 '동영상'
+        if (f.kind != "photo") {
+            frame.addView(TextView(activity).apply {
+                text = f.kindLabel()
+                textSize = 9f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    setColor(0xCC111111.toInt())
+                    cornerRadius = ui.dp(6).toFloat()
+                }
+                setPadding(ui.dp(4), ui.dp(1), ui.dp(4), ui.dp(1))
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.BOTTOM or Gravity.START
+                    setMargins(ui.dp(3), ui.dp(3), ui.dp(3), ui.dp(3))
+                }
+            })
+        }
+        // 선택 체크(오른쪽 위)
+        val check = TextView(activity).apply {
+            textSize = 11f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(ui.dp(20), ui.dp(20)).apply {
+                gravity = Gravity.TOP or Gravity.END
+                setMargins(ui.dp(3), ui.dp(3), ui.dp(3), ui.dp(3))
+            }
+        }
+        applyCheckBadge(check, isSelected)
+        frame.addView(check)
+        cell.addView(frame)
+
+        cell.isClickable = true
+        cell.setOnClickListener {
+            if (selected.contains(key)) selected.remove(key) else selected.add(key)
+            val now = selected.contains(key)
+            applyCheckBadge(check, now)
+            frame.foreground = if (now) ui.rounded(Color.TRANSPARENT, 14f, ui.primary, 2.5f) else null
+            downloadSelectedButton.text = "선택한 파일 받기 (${selected.size})"
+            downloadSelectedButton.isEnabled = selected.isNotEmpty() && !GlassesWifi.busy
+            downloadSelectedButton.alpha = if (selected.isNotEmpty() && !GlassesWifi.busy) 1f else 0.5f
+        }
+        return cell
+    }
+
+    private fun applyCheckBadge(check: TextView, on: Boolean) {
+        check.text = if (on) "✓" else ""
+        check.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (on) {
+                setColor(ui.primary)
+            } else {
+                setColor(0x55000000)
+                setStroke(ui.dp(1).coerceAtLeast(1), Color.WHITE)
+            }
         }
     }
 }

@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -27,10 +29,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -60,8 +65,36 @@ object GlassesWifi {
         val size: Long,
         val timeText: String,
         val isVideo: Boolean,
-        val source: String
-    )
+        val source: String,
+        /** 파일명(20261224232554043.jpg → 2026-12-24 23:25:54.043)에서 뽑은 촬영 시각(ms). 모르면 0. */
+        val capturedAt: Long = 0L,
+        /** photo / video / audio — 확장자 기준. opus 같은 녹음도 사진이 아니라 '소리'로 표시한다. */
+        val kind: String = "photo"
+    ) {
+        val isAudio: Boolean get() = kind == "audio"
+        val isPhoto: Boolean get() = kind == "photo"
+        /** 짧은 촬영 일시 라벨 — 같은 해 "12/24 23:25", 다른 해 "25.12.24 23:25", 모르면 timeText 또는 "날짜 없음". */
+        fun shortLabel(now: Long = System.currentTimeMillis()): String {
+            if (capturedAt > 0L) {
+                return try {
+                    val cal = Calendar.getInstance().apply { timeInMillis = capturedAt }
+                    val nowCal = Calendar.getInstance().apply { timeInMillis = now }
+                    val md = SimpleDateFormat("M/d HH:mm", Locale.KOREA).format(Date(capturedAt))
+                    if (cal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)) md
+                    else SimpleDateFormat("yy.M.d HH:mm", Locale.KOREA).format(Date(capturedAt))
+                } catch (_: Exception) {
+                    "날짜 없음"
+                }
+            }
+            val t = timeText.trim()
+            return if (t.isBlank() || t == "-") "날짜 없음" else t
+        }
+        fun kindLabel(): String = when (kind) {
+            "video" -> "동영상"
+            "audio" -> "소리"
+            else -> "사진"
+        }
+    }
 
     @Volatile var busy: Boolean = false
 
@@ -81,6 +114,25 @@ object GlassesWifi {
     /** 지금 쓰는 연결 방식: "Wi-Fi Direct(P2P)" / "WifiNetworkSpecifier(안경 AP)" / "" */
     @Volatile var transportText: String = ""
 
+    /** 목록 응답이 실제로 온 안경 IP — 다운로드는 이 IP로만 보낸다. */
+    @Volatile private var verifiedIp: String = ""
+    /** 마지막으로 받은 Wi-Fi 정보(재연결 때 SSID·비번을 다시 받지 못해도 쓸 수 있게). */
+    @Volatile private var lastWifiInfo: WifiInfo? = null
+    /** 진단 로그용: P2P 그룹·네트워크 상태 한 줄. */
+    @Volatile var linkStateText: String = ""
+    /** onLost로 P2P 네트워크가 사라진 것을 봤는지. */
+    @Volatile private var p2pLost: Boolean = false
+    @Volatile private var p2pMonitor: ConnectivityManager.NetworkCallback? = null
+
+    // ---- 썸네일(앨범 격자) ----
+    /** 썸네일 캐시 버전 — 바뀌면 화면이 격자를 다시 그린다. */
+    @Volatile var thumbVersion: Int = 0
+    @Volatile var thumbBusy: Boolean = false
+    @Volatile var thumbText: String = ""
+    private val thumbs = ConcurrentHashMap<String, Bitmap>()
+    private val thumbFailures = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var thumbThread: Thread? = null
+
     private const val WIFI_INFO_WAIT_MS = 8_000L
     private const val REQUEST_TIMEOUT_MS = 25_000L
     private const val CONNECT_TIMEOUT_MS = 5_000
@@ -89,11 +141,17 @@ object GlassesWifi {
     /** 안경 HTTP 서버는 User-Agent가 없으면 /files/media.config에 400을 돌려준다(PCAP 확인). */
     private const val USER_AGENT = "okhttp/4.9.2"
 
+    /** 썸네일용으로 받는 사진 원본 크기 상한(넘으면 건너뜀). */
+    private const val MAX_THUMB_SOURCE_BYTES = 12L * 1024 * 1024
+
     /** P2P 피어 검색/그룹 형성 대기. */
     private const val P2P_PEER_TIMEOUT_MS = 14_000L
     private const val P2P_PEER_RETRY_TIMEOUT_MS = 12_000L
     private const val P2P_GROUP_TIMEOUT_MS = 20_000L
     private const val P2P_IP_WAIT_MS = 15_000L
+    /** 다운로드 전 재연결 때는 조금 짧게 기다린다(이전에 한 번 붙었던 안경). */
+    private const val P2P_RECONNECT_PEER_TIMEOUT_MS = 10_000L
+    private const val P2P_RECONNECT_PEER_RETRY_TIMEOUT_MS = 8_000L
 
     private const val TRANSPORT_P2P = "Wi-Fi Direct(P2P)"
     private const val TRANSPORT_AP = "WifiNetworkSpecifier(안경 AP)"
@@ -149,6 +207,10 @@ object GlassesWifi {
         lastError = ""
         bleReportedIp = ""
         transportText = ""
+        verifiedIp = ""
+        linkStateText = ""
+        p2pLost = false
+        thumbText = ""
         stage = "requesting"
         statusText = "안경 Wi-Fi 정보를 요청하는 중…"
         busy = true
@@ -158,6 +220,7 @@ object GlassesWifi {
     /** 진행 중인 가져오기/다운로드 중지 + Wi-Fi 해지. */
     fun cancelAll(context: Context? = null) {
         cancelRequested = true
+        thumbBusy = false
         if (context != null) appContext = context.applicationContext
         releaseNetwork()
         if (busy && stage != "downloading") {
@@ -177,6 +240,7 @@ object GlassesWifi {
                 null
             }
         }
+        unregisterP2pMonitor(cm)
         val cb = networkCallback
         if (cb != null) {
             try {
@@ -205,6 +269,9 @@ object GlassesWifi {
         wifiConnected = false
         wifiNetworkName = ""
         baseIps = emptyList()
+        verifiedIp = ""
+        p2pLost = false
+        linkStateText = "해지됨"
     }
 
     private fun fail(message: String) {
@@ -250,6 +317,7 @@ object GlassesWifi {
             if (cancelRequested) return
             val earlyIp = bleReportedIp.ifBlank { GlassesManager.wifiIp }
             if (info != null) {
+                lastWifiInfo = info
                 appendLog("${stamp()} Wi-Fi 정보 수신: SSID=${info.ssid} · 비번 ${if (info.pass.isBlank()) "없음" else "받음"} · IP=${info.ip.ifBlank { "-" }}")
             } else if (connector != null && earlyIp.isNotBlank()) {
                 appendLog("${stamp()} BLE SSID 응답은 없지만 안경 IP($earlyIp)를 받았다 — P2P로 계속 진행")
@@ -280,6 +348,8 @@ object GlassesWifi {
                 activeNetwork = null
                 wifiConnected = false
                 transportText = ""
+                verifiedIp = ""
+                linkStateText = ""
                 if (info == null) {
                     fail("안경 Wi-Fi에 연결하지 못했어요 (Wi-Fi Direct·일반 모두 실패)")
                     return
@@ -320,13 +390,15 @@ object GlassesWifi {
             }
             val parsed = found.first
             val endpoint = found.second
+            verifiedIp = endpoint.removePrefix("http://").substringBefore("/")
+            if (verifiedIp.isNotBlank()) baseIps = listOf(verifiedIp) + baseIps.filter { it != verifiedIp }
             files = parsed
             filesVersion++
             listPath = endpoint
             statusText = "파일 ${parsed.size}개를 찾았어요 — 받을 파일을 골라 주세요"
             stage = "ready"
             busy = false
-            appendLog("${stamp()} 목록 ${parsed.size}개 (경로 $endpoint · $TRANSPORT_AP)")
+            appendLog("${stamp()} 목록 ${parsed.size}개 (경로 $endpoint · $TRANSPORT_AP · 안경 IP=${verifiedIp.ifBlank { "-" }})")
         } catch (e: Exception) {
             fail("가져오기 실패: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
         } finally {
@@ -341,15 +413,23 @@ object GlassesWifi {
      * Wi-Fi Direct(P2P)로 안경 그룹에 붙어 파일 목록을 받는다.
      * 성공하면 files/status/stage를 채우고 true. 실패하면 false(호출 쪽이 WifiNetworkSpecifier로 내려간다).
      */
-    private fun runP2pFlow(ctx: Context, connector: P2pConnector, info: WifiInfo?, earlyIp: String): Boolean {
+    private fun runP2pFlow(
+        ctx: Context,
+        connector: P2pConnector,
+        info: WifiInfo?,
+        earlyIp: String,
+        forDownload: Boolean = false,
+        peerTimeoutMs: Long = P2P_PEER_TIMEOUT_MS,
+        peerRetryTimeoutMs: Long = P2P_PEER_RETRY_TIMEOUT_MS
+    ): Boolean {
         val ssid = info?.ssid.orEmpty()
         val bleName = GlassesManager.activeName.ifBlank { GlassesManager.savedName }
         val bleMac = GlassesManager.activeMac.ifBlank { GlassesManager.savedMac }
 
         stage = "connecting"
         statusText = "Wi-Fi Direct로 안경을 찾는 중…"
-        appendLog("${stamp()} P2P: 안경 피어 검색 대기 (${P2P_PEER_TIMEOUT_MS / 1000}초) · 단서 SSID=${ssid.ifBlank { "-" }} 이름=${bleName.ifBlank { "-" }} MAC=${bleMac.ifBlank { "-" }}")
-        var peer = connector.waitForPeer(ssid, bleName, bleMac, P2P_PEER_TIMEOUT_MS)
+        appendLog("${stamp()} P2P: 안경 피어 검색 대기 (${peerTimeoutMs / 1000}초) · 단서 SSID=${ssid.ifBlank { "-" }} 이름=${bleName.ifBlank { "-" }} MAC=${bleMac.ifBlank { "-" }}")
+        var peer = connector.waitForPeer(ssid, bleName, bleMac, peerTimeoutMs)
         if (peer == null && !cancelRequested) {
             // 첫 검색에 못 찾으면 안경 P2P를 한 번 재설정(0x41 02 01 0F)하고 검색을 다시 켠다. (전송 중에는 안 보낸다)
             appendLog("${stamp()} P2P: 피어를 못 찾음 — 안경 P2P 재설정(0x41 02 01 0F) 후 한 번 더 검색")
@@ -359,7 +439,7 @@ object GlassesWifi {
             }
             Thread.sleep(1_200L)
             connector.discover()
-            peer = connector.waitForPeer(ssid, bleName, bleMac, P2P_PEER_RETRY_TIMEOUT_MS)
+            peer = connector.waitForPeer(ssid, bleName, bleMac, peerRetryTimeoutMs)
         }
         if (peer == null) {
             appendLog("${stamp()} P2P: 안경 피어를 찾지 못함")
@@ -388,7 +468,22 @@ object GlassesWifi {
         } catch (_: Exception) {
             null
         }
-        appendLog("${stamp()} P2P 네트워크 선택: if=${lp?.interfaceName ?: "-"} addrs=${lp?.linkAddresses?.mapNotNull { it.address?.hostAddress } ?: emptyList<String>()}")
+        val caps = try {
+            cm.getNetworkCapabilities(net)
+        } catch (_: Exception) {
+            null
+        }
+        val transports = buildList {
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("WIFI")
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) add("VPN")
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) add("INTERNET")
+        }
+        appendLog(
+            "${stamp()} P2P 네트워크 선택: netId=$net if=${lp?.interfaceName ?: "-"} " +
+                "addrs=${lp?.linkAddresses?.mapNotNull { it.address?.hostAddress } ?: emptyList<String>()} " +
+                "caps=${transports.ifEmpty { listOf("없음") }} · 그룹형성=${connector.isGroupFormed()}"
+        )
+        linkStateText = "netId=$net · if=${lp?.interfaceName ?: "-"} · 그룹형성=${connector.isGroupFormed()}"
 
         // 안경 IP — BLE 0x73 0x08(또는 0x41 dataType 3) 알림 우선. 아직 안 왔으면 잠시 기다린다.
         var glassesIp = bleReportedIp.ifBlank { GlassesManager.wifiIp }.ifBlank { earlyIp }
@@ -409,10 +504,12 @@ object GlassesWifi {
         activeNetwork = net
         p2pNetwork = net
         wifiConnected = true
+        p2pLost = false
         wifiNetworkName = ssid.ifBlank { "Wi-Fi Direct" }
         transportText = TRANSPORT_P2P
         val ips = buildIpCandidates(cm, net, glassesIp)
         baseIps = ips
+        registerP2pMonitor(cm, net)
         appendLog("${stamp()} P2P 연결됨: SSID=${ssid.ifBlank { "-" }} · 안경 IP=${glassesIp.ifBlank { "미수신" }} · 시도 IP ${ips.joinToString(", ")}")
 
         stage = "listing"
@@ -425,14 +522,227 @@ object GlassesWifi {
         }
         val parsed = found.first
         val endpoint = found.second
+        verifiedIp = endpoint.removePrefix("http://").substringBefore("/")
+        if (verifiedIp.isNotBlank()) {
+            baseIps = listOf(verifiedIp) + baseIps.filter { it != verifiedIp }
+            linkStateText = "netId=$net · if=${lp?.interfaceName ?: "-"} · 안경 IP=$verifiedIp · 그룹형성=${connector.isGroupFormed()}"
+        }
         files = parsed
         filesVersion++
         listPath = endpoint
         statusText = "파일 ${parsed.size}개를 찾았어요 — 받을 파일을 골라 주세요"
-        stage = "ready"
-        busy = false
-        appendLog("${stamp()} 목록 ${parsed.size}개 (경로 $endpoint · $TRANSPORT_P2P)")
+        appendLog("${stamp()} 목록 ${parsed.size}개 (경로 $endpoint · $TRANSPORT_P2P · 안경 IP=${verifiedIp.ifBlank { "-" }})")
+        if (!forDownload) {
+            stage = "ready"
+            busy = false
+        }
         return true
+    }
+
+    // ---------------- 1-b-2) P2P 연결 상태 확인·재연결 (2026-12-26 실기: 목록 뒤 다운로드 시점에 netId 111 사라짐) ----------------
+
+    /**
+     * 2026-12-26 11:45 실기: `/files/media.config` 목록(42개)은 192.168.49.28로 성공했는데, 사용자가 파일을 고르는
+     * 사이에 P2P 그룹(netId 111)이 사라져 다운로드의 모든 요청이 `Binding socket to network 111 failed: ENONET`이 됐다.
+     * 그래서 다운로드·썸네일 전에 지금의 네트워크가 살아 있는지 확인하고(NetworkCapabilities/LinkProperties + 포트 80 TCP 확인),
+     * 끊겼으면 그 시점에 BLE 전송 요청 → 피어 검색 → 그룹 → 0x73 08 IP → 목록 순서로 다시 연결한다.
+     */
+    private fun tcpProbe(net: Network, ip: String, port: Int, timeoutMs: Int): Boolean {
+        if (ip.isBlank()) return false
+        return try {
+            val s = net.socketFactory.createSocket()
+            try {
+                s.connect(InetSocketAddress(ip, port), timeoutMs)
+                true
+            } finally {
+                try {
+                    s.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 지금 P2P/안경 네트워크가 살아 있는지 — (살아 있음, 설명). 설명은 [Wi-Fi 로그]와 진단에 남는다. */
+    private fun linkStatus(): Pair<Boolean, String> {
+        val cm = connectivityManager
+            ?: return false to "ConnectivityManager 없음"
+        val net = p2pNetwork ?: activeNetwork ?: return false to "네트워크 없음(해지됨)"
+        val caps = try {
+            cm.getNetworkCapabilities(net)
+        } catch (_: Exception) {
+            null
+        }
+        @Suppress("DEPRECATION")
+        val lp = try {
+            cm.getLinkProperties(net)
+        } catch (_: Exception) {
+            null
+        }
+        val iface = lp?.interfaceName ?: "-"
+        val addrs = lp?.linkAddresses?.mapNotNull { it.address?.hostAddress } ?: emptyList()
+        if (caps == null || lp == null) {
+            return false to "netId=$net 사라짐(ENONET 확인) · if=$iface · p2pLost=$p2pLost"
+        }
+        val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
+        val probe = if (ip.isBlank()) false else tcpProbe(net, ip, 80, 1_500)
+        return probe to "netId=$net · if=$iface addrs=$addrs · 그룹형성=${p2pConnector?.isGroupFormed() ?: "-"} · TCP $ip:80 ${if (probe) "응답" else "무응답"}"
+    }
+
+    private fun registerP2pMonitor(cm: ConnectivityManager, net: Network) {
+        unregisterP2pMonitor(cm)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                if (network == p2pNetwork) {
+                    p2pLost = true
+                    wifiConnected = false
+                    appendLog("${stamp()} P2P 네트워크 사라짐(netId=$network) — 받기를 누르면 그 시점에 다시 연결합니다")
+                    linkStateText = "netId=$network 사라짐(onLost)"
+                    if (stage == "ready") statusText = "안경 Wi-Fi 연결이 끊겼어요 — 받기를 누르면 다시 연결해요"
+                }
+            }
+        }
+        p2pMonitor = cb
+        try {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, cb)
+        } catch (e: Exception) {
+            appendLog("${stamp()} P2P 네트워크 감시 등록 실패: ${e.javaClass.simpleName}")
+            p2pMonitor = null
+        }
+    }
+
+    private fun unregisterP2pMonitor(cm: ConnectivityManager?) {
+        val cb = p2pMonitor ?: return
+        p2pMonitor = null
+        try {
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * 다운로드·썸네일 전에 호출: 연결이 살아 있으면 true, 끊겼으면 **그 시점에** 다시 연결한 뒤 true.
+     * 실패하면 false(호출 쪽이 결과 문구를 채운다).
+     */
+    private fun ensureLinkBeforeTransfer(ctx: Context): Boolean {
+        val (alive, detail) = linkStatus()
+        appendLog("${stamp()} 전송 전 연결 확인: ${if (alive) "살아 있음" else "끊김"} · $detail")
+        if (alive) return true
+        appendLog("${stamp()} 안경 Wi-Fi가 끊겨 있어 이 시점에 다시 연결합니다 (방식=${transportText.ifBlank { "-" }})")
+        return reconnectForTransfer(ctx)
+    }
+
+    private fun reconnectForTransfer(ctx: Context): Boolean {
+        if (GlassesManager.connectionState != "connected") {
+            appendLog("${stamp()} 재연결 불가: 안경 BLE가 연결돼 있지 않음")
+            return false
+        }
+        statusText = "안경 Wi-Fi에 다시 연결하는 중…"
+        // 죽은 연결 흔적 정리
+        unregisterP2pMonitor(connectivityManager)
+        val old = p2pConnector
+        p2pConnector = null
+        try {
+            old?.stop()
+        } catch (_: Exception) {
+        }
+        if (old != null) {
+            // removeGroup 이 비동기라 새 검색을 시작하기 전에 잠깐 쉰다.
+            try {
+                Thread.sleep(500L)
+            } catch (_: Exception) {
+            }
+        }
+        p2pNetwork = null
+        activeNetwork = null
+        wifiConnected = false
+        verifiedIp = ""
+        baseIps = emptyList()
+        p2pLost = false
+
+        if (transportText == TRANSPORT_AP) {
+            val info = lastWifiInfo
+            if (info == null || info.ssid.isBlank()) {
+                appendLog("${stamp()} 재연결 실패: 저장된 SSID 없음")
+                return false
+            }
+            val net = connectToWifiWithRetry(ctx, info.ssid, info.pass)
+            if (net == null) {
+                appendLog("${stamp()} 재연결 실패: WifiNetworkSpecifier 연결 실패")
+                return false
+            }
+            activeNetwork = net
+            wifiConnected = true
+            wifiNetworkName = info.ssid
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            connectivityManager = cm
+            try {
+                cm.bindProcessToNetwork(net)
+            } catch (_: Exception) {
+            }
+            val ips = buildIpCandidates(cm, net, info.ip.ifBlank { bleReportedIp })
+            baseIps = ips
+            val found = fetchFileList(ips, heycyanFirst = false)
+            if (found == null) {
+                appendLog("${stamp()} 재연결 실패: 다시 연결했지만 목록을 받지 못함")
+                return false
+            }
+            verifiedIp = found.second.removePrefix("http://").substringBefore("/")
+            files = found.first
+            filesVersion++
+            listPath = found.second
+            linkStateText = "AP 재연결 · 안경 IP=$verifiedIp"
+            appendLog("${stamp()} 재연결 성공(AP): 안경 IP=$verifiedIp · 파일 ${found.first.size}개")
+            return true
+        }
+
+        // HeyCyan: BLE로 전송 모드를 다시 켜고 Wi-Fi Direct를 새로 맺는다.
+        bleReportedIp = ""
+        GlassesManager.clearWifiInfo()
+        GlassesManager.onWifiIp = { ip ->
+            bleReportedIp = ip
+            appendLog("${stamp()} BLE 안경 IP 알림 수신(0x73 08): $ip")
+        }
+        try {
+            val connector = P2pConnector(ctx)
+            if (!connector.start()) {
+                appendLog("${stamp()} 재연결 실패: P2P 채널을 열지 못함")
+                return false
+            }
+            p2pConnector = connector
+            connector.discover()
+            val info = requestWifiInfoViaBle(ctx) ?: lastWifiInfo
+            if (info == null) {
+                appendLog("${stamp()} 재연결 실패: 안경 Wi-Fi 정보를 받지 못함")
+                return false
+            }
+            lastWifiInfo = info
+            val earlyIp = bleReportedIp.ifBlank { GlassesManager.wifiIp }.ifBlank { info.ip }
+            val ok = runP2pFlow(
+                ctx, connector, info, earlyIp,
+                forDownload = true,
+                peerTimeoutMs = P2P_RECONNECT_PEER_TIMEOUT_MS,
+                peerRetryTimeoutMs = P2P_RECONNECT_PEER_RETRY_TIMEOUT_MS
+            )
+            if (cancelRequested) return true
+            if (!ok) {
+                appendLog("${stamp()} 재연결 실패: Wi-Fi Direct 연결/목록 실패")
+                return false
+            }
+            appendLog("${stamp()} 재연결 성공(P2P): 안경 IP=$verifiedIp")
+            return true
+        } catch (e: Exception) {
+            appendLog("${stamp()} 재연결 예외: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+            return false
+        } finally {
+            GlassesManager.onWifiIp = null
+        }
     }
 
     private fun isVerifiedP2pLink(cm: ConnectivityManager, network: Network, hintIps: List<String>): Boolean {
@@ -623,6 +933,8 @@ object GlassesWifi {
             } catch (_: Exception) {
             }
         }
+
+        fun isGroupFormed(): Boolean = groupFormed
 
         /** 피어 목록을 기다린다. 안경 이름과 점수가 가장 높은 AVAILABLE 피어를 돌려준다. */
         fun waitForPeer(ssid: String, bleName: String, bleMac: String, timeoutMs: Long): WifiP2pDevice? {
@@ -965,7 +1277,7 @@ object GlassesWifi {
                     path == "/app/getfilelist" -> parseJsonList(res.body)
                     else -> parsePlainList(res.body)
                 }
-                if (parsed.isNotEmpty()) return parsed to "http://$ip$path"
+                if (parsed.isNotEmpty()) return sortNewestFirst(parsed) to "http://$ip$path"
                 appendLog("${stamp()} 응답은 왔지만 파일이 없음: ${res.body.take(100).replace("\n", " ")}")
             }
         }
@@ -1069,20 +1381,60 @@ object GlassesWifi {
         return out
     }
 
+    /** 최신 촬영 순 정렬 — 파일명 시각(capturedAt) 내림차순, 모르면 timeText·이름으로 내림차순. */
+    private fun sortNewestFirst(list: List<GlassesFile>): List<GlassesFile> =
+        list.sortedWith(
+            compareByDescending<GlassesFile> { it.capturedAt }
+                .thenByDescending { if (it.timeText == "-") "" else it.timeText }
+                .thenByDescending { it.name }
+        )
+
     private fun toGlassesFile(name: String, size: Long, timeRaw: String, source: String): GlassesFile {
         val cleanName = name.replace("\\", "/").trim().trimStart('/')
+        val kind = kindOfName(cleanName)
+        val capturedAt = parseCapturedAt(cleanName)
         return GlassesFile(
             name = cleanName,
             size = size,
             timeText = formatTimeText(timeRaw),
-            isVideo = isVideoName(cleanName),
-            source = source
+            isVideo = kind == "video",
+            source = source,
+            capturedAt = capturedAt,
+            kind = kind
         )
     }
 
-    private fun isVideoName(name: String): Boolean {
+    /** 파일 종류: photo / video / audio. media.config에는 필터 없이 jpg·mp4·opus 녹음이 모두 들어온다. */
+    private fun kindOfName(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("mp4", "mov", "avi", "mkv", "3gp", "webm", "m4v", "ts", "flv")
+        return when (ext) {
+            "mp4", "mov", "avi", "mkv", "3gp", "webm", "m4v", "ts", "flv" -> "video"
+            "opus", "ogg", "wav", "mp3", "aac", "m4a", "flac", "amr" -> "audio"
+            else -> "photo"
+        }
+    }
+
+    /**
+     * 파일명에서 촬영 시각을 읽는다: 20261224232554043.jpg → 2026-12-24 23:25:54.043 (17자리),
+     * 20261224232554.jpg → 14자리. 숫자 덩어리(20으로 시작하는 17/14자리)를 먼저 찾고, 없으면 0.
+     */
+    private fun parseCapturedAt(name: String): Long {
+        val base = name.substringAfterLast('/').substringBeforeLast('.')
+        val candidates = listOf(
+            Regex("20\\d{15}") to "yyyyMMddHHmmssSSS",
+            Regex("20\\d{12}") to "yyyyMMddHHmmss"
+        )
+        for ((re, pat) in candidates) {
+            val m = re.find(base) ?: continue
+            try {
+                val sdf = SimpleDateFormat(pat, Locale.KOREA).apply { isLenient = false }
+                val d = sdf.parse(m.value) ?: continue
+                val year = m.value.take(4).toIntOrNull() ?: continue
+                if (year in 2000..2099) return d.time
+            } catch (_: Exception) {
+            }
+        }
+        return 0L
     }
 
     private fun formatTimeText(raw: String): String {
@@ -1177,11 +1529,11 @@ object GlassesWifi {
 
     // ---------------- 4) 다운로드 ----------------
 
-    /** 선택한 파일들을 받아 저장한다. 끝나면 Wi-Fi를 해지하고 원래 네트워크로 복귀. */
+    /** 선택한 파일들을 받아 저장한다. 시작 전에 놓친 연결을 확인/재연결하고, 끝나면 Wi-Fi를 해지한다. */
     fun downloadFiles(context: Context, list: List<GlassesFile>) {
         if (stage == "downloading" || list.isEmpty()) return
-        if (activeNetwork == null) {
-            downloadText = "안경 Wi-Fi 연결이 끊겨 있어 다시 가져와 주세요"
+        if (thumbBusy) {
+            downloadText = "썸네일을 불러오는 중이에요 — 끝나면 받아 주세요"
             return
         }
         val ctx = context.applicationContext
@@ -1193,20 +1545,52 @@ object GlassesWifi {
         downloadThread = Thread({ doDownload(ctx, list) }, "pikra-wifi-download").apply { start() }
     }
 
+    private fun saveFolderText(f: GlassesFile): String = when (f.kind) {
+        "video" -> "Movies/자비스 안경"
+        "audio" -> "Music/자비스 안경"
+        else -> "Pictures/자비스 안경"
+    }
+
     private fun doDownload(ctx: Context, list: List<GlassesFile>) {
         var ok = 0
         val failed = ArrayList<String>()
         var totalBytes = 0L
         val total = list.size
+        var deleted = 0
+        val deleteFailed = ArrayList<String>()
+        val deletedNames = HashSet<String>()
+        val deleteAfter = PikraState.isDeleteAfterDownloadEnabled(ctx)
+        var aborted = false
         try {
+            // 2026-12-26 실기: 목록 뒤 선택하는 사이에 P2P 그룹이 사라져 다운로드가 전부 ENONET으로 실패했다.
+            // 그래서 다운로드를 시작하는 이 시점에 연결을 확인하고, 끊겼으면 다시 연결한 뒤 한 번에 받는다.
+            if (!ensureLinkBeforeTransfer(ctx)) {
+                aborted = true
+                downloadText = "안경 Wi-Fi에 다시 연결하지 못해 내려받지 못했어요 — '사진·동영상 가져오기'를 다시 눌러 주세요"
+                appendLog("${stamp()} 다운로드 중단: 다시 연결 실패")
+                return
+            }
+            stage = "downloading"
             for ((idx, f) in list.withIndex()) {
                 if (cancelRequested) break
-                downloadText = "다운로드 ${idx + 1}/$total · ${f.name.substringAfterLast('/')}"
+                downloadText = "다운로드 ${idx + 1}/$total · ${f.shortLabel()}"
                 val bytes = downloadOne(ctx, f)
                 if (bytes != null) {
                     ok++
                     totalBytes += bytes
-                    appendLog("${stamp()} 저장 완료: ${f.name} (${bytes}B → ${if (f.isVideo) "Movies" else "Pictures"}/자비스 안경)")
+                    appendLog("${stamp()} 저장 완료: ${f.name} (${bytes}B → ${saveFolderText(f)})")
+                    if (deleteAfter) {
+                        // 폰 저장이 확인된 항목만 안경에서 지운다(실패·미완료는 절대 안 지운다).
+                        val frame = GlassesManager.sendDeleteFileCommand(ctx, f.name)
+                        if (frame != null) {
+                            deleted++
+                            deletedNames.add(f.name)
+                            appendLog("${stamp()} 안경에서 삭제 요청: ${f.name} · 프레임 $frame")
+                        } else {
+                            deleteFailed.add(f.name)
+                            appendLog("${stamp()} 안경 삭제 실패(전송 못 함): ${f.name}")
+                        }
+                    }
                 } else {
                     failed.add(f.name)
                 }
@@ -1214,70 +1598,90 @@ object GlassesWifi {
         } catch (e: Exception) {
             appendLog("${stamp()} 다운로드 예외: ${e.javaClass.simpleName} ${e.message ?: ""}")
         } finally {
-            if (cancelRequested) {
+            if (aborted) {
+                // downloadText는 위에서 설정
+            } else if (cancelRequested) {
                 downloadText = "다운로드를 중지했어요 (저장 $ok/${total}개)"
             } else {
                 downloadText = buildString {
                     append("저장 완료: $ok/${total}개")
                     if (totalBytes > 0) append(" (${formatSize(totalBytes)})")
-                    if (failed.isNotEmpty()) append(" · 실패 ${failed.size}개: ${failed.joinToString(", ") { it.substringAfterLast('/') }.take(80)}")
+                    if (deleteAfter) append(" · 안경에서 삭제 ${deleted}개")
+                    if (failed.isNotEmpty()) append(" · 실패 ${failed.size}개: ${failed.joinToString(", ") { it.substringAfterLast('/') }.take(60)}")
+                    if (deleteFailed.isNotEmpty()) append(" · 삭제 실패 ${deleteFailed.size}개")
                 }
             }
-            selectedDownloadedText = if (ok > 0) "Pictures/자비스 안경 · Movies/자비스 안경에 저장했어요" else ""
+            if (deletedNames.isNotEmpty()) {
+                // 안경에서 지우기 요청한 항목은 목록에서도 뺀다(다음에 가져오기 하면 안경 실제 목록을 다시 읽는다).
+                files = files.filter { it.name !in deletedNames }
+                filesVersion++
+            }
+            selectedDownloadedText = if (ok > 0) "Pictures/자비스 안경 · Movies/자비스 안경 · Music/자비스 안경에 저장했어요" else ""
             stage = "done"
             busy = false
+            if (!aborted) statusText = "가져오기 끝 — 더 받으려면 '사진·동영상 가져오기'를 눌러 주세요"
             // 다 받으면 Wi-Fi 연결 해지하고 폰 원래 네트워크로 복귀
             releaseNetwork()
         }
     }
 
+    /**
+     * 한 파일 다운로드. 안경 IP(verifiedIp)로만 보내고, 연결 단계 예외가 나면 그 자리에서 한 번 다시 연결해
+     * 새 IP로 재시도한다. \n     * 예전처럼 후보 IP 5개를 5초 타임아웃으로 줄서서 돌지 않는다(2026-12-26 실기 35초 낭비 구간 제거).
+     */
     private fun downloadOne(ctx: Context, f: GlassesFile): Long? {
         val paths = downloadPathCandidates(f)
-        for (ip in baseIps) {
+        var linkRetries = 0
+        while (true) {
+            if (cancelRequested) return null
+            val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
+            if (ip.isBlank()) {
+                appendLog("${stamp()} 다운로드 실패(${f.name}): 안경 IP 없음")
+                return null
+            }
+            var connectFailed = false
             for (path in paths) {
                 if (cancelRequested) return null
                 val url = buildUrl(ip, path)
-                val saved = tryDownloadOnce(ctx, f, url, forceProcessBind = false)
+                val saved = tryDownloadOnce(ctx, f, url)
                 if (saved != null) return saved
-                if (cancelRequested) return null
-                // P2P에서 연결 단계 예외였을 때만 잠깐 프로세스 바인딩으로 한 번 더 시도
-                if (transportText == TRANSPORT_P2P && lastHttpConnectError && p2pNetwork != null && connectivityManager != null) {
-                    val cm = connectivityManager!!
-                    val bound = try {
-                        cm.bindProcessToNetwork(p2pNetwork)
-                    } catch (_: Exception) {
-                        false
-                    }
-                    appendLog("${stamp()} P2P 프로세스 바인딩 재시도(bind=$bound): $url")
-                    val retrySaved = try {
-                        tryDownloadOnce(ctx, f, url, forceProcessBind = true)
-                    } finally {
-                        try {
-                            cm.bindProcessToNetwork(null)
-                        } catch (_: Exception) {
-                        }
-                    }
-                    if (retrySaved != null) return retrySaved
+                if (lastHttpConnectError) {
+                    connectFailed = true
+                    break
                 }
+                // HTTP 오류(404 등)면 다음 경로 후보로 (예: /files/<name> → /<name>)
             }
+            if (!connectFailed) return null
+            if (linkRetries >= 1) {
+                appendLog("${stamp()} 다운로드 실패(${f.name}): 연결 예외가 계속돼 중단")
+                return null
+            }
+            linkRetries++
+            appendLog("${stamp()} 다운로드 중 연결 예외 → 그 시점에 다시 연결 시도 (${f.shortLabel()})")
+            if (!ensureLinkBeforeTransfer(ctx)) return null
+            stage = "downloading"
         }
-        return null
     }
 
-    private fun tryDownloadOnce(ctx: Context, f: GlassesFile, url: String, forceProcessBind: Boolean): Long? {
+    private fun tryDownloadOnce(ctx: Context, f: GlassesFile, url: String): Long? {
         var conn: HttpURLConnection? = null
         lastHttpConnectError = false
         return try {
-            conn = openHttp(url, forceProcessBind)
+            conn = openHttp(url, forceProcessBind = false)
             val code = conn.responseCode
             if (code !in 200..299) {
                 appendLog("${stamp()} GET $url → HTTP $code")
                 return null
             }
-            saveStreamToGallery(ctx, f, conn.inputStream)
+            val expected = conn.contentLengthLong
+            val saved = saveStreamToGallery(ctx, f, conn.inputStream, expected)
+            if (saved == null) {
+                appendLog("${stamp()} 저장 확인 실패(불완전 의심): $url")
+            }
+            saved
         } catch (e: Exception) {
             lastHttpConnectError = true
-            appendLog("${stamp()} GET $url → ${e.javaClass.simpleName}${e.message?.let { ": ${it.take(50)}" } ?: ""}")
+            appendLog("${stamp()} GET $url → ${e.javaClass.simpleName}${e.message?.let { ": ${it.take(60)}" } ?: ""}")
             null
         } finally {
             try {
@@ -1321,28 +1725,46 @@ object GlassesWifi {
         return when (ext) {
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"
+            "webp" -> "image/webp"
+            "heic" -> "image/heic"
             "mp4", "m4v" -> "video/mp4"
             "mov" -> "video/quicktime"
             "avi" -> "video/x-msvideo"
             "mkv" -> "video/x-matroska"
             "3gp" -> "video/3gpp"
             "webm" -> "video/webm"
-            else -> if (f.isVideo) "video/mp4" else "image/jpeg"
+            "opus", "ogg" -> "audio/ogg"
+            "wav" -> "audio/x-wav"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "amr" -> "audio/amr"
+            else -> when (f.kind) {
+                "video" -> "video/mp4"
+                "audio" -> "audio/ogg"
+                else -> "image/jpeg"
+            }
         }
     }
 
     private fun galleryDisplayName(f: GlassesFile): String =
         f.name.substringAfterLast('/').ifBlank { "media_${System.currentTimeMillis()}" }
 
-    private fun saveStreamToGallery(ctx: Context, f: GlassesFile, input: InputStream): Long? {
+    private fun saveStreamToGallery(ctx: Context, f: GlassesFile, input: InputStream, expectedLength: Long = -1L): Long? {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val collection = if (f.isVideo) {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val collection = when (f.kind) {
+                    "video" -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    "audio" -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    else -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
-                val relative = (if (f.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/자비스 안경"
+                val dirName = when (f.kind) {
+                    "video" -> Environment.DIRECTORY_MOVIES
+                    "audio" -> Environment.DIRECTORY_MUSIC
+                    else -> Environment.DIRECTORY_PICTURES
+                }
+                val relative = "$dirName/자비스 안경"
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, galleryDisplayName(f))
                     put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(f))
@@ -1355,6 +1777,9 @@ object GlassesWifi {
                 }
                 try {
                     var total = 0L
+                    // 사진이면 받으면서 바로 썸네일용 원본을 앱 캐시에 복사해 둔다(저장이 끝나면 축소본으로 교체).
+                    val thumbOut = newThumbSink(ctx, f)
+                    var thumbWritten = 0L
                     val out = ctx.contentResolver.openOutputStream(uri) ?: throw java.io.IOException("출력 스트림 없음")
                     out.use { o ->
                         val buf = ByteArray(64 * 1024)
@@ -1362,10 +1787,35 @@ object GlassesWifi {
                             val n = input.read(buf)
                             if (n < 0) break
                             o.write(buf, 0, n)
+                            if (thumbOut != null && thumbWritten < MAX_THUMB_SOURCE_BYTES) {
+                                try {
+                                    thumbOut.write(buf, 0, n)
+                                    thumbWritten += n
+                                } catch (_: Exception) {
+                                }
+                            }
                             total += n
                         }
                         o.flush()
                     }
+                    try {
+                        thumbOut?.close()
+                    } catch (_: Exception) {
+                    }
+                    // 저장 완료 확인: 0바이트거나 Content-Length와 다르면 실패로 보고 MediaStore에서 지운다.
+                    if (total <= 0L || (expectedLength >= 0L && total != expectedLength)) {
+                        appendLog("${stamp()} 저장 불완전 ${f.name}: ${total}B / ${if (expectedLength >= 0L) "${expectedLength}B" else "크기 모름"}")
+                        try {
+                            ctx.contentResolver.delete(uri, null, null)
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            thumbFile(ctx, f.name).delete()
+                        } catch (_: Exception) {
+                        }
+                        return null
+                    }
+                    if (f.isPhoto) makeThumbFromSource(ctx, f.name)
                     val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     ctx.contentResolver.update(uri, done, null, null)
                     return total
@@ -1374,12 +1824,21 @@ object GlassesWifi {
                         ctx.contentResolver.delete(uri, null, null)
                     } catch (_: Exception) {
                     }
+                    try {
+                        thumbFile(ctx, f.name).delete()
+                    } catch (_: Exception) {
+                    }
                     appendLog("${stamp()} 저장 실패 ${f.name}: ${e.javaClass.simpleName} ${e.message ?: ""}")
                     return null
                 }
             } else {
                 // Android 9 이하: 앱 전용 외부 폴더에 저장(권한 불필요)
-                val base = ctx.getExternalFilesDir(if (f.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) ?: ctx.filesDir
+                val dirName = when (f.kind) {
+                    "video" -> Environment.DIRECTORY_MOVIES
+                    "audio" -> Environment.DIRECTORY_MUSIC
+                    else -> Environment.DIRECTORY_PICTURES
+                }
+                val base = ctx.getExternalFilesDir(dirName) ?: ctx.filesDir
                 val dir = File(base, "자비스 안경").apply { mkdirs() }
                 val file = File(dir, galleryDisplayName(f))
                 var total = 0L
@@ -1392,6 +1851,14 @@ object GlassesWifi {
                         total += n
                     }
                 }
+                if (total <= 0L || (expectedLength >= 0L && total != expectedLength)) {
+                    try {
+                        file.delete()
+                    } catch (_: Exception) {
+                    }
+                    appendLog("${stamp()} 저장 불완전 ${f.name}: ${total}B")
+                    return null
+                }
                 return total
             }
         } catch (e: Exception) {
@@ -1403,6 +1870,199 @@ object GlassesWifi {
             } catch (_: Exception) {
             }
         }
+    }
+
+    // ---------------- 5) 썸네일(앨범 격자) ----------------
+
+    private fun thumbDir(ctx: Context): File = File(ctx.cacheDir, "glasses-thumbs").apply { mkdirs() }
+
+    private fun thumbFile(ctx: Context, name: String): File {
+        val safe = name.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(thumbDir(ctx), "$safe.thumb")
+    }
+
+    private fun newThumbSink(ctx: Context, f: GlassesFile): FileOutputStream? {
+        if (!f.isPhoto) return null
+        return try {
+            FileOutputStream(thumbFile(ctx, f.name))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 저장된 원본 캐시 파일을 긴 변 256px 썸네일로 줄여 캐시에 다시 쓴다. */
+    private fun makeThumbFromSource(ctx: Context, name: String) {
+        try {
+            val f = thumbFile(ctx, name)
+            if (!f.exists()) return
+            val bmp = decodeSampled(f.absolutePath) ?: return
+            cacheThumbnail(ctx, name, bmp)
+            thumbVersion++
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun decodeSampled(path: String): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longest / sample > 360) sample *= 2
+        val dec = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+        return scaleForThumb(dec)
+    }
+
+    private fun scaleForThumb(src: Bitmap): Bitmap {
+        val maxSide = 256
+        val scale = minOf(maxSide.toFloat() / src.width, maxSide.toFloat() / src.height)
+        return if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else src
+    }
+
+    private fun cacheThumbnail(ctx: Context, name: String, bmp: Bitmap) {
+        try {
+            FileOutputStream(thumbFile(ctx, name)).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 82, out) }
+        } catch (_: Exception) {
+        }
+        thumbs[name] = bmp
+    }
+
+    /** 캐시된 썸네일(메모리 → 앱 캐시 파일 순). 없으면 null. */
+    fun thumbnailOf(ctx: Context, name: String): Bitmap? {
+        thumbs[name]?.let { return it }
+        if (thumbFailures.containsKey(name)) return null
+        val f = thumbFile(ctx, name)
+        if (!f.exists() || f.length() <= 0L) return null
+        val bmp = try {
+            BitmapFactory.decodeFile(f.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+        if (bmp != null) thumbs[name] = bmp
+        return bmp
+    }
+
+    /** 썸네일이 아직 없는 사진 수 — '썸네일 불러오기' 버튼에 쓴다. */
+    fun missingThumbCount(ctx: Context): Int = files.count { it.isPhoto && thumbnailOf(ctx, it.name) == null }
+
+    /**
+     * "썸네일 불러오기" — 사용자가 명시적으로 누를 때만 사진 파일을 받아 앱 캐시에 축소본(256px)만 저장한다.
+     * HeyCyan에는 썸네일 전용 주소가 없어(/files/media.config·/files/<이름> 만 있음) 사진 원본을 받아야 한다.
+     * 그래서 목록을 받을 때 자동으로 하지 않고, 사진(jpg/png 등)만·동영상·녹음은 받지 않는다.
+     */
+    fun loadThumbnails(context: Context) {
+        if (thumbBusy || busy || stage == "downloading") return
+        val ctx = context.applicationContext
+        appContext = ctx
+        val targets = files.filter { it.isPhoto && thumbnailOf(ctx, it.name) == null }
+        if (targets.isEmpty()) {
+            thumbText = if (files.any { it.isPhoto }) "썸네일 준비됨" else "썸네일을 만들 사진이 없어요"
+            return
+        }
+        cancelRequested = false
+        thumbBusy = true
+        busy = true
+        thumbText = "썸네일 불러오는 중… 0/${targets.size}"
+        appendLog("${stamp()} 썸네일 불러오기 시작: 사진 ${targets.size}장 → 받아서 앱 캐시에 256px 축소본만 저장")
+        thumbThread = Thread({ doLoadThumbnails(ctx, targets) }, "pikra-wifi-thumbs").apply { start() }
+    }
+
+    private fun doLoadThumbnails(ctx: Context, targets: List<GlassesFile>) {
+        var done = 0
+        var failed = 0
+        try {
+            if (!ensureLinkBeforeTransfer(ctx)) {
+                thumbText = "안경 Wi-Fi에 다시 연결하지 못해 썸네일을 불러오지 못했어요"
+                appendLog("${stamp()} 썸네일 중단: 다시 연결 실패")
+                return
+            }
+            for ((idx, f) in targets.withIndex()) {
+                if (cancelRequested || !thumbBusy) break
+                if (idx > 0 && idx % 5 == 0) {
+                    if (!ensureLinkBeforeTransfer(ctx)) {
+                        appendLog("${stamp()} 썸네일 중단: 연결이 다시 끊김 (${idx}/${targets.size})")
+                        break
+                    }
+                }
+                thumbText = "썸네일 불러오는 중… ${idx + 1}/${targets.size}"
+                val bmp = fetchThumbBitmap(ctx, f)
+                if (bmp != null) {
+                    cacheThumbnail(ctx, f.name, bmp)
+                    done++
+                    thumbVersion++
+                } else {
+                    failed++
+                    thumbFailures[f.name] = true
+                }
+            }
+            thumbText = buildString {
+                append("썸네일 ${done}장 불러옴")
+                if (failed > 0) append(" · 실패 ${failed}장")
+            }
+            appendLog("${stamp()} 썸네일 불러오기 끝: 성공 $done · 실패 $failed")
+        } catch (e: Exception) {
+            thumbText = "썸네일 불러오기 오류: ${e.javaClass.simpleName}"
+            appendLog("${stamp()} 썸네일 오류: ${e.javaClass.simpleName} ${e.message ?: ""}")
+        } finally {
+            thumbBusy = false
+            busy = false
+        }
+    }
+
+    private fun fetchThumbBitmap(ctx: Context, f: GlassesFile): Bitmap? {
+        val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
+        if (ip.isBlank()) return null
+        for (path in downloadPathCandidates(f)) {
+            if (cancelRequested) return null
+            val url = buildUrl(ip, path)
+            var conn: HttpURLConnection? = null
+            lastHttpConnectError = false
+            try {
+                conn = openHttp(url, forceProcessBind = false)
+                val code = conn.responseCode
+                if (code !in 200..299) continue
+                val bytes = conn.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_THUMB_SOURCE_BYTES) return null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                if (bytes.isEmpty()) return null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                var sample = 1
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                while (longest / sample > 360) sample *= 2
+                val dec = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?: return null
+                return scaleForThumb(dec)
+            } catch (e: Exception) {
+                lastHttpConnectError = true
+                appendLog("${stamp()} 썸네일 GET $url → ${e.javaClass.simpleName}${e.message?.let { ": ${it.take(40)}" } ?: ""}")
+                return null
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
     }
 
     fun formatSize(bytes: Long): String = when {

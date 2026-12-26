@@ -516,6 +516,18 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_GLASSES_BUTTON_CALL, enabled).apply()
     }
 
+    // ---- 사진·동영상 가져오기: 폰 저장이 끝난 파일만 안경에서 삭제 (기본 켜짐) ----
+    // 2026-12-26 영빈님 요청: "안경에서 휴대폰으로 확실하게 가져왔을 때 성공했을 때만 안경에서 지워지는 걸로."
+    // 저장이 확인(기록한 바이트 수 > 0, Content-Length가 있으면 일치)된 항목만 안경에 삭제 명령(0x39)을 보낸다.
+    private const val KEY_DELETE_AFTER_DOWNLOAD = "glasses_delete_after_download_v1"
+
+    fun isDeleteAfterDownloadEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DELETE_AFTER_DOWNLOAD, true)
+
+    fun setDeleteAfterDownloadEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DELETE_AFTER_DOWNLOAD, enabled).apply()
+    }
+
     // ---- 상시 오프라인 호출어 대기(기본 켜짐) ----
     // 2026-12-24 영빈님 승인("해보자 그렇게"): 화면이 켜져 있든 꺼져 있든 구글 SpeechRecognizer 대신
     // Vosk 오프라인 증폭 호출어 감지로만 '피크라'를 감시한다 → 재시작 없음, 초록 마이크 깜빡임 없음, '띠룽' 없음.

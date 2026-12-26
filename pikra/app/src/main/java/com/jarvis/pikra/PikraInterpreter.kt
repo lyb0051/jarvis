@@ -25,6 +25,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * · 받아쓴 원문·번역문 텍스트는 저장하지 않는다(오디오만 주고받는다).
  * · 통역 중에는 피크라 호출어 듣기를 잠시 멈춘다(같은 마이크) — [PikraService.interpPause]/[interpResume].
  *
+ * 2026-12-26 통역 무음(전송 영구 정지) 원인 수정:
+ *  · `gemini-4-live-translate`는 말이 없어도 초당 4조각(12,000B = 0.25초, 24kHz s16le)의 **무음 패딩 PCM**을 계속 내려보낸다
+ *    (실측 `translate_out_en.pcm`: 111조각 중 101조각이 RMS<30 순수 무음).
+ *  · 이전 코드는 무음 조각까지 write한 뒤 `lastAudioWrittenAt`을 갱신하고, `isPlayingBack()`이
+ *    '큐에 뭐라도 있거나 최근 400ms 안에 write했으면 true'라서 말이 없을 때도 마이크 전송이 첫 몇 초 뒤 영구 차단됐다.
+ *  · 이제 `lastAudioWrittenAt`은 **실제 번역 음성(outRms >= OUT_SPEECH_RMS)** 일 때만 갱신하고, 에코 가드는
+ *    **폰 스피커 출력일 때만 · 실제 음성 재생 중 + 짧은 테일(200ms) · 최대 1.2초**로 제한한다.
+ *    안경·블루투스·유선 출력은 에코가 거의 없어 풀 전송(차단 없음), 무음 수신 중에는 항상 100% 전송.
+ *
  * 2026-12-26 무음 수정·진단:
  *  · [start]는 호출어 서비스에 '마이크 놓기'를 요청한 뒤, PikraService가 stopCapture()+destroySpeechRecognizer()를
  *    **완전히 끝내고 [PikraState.interpWakeReleasedAt]을 남길 때까지** 기다렸다가 AudioRecord를 연다(최대 1.5초).
@@ -90,6 +99,9 @@ object PikraInterpreter {
     @Volatile var sendFails: Int = 0
     @Volatile var recvChunks: Int = 0
     @Volatile var recvBytes: Long = 0L
+    @Volatile var recvSpeechChunks: Int = 0
+    @Volatile var outRmsMax: Double = 0.0
+    @Volatile var outRmsLast: Double = 0.0
     @Volatile var playedChunks: Int = 0
     @Volatile var writeOk: Int = 0
     @Volatile var writeFail: Int = 0
@@ -127,6 +139,9 @@ object PikraInterpreter {
         sendFails = 0
         recvChunks = 0
         recvBytes = 0L
+        recvSpeechChunks = 0
+        outRmsMax = 0.0
+        outRmsLast = 0.0
         playedChunks = 0
         writeOk = 0
         writeFail = 0
@@ -148,12 +163,13 @@ object PikraInterpreter {
         if (!running) {
             return "지금 꺼짐 · 마지막: setup ${if (setupComplete) "완료" else "없음"} · " +
                 "전송 $sentChunks · 수신 ${recvChunks}조각/${recvBytes / 1024}KB · " +
+                "음성수신 $recvSpeechChunks/$recvChunks · 출력RMS 최대 ${outRmsMax.toInt()} · " +
                 "오류 ${lastServerError.ifBlank { lastError }.ifBlank { "-" }.take(40)}"
         }
         return "마이크 $micRoutedText · mode $audioModeAtStart · RMS ${rmsNow.toInt()}/${rmsMax.toInt()} · " +
             "전송 $sentChunks${if (sendFails > 0) "(실패 $sendFails)" else ""} · " +
-            "수신 ${recvChunks}조각/${recvBytes / 1024}KB · 출력 $soundVolumePercent% " +
-            "(write ${writeOk}성공/${writeFail}실패 · ${outRoutedText}) · " +
+            "수신 ${recvChunks}조각/${recvBytes / 1024}KB · 음성수신 $recvSpeechChunks/$recvChunks · 출력RMS 최대 ${outRmsMax.toInt()} · " +
+            "출력 $soundVolumePercent% (write ${writeOk}성공/${writeFail}실패 · ${outRoutedText}) · " +
             "setup ${if (setupComplete) "완료" else "대기"} · 오류 ${lastServerError.ifBlank { "-" }.take(40)}"
     }
 
@@ -165,7 +181,9 @@ object PikraInterpreter {
             "마이크=$micRoutedText·해제대기=${if (micReleaseMs >= 0) "${micReleaseMs}ms" else "타임아웃"}·" +
             "mode=$audioModeAtStart·RMS=${rmsNow.toInt()}/${rmsMax.toInt()}·" +
             "전송=$sentChunks(실패 $sendFails·미준비 $skippedNotReady·재생중 $skippedPlaying)·" +
-            "수신=${recvChunks}조각/${recvBytes}B·write=${writeOk}/${writeFail}(마지막 $writeLast)·" +
+            "수신=${recvChunks}조각/${recvBytes}B·음성수신=$recvSpeechChunks/전체$recvChunks·출력RMS=최대${outRmsMax.toInt()}·" +
+            "에코가드=${if (outputIsSpeaker()) "스피커(최대 ${OUT_ECHO_GUARD_MAX_MS}ms·테일 ${OUT_ECHO_TAIL_MS}ms)" else "외부출력(풀전송)"}·" +
+            "write=${writeOk}/${writeFail}(마지막 $writeLast)·" +
             "출력=$outRoutedText·소리크기=${soundVolumePercent}%·STREAM_MUSIC=$musicVolumeText" +
             (if (lastServerError.isNotBlank()) "·최근오류=${lastServerError.take(120)}" else "") +
             (if (lastError.isNotBlank()) "·오류=${lastError.take(120)}" else "")
@@ -179,6 +197,16 @@ object PikraInterpreter {
     /** 호출어 마이크가 완전히 닫혔다고 알려 올 때까지 기다리는 최대 시간. */
     private const val WAKE_RELEASE_TIMEOUT_MS = 1_500L
 
+    // ---- 2026-12-26 통역 무음(전송 영구 정지) 수정 상수 ----
+    /** 수신 24kHz PCM 조각을 '실제 번역 음성'으로 볼 최소 RMS(실측: 무음 패딩 < 30, 실제 말소리 1594~4906). */
+    const val OUT_SPEECH_RMS = 150.0
+    /** 마지막 실제 음성 조각을 쓴 뒤에도 에코 가드를 유지하는 짧은 테일(스피커 출력일 때만). */
+    private const val OUT_ECHO_TAIL_MS = 200L
+    /** 스피커 출력이라도 실제 음성이 이 시간을 넘겨 계속되면 마이크를 다시 통과시킨다(영구 차단 방지). */
+    private const val OUT_ECHO_GUARD_MAX_MS = 1_200L
+    /** 이 간격 이상 음성이 끊기면 다음 음성은 새 발화(새 보호 시간)로 본다. */
+    private const val SPEECH_BURST_GAP_MS = 400L
+
     @Volatile private var appContext: Context? = null
     private var client: GeminiLiveTranslateClient? = null
     private var captureThread: Thread? = null
@@ -186,8 +214,23 @@ object PikraInterpreter {
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private val captureFlag = AtomicBoolean(false)
-    private val audioQueue = LinkedBlockingQueue<ByteArray>()
+
+    /** 수신 조각 하나(24kHz s16le PCM + 그 조각의 RMS). 무음 패딩과 실제 번역 음성을 구분한다. */
+    private class OutChunk(val pcm: ByteArray, val rms: Double)
+
+    private val audioQueue = LinkedBlockingQueue<OutChunk>()
+    /** 실제 번역 음성(outRms >= OUT_SPEECH_RMS) 조각을 마지막으로 쓴 시각. 무음 패딩은 갱신하지 않는다. */
     @Volatile private var lastAudioWrittenAt: Long = 0L
+    /** 지금 실제 번역 음성 조각을 쓰고 있는 중인지(무음 패딩은 false). */
+    @Volatile private var playingRealSpeech: Boolean = false
+    /** 현재 음성 묶음이 시작된 시각(보호 시간 상한 계산용). */
+    @Volatile private var speechBurstStartAt: Long = 0L
+    /** 마지막 실제 음성 조각 쓰기가 끝난 시각(묶음 끊김 판정용). */
+    @Volatile private var lastSpeechPlayedAt: Long = 0L
+    /** 마지막으로 확인한 출력 장치 type(AudioDeviceInfo.TYPE_*, -1 = 아직 모름). */
+    @Volatile private var outDeviceType: Int = -1
+    /** 직전 수신 조각이 실제 음성이었는지(로그 전환용). */
+    @Volatile private var lastOutWasSpeech: Boolean = false
     @Volatile private var interrupted: Boolean = false
     private var pauseWakeRequested = false
     @Volatile private var startGeneration: Int = 0
@@ -349,6 +392,11 @@ object PikraInterpreter {
             captureFlag.set(true)
             audioQueue.clear()
             lastAudioWrittenAt = 0L
+            playingRealSpeech = false
+            speechBurstStartAt = 0L
+            lastSpeechPlayedAt = 0L
+            outDeviceType = -1
+            lastOutWasSpeech = false
             c.start()
             captureThread = Thread({ captureLoop(record) }, "pikra-interp-mic").apply {
                 priority = Thread.NORM_PRIORITY + 2
@@ -436,7 +484,7 @@ object PikraInterpreter {
             }
         }
         audioQueue.clear()
-        audioQueue.offer(ByteArray(0)) // 재생 스레드 깨우기
+        audioQueue.offer(OutChunk(ByteArray(0), 0.0)) // 재생 스레드 깨우기
         val pt = playbackThread
         playbackThread = null
         if (pt != null && Thread.currentThread() !== pt) {
@@ -464,7 +512,10 @@ object PikraInterpreter {
         }
         audioQueue.clear()
         statusText = "꺼짐"
-        appendLog("통역 중지 · setup=$setupComplete · 전송 $sentChunks · 수신 ${recvChunks}조각/${recvBytes}B · write ${writeOk}/${writeFail}")
+        appendLog(
+            "통역 중지 · setup=$setupComplete · ${statsLine()} · write ${writeOk}/${writeFail} · " +
+                "에코가드=${if (outputIsSpeaker()) "스피커" else "외부출력(풀전송)"}·출력=${outRoutedText}"
+        )
         val ctx = context?.applicationContext ?: appContext
         if (ctx != null) resumeWakeIfNeeded(ctx)
     }
@@ -507,7 +558,20 @@ object PikraInterpreter {
             if (!running) return
             recvChunks++
             recvBytes += pcm.size
-            audioQueue.offer(pcm)
+            // 수신 24kHz s16le 조각의 실제 RMS — 무음 패딩(< 150)과 번역 음성을 가른다.
+            val rms = pcmRms(pcm)
+            outRmsLast = rms
+            if (rms > outRmsMax) outRmsMax = rms
+            val isSpeech = rms >= OUT_SPEECH_RMS
+            if (isSpeech) recvSpeechChunks++
+            if (isSpeech != lastOutWasSpeech) {
+                lastOutWasSpeech = isSpeech
+                appendLog(
+                    (if (isSpeech) "번역 음성 수신 시작" else "번역 음성 끝(무음 패딩)") +
+                        " — 음성수신=$recvSpeechChunks/전체$recvChunks · 출력RMS=최대${outRmsMax.toInt()} (이번 ${rms.toInt()})"
+                )
+            }
+            audioQueue.offer(OutChunk(pcm, rms))
         }
 
         override fun onInterrupted() {
@@ -641,6 +705,7 @@ object PikraInterpreter {
         val samples = ShortArray(CHUNK_SAMPLES)
         val bytes = ByteArray(CHUNK_BYTES)
         var lastReopenAt = 0L
+        var lastStatsLogSent = -1
         try {
             while (captureFlag.get() && running) {
                 var filled = 0
@@ -716,7 +781,7 @@ object PikraInterpreter {
                 val rms = Math.sqrt(sum / CHUNK_SAMPLES)
                 rmsNow = rms
                 if (rms > rmsMax) rmsMax = rms
-                // 번역 소리가 재생 중이면 그 소리가 마이크로 다시 들어가지 않게 잠시 보내지 않는다.
+                // 폰 스피커로 '실제 번역 음성'이 나오는 동안에만 잠시 보내지 않는다(무음 패딩·외부 출력은 항상 통과).
                 if (isPlayingBack()) {
                     skippedPlaying++
                     continue
@@ -734,6 +799,11 @@ object PikraInterpreter {
                 }
                 if (c.sendAudio(bytes)) {
                     sentChunks++
+                    // 5초(50청크)마다 진행 요약을 [통역 로그]에 남긴다(진단 로그 복사용).
+                    if (sentChunks % 50 == 0 && sentChunks != lastStatsLogSent) {
+                        lastStatsLogSent = sentChunks
+                        appendLog("진행 — ${statsLine()}")
+                    }
                 } else {
                     sendFails++
                     if (sendFails == 1 || sendFails % 20 == 0) appendLog("전송 실패 — 누적 ${sendFails}회")
@@ -743,22 +813,84 @@ object PikraInterpreter {
         }
     }
 
+    /** 진단 한 줄용 지표 — 음성수신=X/전체Y · 출력RMS=최대Z (텍스트 원문은 저장하지 않는다). */
+    private fun statsLine(): String =
+        "음성수신=$recvSpeechChunks/전체$recvChunks · 출력RMS=최대${outRmsMax.toInt()} · " +
+            "전송=$sentChunks · 수신=${recvChunks}조각/${recvBytes / 1024}KB · " +
+            "스킵(재생중 $skippedPlaying·미준비 $skippedNotReady)"
+
+    /** 24kHz s16le little-endian PCM 조각의 RMS(16bit 선형). */
+    private fun pcmRms(pcm: ByteArray): Double {
+        val n = pcm.size / 2
+        if (n <= 0) return 0.0
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val s = ((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toDouble()
+            sum += s * s
+            i += 2
+        }
+        return Math.sqrt(sum / n)
+    }
+
+    /**
+     * 마이크 전송을 잠시 쉴지 결정한다(에코 가드).
+     *  · 폰 스피커가 아니면(안경·블루투스·유선·USB) 에코가 거의 없으므로 항상 false — 풀 전송(동시통역 유지).
+     *  · 무음 패딩 조각은 [playingRealSpeech]·[lastAudioWrittenAt]을 건드리지 않으므로 차단하지 않는다.
+     *  · 스피커라도 실제 음성이 [OUT_ECHO_GUARD_MAX_MS]를 넘겨 이어지면 마이크를 다시 통과시킨다(영구 차단 금지).
+     */
     private fun isPlayingBack(): Boolean {
-        if (audioQueue.isNotEmpty()) return true
+        if (!outputIsSpeaker()) return false
+        val now = System.currentTimeMillis()
         val last = lastAudioWrittenAt
-        return last > 0L && System.currentTimeMillis() - last < 400L
+        if (last <= 0L) return false
+        val burstElapsed = if (speechBurstStartAt > 0L) now - speechBurstStartAt else Long.MAX_VALUE
+        if (burstElapsed >= OUT_ECHO_GUARD_MAX_MS + OUT_ECHO_TAIL_MS) return false
+        val speaking = playingRealSpeech && burstElapsed < OUT_ECHO_GUARD_MAX_MS
+        val tail = !playingRealSpeech && now - last < OUT_ECHO_TAIL_MS && burstElapsed < OUT_ECHO_GUARD_MAX_MS + OUT_ECHO_TAIL_MS
+        return speaking || tail
+    }
+
+    /** 출력이 폰 내장 스피커(또는 아직 모름)면 true. 외부 기기(블루투스·안경·유선·USB)면 false. */
+    private fun outputIsSpeaker(): Boolean {
+        val t = outDeviceType
+        return t == -1 || t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+    }
+
+    /** 출력 장치(routedDevice)를 확인해 type을 갱신하고, 이름은 처음·가끔만 기록한다. */
+    private fun refreshOutputRoute(track: AudioTrack) {
+        val d = try {
+            track.routedDevice
+        } catch (_: Exception) {
+            null
+        }
+        if (d == null) return
+        outDeviceType = d.type
+        if (outRoutedText == "-" || playedChunks % 20 == 1) {
+            outRoutedText = PikraState.audioDeviceTypeLabel(d.type) +
+                "(" + (d.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
+        }
     }
 
     private fun playbackLoop(track: AudioTrack) {
         try {
             while (running) {
                 val chunk = audioQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                if (chunk.isEmpty()) continue // 깨우기 신호
+                if (chunk.pcm.isEmpty()) continue // 깨우기 신호
                 if (!running) break
+                refreshOutputRoute(track)
                 val ctx = appContext
                 val volPct = if (ctx != null) PikraState.getPikraSoundVolumePercent(ctx) else 100
                 soundVolumePercent = volPct
-                val scaled = applyPikraSoundGain(chunk)
+                // 무음 패딩 조각(outRms < OUT_SPEECH_RMS)은 소리 없이 흘려보내되 lastAudioWrittenAt·에코 가드를
+                // 갱신하지 않는다. 실제 번역 음성 조각만 '재생 중'으로 표시한다.
+                val isSpeech = chunk.rms >= OUT_SPEECH_RMS
+                if (isSpeech) {
+                    val now = System.currentTimeMillis()
+                    if (!playingRealSpeech && now - lastSpeechPlayedAt > SPEECH_BURST_GAP_MS) speechBurstStartAt = now
+                    playingRealSpeech = true
+                }
+                val scaled = applyPikraSoundGain(chunk.pcm)
                 var off = 0
                 while (off < scaled.size && running) {
                     val written = try {
@@ -776,21 +908,14 @@ object PikraInterpreter {
                     }
                     writeOk++
                     off += written
-                    lastAudioWrittenAt = System.currentTimeMillis()
+                    if (isSpeech) lastAudioWrittenAt = System.currentTimeMillis()
                 }
                 playedChunks++
-                lastAudioWrittenAt = System.currentTimeMillis()
-                // 출력 장치(routedDevice)는 처음·가끔만 기록한다.
-                if (outRoutedText == "-" || playedChunks % 20 == 1) {
-                    val d = try {
-                        track.routedDevice
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (d != null) {
-                        outRoutedText = PikraState.audioDeviceTypeLabel(d.type) +
-                            "(" + (d.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
-                    }
+                if (isSpeech) {
+                    val now = System.currentTimeMillis()
+                    lastAudioWrittenAt = now
+                    lastSpeechPlayedAt = now
+                    playingRealSpeech = false
                 }
             }
         } catch (_: Exception) {
@@ -812,6 +937,19 @@ object PikraInterpreter {
             i += 2
         }
         return out
+    }
+
+    /** 통역 중 미디어 볼륨이 너무 작으면(≤3/15 또는 음소거) 상태 한 줄에 붙일 힌트. */
+    fun mediaVolumeHint(context: Context): String {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            val mute = am.isStreamMute(AudioManager.STREAM_MUSIC)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (mute || cur <= 3) " (미디어 볼륨을 올려 주세요)" else ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun clearPlayback() {

@@ -191,7 +191,8 @@ class InterpTab(private val activity: MainActivity) : PikraTab {
         toggleButton.text = if (running) "통역 중지" else "통역 시작"
         toggleButton.background = ui.rounded(if (running) ui.warn else ui.primary, 14f)
         statusView.text = if (running) {
-            PikraInterpreter.statusText
+            // 미디어 볼륨이 3 이하(또는 음소거)면 소리가 작다고 착각하지 않게 힌트를 덧붙인다.
+            PikraInterpreter.statusText + PikraInterpreter.mediaVolumeHint(activity)
         } else {
             PikraInterpreter.lastError.takeIf { it.isNotBlank() } ?: "꺼짐"
         }

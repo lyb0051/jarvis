@@ -60,7 +60,8 @@ object PikraDiag {
             amplifyDiagLine(context),
             "Vosk 문법 상태: ${PikraState.voskGrammarState.ifBlank { "(아직 없음)" }}",
             voskHeardLine(now),
-            "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}"
+            "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}",
+            "통화 판정: ${PikraState.callStateDiag.ifBlank { "(아직 없음)" }}"
         )
     }
 
@@ -192,6 +193,12 @@ object PikraDiag {
         if (endToneNote.isNotBlank()) lines.add("마지막 종료음: $endToneNote")
         val endToneDiag = PikraState.lastEndToneDiag
         if (endToneDiag.isNotBlank()) lines.add("[통화·종료음] $endToneDiag")
+        val callEndNote = PikraState.lastCallEndNote
+        if (callEndNote.isNotBlank()) lines.add("최근 통화 종료 판정: $callEndNote")
+        val skipNote = PikraState.lastResumeSkipNote
+        if (skipNote.isNotBlank()) lines.add("최근 재개 대기: $skipNote")
+        val watchdogNote = PikraState.lastWatchdogNote
+        if (watchdogNote.isNotBlank()) lines.add("워치독 복구: $watchdogNote")
         val visionNote = PikraState.lastVisionNote
         if (visionNote.isNotBlank()) lines.add("[사진 설명·삭제] $visionNote")
         val launchAt = PikraState.lastLaunchAt(context)

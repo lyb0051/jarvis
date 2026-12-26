@@ -110,6 +110,48 @@ class PikraService : Service() {
     /** 통화 종료·호출 후 대기·오류 재시도에 공용으로 쓰는 '다시 듣기' 러너블(메인 스레드에서만 post/remove). */
     private val resumeRunnable = Runnable { if (running) resumeCapture() }
 
+    /**
+     * 마이크 재개 워치독(1초마다) — 2026-12-26 추가.
+     *  · 통화 판정(isInCall)을 1초마다 갱신해, resumeCapture 재시도 체인이 끊겼어도 통화 래치가 풀리게 한다.
+     *  · 마이크가 꺼져 있고 막는 사유(micBlockReason)도 없는데 [RESUME_WATCHDOG_STUCK_MS] 넘게 이어지면
+     *    지난 대기 시각을 정리하고 resumeCapture()를 직접 깨운다(실기 21:16:54→ 29초 멈춤 재발 방지).
+     *  · 실제 통화(MODE_IN_CALL/RINGTONE·Telecom·다른 앱 마이크 캡처) 중에는 micBlockReason이 null이 아니므로
+     *    절대 마이크를 열지 않는다.
+     */
+    private val resumeWatchdog = object : Runnable {
+        override fun run() {
+            if (!running) return
+            mainHandler.postDelayed(this, RESUME_WATCHDOG_TICK_MS)
+            if (interpPaused) {
+                noMicSince = 0L
+                return
+            }
+            val now = System.currentTimeMillis()
+            val block = micBlockReason()
+            if (block == null && !isMicEngineActive()) {
+                if (noMicSince == 0L) {
+                    noMicSince = now
+                } else if (now - noMicSince >= RESUME_WATCHDOG_STUCK_MS) {
+                    val stuckMs = now - noMicSince
+                    noMicSince = 0L
+                    if (pausedUntil <= now) pausedUntil = 0L
+                    if (postCallCooldownUntil <= now) postCallCooldownUntil = 0L
+                    inCallSinceLaunch = false
+                    PikraState.lastWatchdogNote = "${PikraDiag.formatTime(now)} · 마이크 재개 워치독 — " +
+                        "${stuckMs / 1000}초 멈춤 감지(상태=${PikraState.engineStatus}) → resumeCapture 재시도"
+                    resumeCapture()
+                }
+            } else {
+                noMicSince = 0L
+            }
+        }
+    }
+
+    /** 지금 우리 마이크 엔진(구글 인식기·증폭 파이프·Vosk·Gemini 캡처)이 돌고 있는지. */
+    private fun isMicEngineActive(): Boolean =
+        speechSessionActive || speechRecognizer != null || ampSource != null ||
+            captureFlag?.get() == true || geminiRunning
+
     /** SpeechRecognizer가 콜백을 하나도 주지 않고 멈춰 버리는 경우를 깨우는 감시 타이머. */
     private val speechWatchdog: Runnable = Runnable {
         if (!running || !useGoogleEngine || !speechSessionActive) return@Runnable
@@ -286,7 +328,29 @@ class PikraService : Service() {
     @Volatile
     private var callLatchedAt = 0L
 
-    private var callNormalTicks = 0
+    /**
+     * 이번 래치에서 실제 통화 신호(통화 모드·Telecom·다른 앱 마이크 캡처)를 봤는지.
+     * 이 값이 true일 때만 래치가 풀릴 때 종료음과 통화 후 유예(POST_CALL_COOLDOWN_MS)를 준다.
+     * ('통화 시작' 클릭 유예만으로 걸린 래치는 확정이 아니므로 조용히 푼다 — 2026-12-26 거짓 종료음 수정)
+     */
+    @Volatile
+    private var callConfirmed = false
+
+    /** 통화 신호가 모두 사라진 첫 시각 — 이 시각부터 [CALL_END_CONFIRM_MS] 이어지면 통화 종료로 보고 래치를 푼다. */
+    private var callQuietSince = 0L
+
+    /** 다른 앱 마이크 캡처가 이어지기 시작한 시각 — [OTHER_MIC_CONFIRM_MS] 이상 이어져야 실제 통화로 확정한다. */
+    private var otherMicSince = 0L
+
+    /** 마이크를 열지 않고 오디오 모드(IN_COMMUNICATION) 정리를 기다리기 시작한 시각(최대 [AUDIO_MODE_WAIT_MAX_MS]). */
+    private var audioModeWaitSince = 0L
+
+    /** 마이크 재개 워치독: 막는 사유도 없이 마이크가 꺼져 있던 첫 시각. */
+    private var noMicSince = 0L
+
+    /** 진단 [기록]의 'resumeCapture 건너뜀' 줄 스로틀용. */
+    private var lastResumeSkipReason = ""
+    private var lastResumeSkipAt = 0L
 
     /** 호출 뒤 실제로 통화 상태(isInCall)가 된 것을 봤는지. 보면 통화가 끝나는 즉시 다시 듣는다. */
     @Volatile
@@ -441,6 +505,11 @@ class PikraService : Service() {
         PikraState.isListening = true
         // 지난번 프로세스가 원복 전에 끝났더라도, 우리가 음소거해 둔 표시가 남아 있으면 먼저 되돌린다.
         unmuteRecognizerBeeps()
+        // 통화 판정·마이크 재개 워치독을 1초마다 돌린다(상태 고착 방지).
+        noMicSince = 0L
+        audioModeWaitSince = 0L
+        mainHandler.removeCallbacks(resumeWatchdog)
+        mainHandler.postDelayed(resumeWatchdog, RESUME_WATCHDOG_TICK_MS)
         // 새 듣기 세션 — 증폭 파이프 실패 기록을 초기화한다.
         ampDisabledForSession = false
         ampDisabledUntil = 0L
@@ -525,8 +594,7 @@ class PikraService : Service() {
     private fun stopListening() {
         running = false
         PikraState.isListening = false
-        callLatched = false
-        callNormalTicks = 0
+        resetCallLatch()
         PikraState.micInterlockText = "듣기 꺼짐"
         GlassesManager.onGlassesButton = null
         PikraState.endToneSink = null
@@ -588,18 +656,28 @@ class PikraService : Service() {
         }
         val block = micBlockReason()
         if (block != null) {
+            val now = System.currentTimeMillis()
             if (block == BLOCK_IN_CALL) {
-                inCallSinceLaunch = true
+                // 2026-12-26: 래치가 '확정된 통화'일 때만 "통화 중"으로 보여 준다.
+                // '통화 시작' 클릭 유예만으로 걸린 래치는 아직 통화가 아니므로 "통화 여는 중…"으로 보여 준다.
+                if (callConfirmed) {
+                    PikraState.setEngineStatus(STATUS_IN_CALL)
+                    PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+                } else {
+                    PikraState.setEngineStatus(STATUS_OPENING_CALL)
+                    PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
+                }
                 destroySpeechRecognizer()
                 stopCapture()
                 unmuteRecognizerBeeps()
-                PikraState.setEngineStatus(STATUS_IN_CALL)
-            } else if (System.currentTimeMillis() < postCallCooldownUntil) {
+            } else if (now < postCallCooldownUntil) {
                 PikraState.setEngineStatus(STATUS_AFTER_CALL)
-                PikraState.micInterlockText = "통화 종료 유예 — 8초 뒤 다시 듣기"
+                PikraState.micInterlockText = "통화 종료 유예 — ${POST_CALL_COOLDOWN_MS / 1000}초 뒤 다시 듣기"
             } else {
                 PikraState.setEngineStatus(STATUS_OPENING_CALL)
+                PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
             }
+            noteResumeSkip(block, now)
             scheduleResume(1_000L)
             return
         }
@@ -803,8 +881,23 @@ class PikraService : Service() {
         if (interpPaused) return
         val block = micBlockReason()
         if (block != null) {
-            // 통화 중에는 화면이 켜져도 화면 꺼짐 캡처가 마이크를 잡고 있지 않게 내린다.
-            if (block == BLOCK_IN_CALL) stopCapture()
+            // 통화 중·호출 대기 중에는 화면이 켜져도 화면 꺼짐 캡처가 마이크를 잡고 있지 않게 내린다.
+            // 2026-12-26: 예전에는 BLOCK_IN_CALL일 때 stopCapture()만 하고 return해, stopCapture가 지운
+            // resumeRunnable(재시도 체인)을 다시 걸지 않아 상태가 '통화 중/여는 중'에 영구 고착됐다(실기 21:16~21:19).
+            // 이제 어떤 경우에도 재시도(resumeRunnable 1초)를 다시 건다.
+            if (block == BLOCK_IN_CALL) {
+                if (callConfirmed) {
+                    PikraState.setEngineStatus(STATUS_IN_CALL)
+                    PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+                } else {
+                    PikraState.setEngineStatus(STATUS_OPENING_CALL)
+                    PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
+                }
+                destroySpeechRecognizer()
+                stopCapture()
+            }
+            noteResumeSkip(block, System.currentTimeMillis())
+            scheduleResume(1_000L)
             return
         }
         if (shouldUseGeminiWake()) {
@@ -851,6 +944,33 @@ class PikraService : Service() {
         mainHandler.removeCallbacks(resumeRunnable)
         mainHandler.postDelayed(resumeRunnable, delayMs)
     }
+
+    /**
+     * resumeCapture()가 건너뛰어진 까닭을 진단([기록])에 한 줄로 남긴다.
+     * 같은 사유가 이어지면 5초에 한 번만 갱신해 로그를 더럽히지 않는다.
+     */
+    private fun noteResumeSkip(block: String, now: Long) {
+        val reason = when (block) {
+            BLOCK_IN_CALL -> if (callConfirmed) "in_call(통화 확정)" else "in_call(시작 유예)"
+            BLOCK_OPENING -> if (now < pausedUntil) {
+                "opening(paused ${(pausedUntil - now + 999) / 1000}초 남음)"
+            } else {
+                "opening(pending 자동 클릭 창 ${(PikraState.pendingRemainingMs(now) + 999) / 1000}초 남음)"
+            }
+            else -> block
+        }
+        if (reason == lastResumeSkipReason && now - lastResumeSkipAt < 5_000L) return
+        lastResumeSkipReason = reason
+        lastResumeSkipAt = now
+        PikraState.lastResumeSkipNote = "${PikraDiag.formatTime(now)} · resumeCapture 건너뜀 blockedBy=$reason · " +
+            "inCallSinceLaunch=${yn(inCallSinceLaunch)} · " +
+            "postCallCooldown=${if (now < postCallCooldownUntil) "${(postCallCooldownUntil - now + 999) / 1000}초 남음" else "없음"}"
+    }
+
+    private fun yn(v: Boolean): String = if (v) "예" else "아니오"
+
+    private fun remainingText(until: Long, now: Long): String =
+        if (until <= now) "없음" else String.format(Locale.US, "%.1f초 남음", (until - now) / 1000.0)
 
     private fun ensureSpeechRecognizer(): SpeechRecognizer? {
         speechRecognizer?.let { return it }
@@ -1195,24 +1315,25 @@ class PikraService : Service() {
         val block = micBlockReason()
         if (block != null) {
             if (block == BLOCK_IN_CALL) {
-                inCallSinceLaunch = true
                 // 혹시 살아 있는 인식기·증폭 파이프가 있으면 즉시 내린다.
                 destroySpeechRecognizer()
-                PikraState.setEngineStatus(STATUS_IN_CALL)
-                PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+                PikraState.setEngineStatus(if (callConfirmed) STATUS_IN_CALL else STATUS_OPENING_CALL)
+                PikraState.micInterlockText = if (callConfirmed) "통화 중 — 마이크 사용 안 함" else "통화 여는 중 — 마이크 잠금"
                 unmuteRecognizerBeeps()
             } else {
                 PikraState.setEngineStatus(
                     if (System.currentTimeMillis() < postCallCooldownUntil) STATUS_AFTER_CALL else STATUS_OPENING_CALL
                 )
-                PikraState.micInterlockText = "통화 여는 중 — 마이크 잠금"
+                PikraState.micInterlockText = if (System.currentTimeMillis() < postCallCooldownUntil)
+                    "통화 종료 유예 — ${POST_CALL_COOLDOWN_MS / 1000}초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
             }
+            noteResumeSkip(block, System.currentTimeMillis())
             scheduleResume(1_000L)
             return
         }
         PikraState.micInterlockText = "마이크 사용 가능"
         if (inCallSinceLaunch) {
-            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(8초) 쉰 뒤 다시 듣는다.
+            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(3초) 쉰 뒤 다시 듣는다.
             inCallSinceLaunch = false
             pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
             postCallCooldownUntil = pausedUntil
@@ -2067,13 +2188,23 @@ class PikraService : Service() {
     }
 
     /**
-     * 통화 중인지 판단한다.
-     * MODE_IN_COMMUNICATION은 VoIP(Pickle 등) 통화에서 켜지는데, 잠금 상태 등에서 통화 시도가 실패해
-     * 오디오 모드만 IN_COMMUNICATION으로 남으면 '통화 중이라 잠시 대기'에 영영 매여 버린다.
-     * 그래서 IN_COMMUNICATION은 실제 통화 신호가 있을 때만 통화 중으로 본다:
-     *  - 시스템/자체관리 통화(TelecomManager.isInCall)
-     *  - 방금 '통화 시작' 버튼을 눌러 연결 중인 짧은 유예 시간
-     *  - 다른 앱이 마이크를 잡고 있음(통화 오디오 캡처 중; 우리 인식기는 이 대기 중엔 꺼져 있다)
+     * 통화 중인지 판단한다 (2026-12-26 재작성).
+     *
+     * 실기 로그(21:16:58·21:17:23)에서 확인한 사실:
+     *  · '피클 통화'(pickle://call)는 AudioManager.mode 를 바꾸지 않는다(통화 중에도 mode=NORMAL · SCO=꺼짐).
+     *    대신 피클 앱이 마이크(AudioRecord)를 잡는다 — 상태바 마이크 표시가 그 증거다.
+     *  · 예전 코드는 '통화 시작' 클릭 뒤 [IN_CALL_SETUP_GRACE_MS] 유예만으로 래치를 걸고, 래치 안에서는
+     *    "모드가 NORMAL이면 3틱 뒤 종료"로 판단해 통화가 막 시작된 3~4초 만에 거짓 종료음을 울렸다(21:16:12 · 21:16:58).
+     *    거짓 종료 뒤에는 반대로 통화 중인데 마이크를 다시 열어 피클 통화 소리가 먹히게 했다.
+     *
+     * 새 규칙 — 신호를 두 등급으로 나눈다.
+     *  · 하드(마이크 절대 안 엶): MODE_IN_CALL / MODE_RINGTONE, TelecomManager.isInCall
+     *  · 통화 신호(확정): 다른 앱이 마이크를 잡고 있음(우리 세션·구글 인식기·통역 제외)이 [OTHER_MIC_CONFIRM_MS] 이상 이어짐
+     *  · 시작 대기(확정 아님): '통화 시작' 자동 클릭 뒤 [IN_CALL_SETUP_GRACE_MS] 유예 — 마이크만 막고 종료음·후처리 유예는 주지 않는다
+     *
+     * 모든 신호가 사라진 채 [CALL_END_CONFIRM_MS](3초) 이어지면 래치를 풀고, **확정된 통화였을 때만** 종료음을 띄 1번 울린다.
+     * (시작 유예만으로 래치가 생겼다가 풀린 경우는 조용히 푼다 — 거짓 종료음 금지.)
+     * 판정 근거는 매번 [PikraState.callStateDiag] 한 줄로 남겨 다음 로그에서 1초 만에 원인을 알 수 있게 한다.
      */
     private fun isInCall(): Boolean {
         return try {
@@ -2089,50 +2220,112 @@ class PikraService : Service() {
         val now = System.currentTimeMillis()
         val callishMode = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
         val commMode = mode == AudioManager.MODE_IN_COMMUNICATION
+        val telecom = telecomInCall()
+        val grace = withinClickGrace()
+        val otherMic = otherAppIsCapturingMic(am)
+        val otherMicSrc = otherAppMicSourceText(am)
+        val hard = callishMode || telecom
 
+        var result: Boolean
         if (callLatched) {
-            // 통화가 끝났는지: 오디오 모드가 통화 모드를 벗어난 상태가 3초 이어지면 해제한다.
-            if (!callishMode && !commMode) {
-                callNormalTicks++
-                if (callNormalTicks >= 3) {
-                    callLatched = false
-                    PikraState.inCall = false
-                    PikraState.micInterlockText = "통화 종료 감지 — 마이크 다시 사용"
-                    playEndToneOnCallEnd(now)
-                    // 통화 중에는 미뤄 둔 매일 자동 가져오기가 있으면 이제 실행한다.
-                    PikraAutoSync.maybeRun(this, "통화 종료")
-                    return false
+            // 다른 앱 마이크 캡처가 이어지면 실제 통화(VoIP)로 확정한다(잠깐 스치는 캡처는 무시).
+            if (otherMic) {
+                if (otherMicSince == 0L) otherMicSince = now
+                if (!callConfirmed && now - otherMicSince >= OTHER_MIC_CONFIRM_MS) {
+                    callConfirmed = true
+                    inCallSinceLaunch = true
                 }
-                return true
+            } else {
+                otherMicSince = 0L
             }
-            callNormalTicks = 0
-            // IN_COMMUNICATION만 남고 실제 통화 신호가 30초 넘게 없으면(실패한 통화 시도) 갇힌 모드로 보고 해제
-            if (commMode && !callishMode && !telecomInCall() && !withinClickGrace() &&
-                !otherAppIsCapturingMic(am) && now - callLatchedAt > STUCK_COMM_MODE_RELEASE_MS
-            ) {
-                callLatched = false
-                PikraState.inCall = false
-                PikraState.micInterlockText = "통화 신호 없는 오디오 모드 — 마이크 다시 사용(갇힘 해제)"
-                playEndToneOnCallEnd(now)
-                PikraAutoSync.maybeRun(this, "통화 종료")
-                return false
+            if (hard || otherMic || grace) {
+                callQuietSince = 0L
+                result = true
+            } else {
+                // 통화 신호가 모두 사라졌다 — [CALL_END_CONFIRM_MS] 이어지면 통화 종료.
+                if (callQuietSince == 0L) callQuietSince = now
+                if (now - callQuietSince >= CALL_END_CONFIRM_MS) {
+                    val wasConfirmed = callConfirmed
+                    val heldMs = now - callLatchedAt
+                    callLatched = false
+                    callConfirmed = false
+                    callQuietSince = 0L
+                    otherMicSince = 0L
+                    PikraState.inCall = false
+                    if (wasConfirmed) {
+                        PikraState.micInterlockText = "통화 종료 감지 — 마이크 다시 사용"
+                        PikraState.lastCallEndNote = "${PikraDiag.formatTime(now)} · 통화 종료 감지(확정) — " +
+                            "mode=${audioModeLabel(mode)} · held=${heldMs / 1000}초 · inCallSinceLaunch=${yn(inCallSinceLaunch)} · " +
+                            "pausedUntil=${remainingText(pausedUntil, now)} · pending=${yn(PikraState.isPendingActive(now))}"
+                        playEndToneOnCallEnd(now)
+                        // 통화 중에는 미뤄 둔 매일 자동 가져오기가 있으면 이제 실행한다.
+                        PikraAutoSync.maybeRun(this, "통화 종료")
+                    } else {
+                        // 시작 유예(클릭 직후)만으로 걸렸던 래치 — 실제 통화가 아니었으므로 종료음을 울리지 않는다.
+                        PikraState.micInterlockText = "통화 연결 없음 — 마이크 다시 사용(종료음 없음)"
+                        PikraState.lastCallEndNote = "${PikraDiag.formatTime(now)} · 통화 시작 신호 없음 — 래치 해제(종료음 없음) — " +
+                            "mode=${audioModeLabel(mode)} · held=${heldMs / 1000}초 · inCallSinceLaunch=${yn(inCallSinceLaunch)}"
+                    }
+                    // 래치가 풀렸으니 재개를 바로 깨운다(재시도 체인이 끊겼어도 이어지게).
+                    mainHandler.post { if (running && !interpPaused) resumeCapture() }
+                    result = false
+                } else {
+                    result = true
+                }
             }
-            return true
-        }
-
-        val detected = callishMode || telecomInCall() || withinClickGrace() ||
-            (commMode && (otherAppIsCapturingMic(am) || !ownAudioActive()))
-        if (detected) {
-            callLatched = true
-            callLatchedAt = now
-            callNormalTicks = 0
-            PikraState.inCall = true
-            // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM·STREAM_NOTIFICATION 을 원복한다.
-            unmuteRecognizerBeeps()
         } else {
-            PikraState.inCall = false
+            val detectedReal = hard || otherMic
+            val detected = detectedReal || grace
+            if (detected) {
+                callLatched = true
+                callLatchedAt = now
+                callQuietSince = 0L
+                callConfirmed = hard
+                otherMicSince = if (otherMic) now else 0L
+                if (callConfirmed) inCallSinceLaunch = true
+                PikraState.inCall = true
+                // 통화 중에는 '띠룽' 억제로 음소거해 둔 STREAM_SYSTEM·STREAM_NOTIFICATION 을 원복한다.
+                unmuteRecognizerBeeps()
+            } else {
+                PikraState.inCall = false
+            }
+            result = detected
         }
-        return detected
+        PikraState.callStateDiag =
+            buildCallStateDiag(mode, callishMode, commMode, telecom, grace, otherMic, otherMicSrc, now)
+        return result
+    }
+
+    /** 통화 판정 근거 한 줄(진단 로그용) — 각 조건의 실제 true/false 값. */
+    private fun buildCallStateDiag(
+        mode: Int, callishMode: Boolean, commMode: Boolean, telecom: Boolean,
+        grace: Boolean, otherMic: Boolean, otherMicSrc: String, now: Long
+    ): String {
+        val graceRemain = if (grace) {
+            val clickAt = PikraState.lastClickAt(this)
+            val left = (IN_CALL_SETUP_GRACE_MS - (now - clickAt)).coerceAtLeast(0L)
+            String.format(Locale.US, "예(%.1f초 남음)", left / 1000.0)
+        } else "아니오"
+        val quiet = if (callLatched && callQuietSince > 0L) {
+            String.format(Locale.US, "%.1f/%.1f초", (now - callQuietSince) / 1000.0, CALL_END_CONFIRM_MS / 1000.0)
+        } else "0.0/${CALL_END_CONFIRM_MS / 1000}초"
+        return "mode=${audioModeLabel(mode)} · 통화모드=${yn(callishMode)} · IN_COMM=${yn(commMode)} · Telecom=${yn(telecom)} · " +
+            "다른앱마이크=${if (otherMic) "예($otherMicSrc)" else "아니오"} · 클릭유예=$graceRemain · " +
+            "래치=${yn(callLatched)} · 확정=${yn(callConfirmed)} · 종료후보=$quiet · " +
+            "paused=${remainingText(pausedUntil, now)} · 통화후유예=${remainingText(postCallCooldownUntil, now)} · " +
+            "pending=${yn(PikraState.isPendingActive(now))} · inCallSinceLaunch=${yn(inCallSinceLaunch)}"
+    }
+
+    /** 통화 래치·판정 상태를 모두 비운다(듣기 중지·서비스 종료 때). */
+    private fun resetCallLatch() {
+        callLatched = false
+        callLatchedAt = 0L
+        callConfirmed = false
+        callQuietSince = 0L
+        otherMicSince = 0L
+        noMicSince = 0L
+        audioModeWaitSince = 0L
+        PikraState.inCall = false
     }
 
     private fun telecomInCall(): Boolean = try {
@@ -2157,22 +2350,79 @@ class PikraService : Service() {
         return true
     }
 
-    /** 우리 앱이 지금 마이크를 잡고 있는지(인식기 세션·증폭 파이프·Vosk 캡처). */
-    private fun ownAudioActive(): Boolean =
-        speechSessionActive || ampSource != null || captureFlag?.get() == true
+    /** 최근에 우리가 연 AudioRecord 세션 id(최대 4개) — 방금 닫힌 레코드가 '다른 앱'으로 잘못 잡히지 않게 잠시 기억한다. */
+    private val recentOwnSessions = ArrayDeque<Int>()
 
-    /** 다른 앱이 마이크를 잡고 있는지(우리 증폭 파이프·Vosk 캡처 세션은 제외). */
-    private fun otherAppIsCapturingMic(am: AudioManager): Boolean = try {
-        val ownSessions = HashSet<Int>()
-        ampSource?.record?.audioSessionId?.let { if (it > 0) ownSessions.add(it) }
-        audioRecord?.audioSessionId?.let { if (it > 0) ownSessions.add(it) }
-        am.activeRecordingConfigurations.any { cfg ->
-            if (cfg.isClientSilenced) false
-            else if (ownSessions.contains(cfg.clientAudioSessionId)) false
-            else true
+    @Synchronized
+    private fun rememberOwnSession(sessionId: Int) {
+        if (sessionId <= 0) return
+        recentOwnSessions.remove(sessionId)
+        recentOwnSessions.addLast(sessionId)
+        while (recentOwnSessions.size > 4) recentOwnSessions.removeFirst()
+    }
+
+    /** 우리 앱이 잡고 있는 AudioRecord 들의 세션 id(다른 앱 마이크 캡처에서 제외할 것). */
+    @Synchronized
+    private fun ownAudioSessionIds(): Set<Int> {
+        val own = HashSet<Int>()
+        try {
+            ampSource?.record?.audioSessionId?.let { if (it > 0) own.add(it) }
+        } catch (_: Exception) {
         }
-    } catch (_: Exception) {
-        false
+        try {
+            audioRecord?.audioSessionId?.let { if (it > 0) own.add(it) }
+        } catch (_: Exception) {
+        }
+        own.addAll(recentOwnSessions)
+        return own
+    }
+
+    /**
+     * 다른 앱이 지금 마이크를 잡고 있는지(우리 증폭 파이프·AudioRecord 세션 제외).
+     *  · 우리 구글 SpeechRecognizer(다른 프로세스의 인식기)나 통역이 마이크를 쓰는 중이면 '다른 앱'으로 세지 않는다.
+     *  · 2026-12-26 실기: 피클 통화는 mode=NORMAL인 채 피클 앱이 마이크를 잡는다 — 이 신호가 통화 감지의 핵심이다.
+     */
+    private fun otherAppIsCapturingMic(am: AudioManager): Boolean {
+        return try {
+            if (speechSessionActive || speechRecognizer != null) return false
+            if (interpPaused || PikraInterpreter.running) return false
+            val ownSessions = ownAudioSessionIds()
+            am.activeRecordingConfigurations.any { cfg ->
+                if (cfg.isClientSilenced) false
+                else if (ownSessions.contains(cfg.clientAudioSessionId)) false
+                else true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 다른 앱 마이크 캡처의 오디오 소스 라벨(진단용). 예: "VOICE_COMMUNICATION 1개" / "-". */
+    private fun otherAppMicSourceText(am: AudioManager): String {
+        return try {
+            if (speechSessionActive || speechRecognizer != null) return "-"
+            if (interpPaused || PikraInterpreter.running) return "-"
+            val ownSessions = ownAudioSessionIds()
+            val sources = am.activeRecordingConfigurations
+                .filter { !it.isClientSilenced && !ownSessions.contains(it.clientAudioSessionId) }
+                .map { audioSourceName(it.clientAudioSource) }
+            if (sources.isEmpty()) "-"
+            else sources.groupingBy { it }.eachCount().entries.joinToString(", ") { "${it.key} ${it.value}개" }
+        } catch (_: Exception) {
+            "-"
+        }
+    }
+
+    /** MediaRecorder.AudioSource → 진단용 이름. */
+    private fun audioSourceName(source: Int): String = when (source) {
+        MediaRecorder.AudioSource.MIC -> "MIC"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        MediaRecorder.AudioSource.VOICE_CALL -> "VOICE_CALL"
+        MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER"
+        MediaRecorder.AudioSource.DEFAULT -> "DEFAULT"
+        MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+        else -> "source=$source"
     }
 
     /**
@@ -2200,14 +2450,13 @@ class PikraService : Service() {
             return
         }
         if (isInCall()) {
-            inCallSinceLaunch = true
-            PikraState.setEngineStatus(STATUS_IN_CALL)
-            PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+            PikraState.setEngineStatus(if (callConfirmed) STATUS_IN_CALL else STATUS_OPENING_CALL)
+            PikraState.micInterlockText = if (callConfirmed) "통화 중 — 마이크 사용 안 함" else "통화 여는 중 — 마이크 잠금"
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 1_000L)
             return
         }
         if (inCallSinceLaunch) {
-            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(8초) 쉰 뒤 다시 듣는다.
+            // 통화가 끝났다 — 종료음·버튼 딸깍 소리로 곧 바로 다시 호출되지 않게 POST_CALL_COOLDOWN_MS(3초) 쉰 뒤 다시 듣는다.
             inCallSinceLaunch = false
             pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
             postCallCooldownUntil = pausedUntil
@@ -2219,11 +2468,11 @@ class PikraService : Service() {
         if (now < pausedUntil || PikraState.isPendingActive()) {
             val postCall = now < postCallCooldownUntil
             PikraState.setEngineStatus(if (postCall) STATUS_AFTER_CALL else STATUS_OPENING_CALL)
-            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — 8초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
+            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — ${POST_CALL_COOLDOWN_MS / 1000}초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 1_000L)
             return
         }
-        if (!audioModeNormal()) {
+        if (!audioModeAllowsMic()) {
             // 통화 오디오 모드(HFP/SCO)가 아직 NORMAL로 안 돌아왔다 — 전환 중에 마이크를 열지 않고 잠시 뒤 다시 본다.
             PikraState.setEngineStatus("통화 오디오 정리 중…")
             PikraState.micInterlockText = "통화 오디오 모드 정리 대기 — 잠시 뒤 다시 듣기"
@@ -2384,15 +2633,29 @@ class PikraService : Service() {
     }
 
     /**
-     * 통화 오디오 모드가 완전히 풀렸을 때(mode=NORMAL)인지.
-     * 통화가 끝난 직후 HFP(SCO)→A2DP 전환이 끝나기 전에 AudioRecord를 다시 열면
-     * 안경 오디오 모드가 출렁이며 전환음이 반복될 수 있어, NORMAL일 때만 새로 연다.
+     * 지금 오디오 모드에서 마이크를 열어도 되는지.
+     *  · NORMAL: 허용.
+     *  · IN_CALL / RINGTONE: 통화 모드 — 절대 허용하지 않는다(하드 통화 신호라 isInCall에서 이미 막힌다).
+     *  · IN_COMMUNICATION: 통화가 막 끝나 HFP→A2DP 전환 중일 수 있어 잠깐 기다리되,
+     *    최대 [AUDIO_MODE_WAIT_MAX_MS]까지만 기다린다. 그 뒤에도 남아 있으면 실제 통화 신호
+     *    (Telecom·MODE_IN_CALL·다른 앱 마이크)가 없는 것이므로 듣기를 시작한다.
+     *    (예전에는 이 상태에서 영원히 '통화 오디오 정리 중…'에 멈출 수 있었다 — 2026-12-26)
      */
-    private fun audioModeNormal(): Boolean = try {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        am.mode == AudioManager.MODE_NORMAL
-    } catch (_: Exception) {
-        true
+    private fun audioModeAllowsMic(): Boolean {
+        val mode = try {
+            (getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode
+        } catch (_: Exception) {
+            return true
+        }
+        if (mode == AudioManager.MODE_NORMAL) {
+            audioModeWaitSince = 0L
+            return true
+        }
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) return false
+        // MODE_IN_COMMUNICATION 또는 그 밖의 모드 — 잠깐(최대 3초) 기다려 본다.
+        val now = System.currentTimeMillis()
+        if (audioModeWaitSince == 0L) audioModeWaitSince = now
+        return now - audioModeWaitSince >= AUDIO_MODE_WAIT_MAX_MS
     }
 
     /** 새 AudioRecord에 '폰 내장 고정' 설정을 적용한다(자동이면 아무것도 하지 않는다). 결과 문구를 돌려준다. */
@@ -2412,6 +2675,11 @@ class PikraService : Service() {
     /** 마이크(AudioRecord)를 실제로 시작한 직후: 실제 라우팅 장치·AudioManager 상태·최근 1분 시작 횟수를 진단에 남긴다. */
     private fun noteMicStarted(record: AudioRecord, engine: String, preferredNote: String) {
         val now = System.currentTimeMillis()
+        // 방금 연 우리 AudioRecord 세션을 기억해 둔다(닫히는 순간 바로 '다른 앱'으로 잘못 잡히지 않게).
+        try {
+            rememberOwnSession(record.audioSessionId)
+        } catch (_: Exception) {
+        }
         val routed = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) record.routedDevice else null
         } catch (_: Exception) {
@@ -2499,8 +2767,8 @@ class PikraService : Service() {
                 if (nowMs - lastCallCheckAt >= 1_000L) {
                     lastCallCheckAt = nowMs
                     if (isInCall()) {
-                        inCallSinceLaunch = true
-                        PikraState.setEngineStatus(STATUS_IN_CALL)
+                        PikraState.setEngineStatus(if (callConfirmed) STATUS_IN_CALL else STATUS_OPENING_CALL)
+                        PikraState.micInterlockText = if (callConfirmed) "통화 중 — 마이크 사용 안 함" else "통화 여는 중 — 마이크 잠금"
                         break
                     }
                 }
@@ -2790,10 +3058,9 @@ class PikraService : Service() {
             return
         }
         if (isInCall()) {
-            inCallSinceLaunch = true
-            PikraState.setEngineStatus(STATUS_IN_CALL)
-            PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
-            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            PikraState.setEngineStatus(if (callConfirmed) STATUS_IN_CALL else STATUS_OPENING_CALL)
+            PikraState.micInterlockText = if (callConfirmed) "통화 중 — 마이크 사용 안 함" else "통화 여는 중 — 마이크 잠금"
+            scheduleResume(1_000L)
             return
         }
         if (inCallSinceLaunch) {
@@ -2801,22 +3068,22 @@ class PikraService : Service() {
             pausedUntil = System.currentTimeMillis() + POST_CALL_COOLDOWN_MS
             postCallCooldownUntil = pausedUntil
             PikraState.setEngineStatus(STATUS_AFTER_CALL)
-            mainHandler.postDelayed({ if (running) resumeCapture() }, POST_CALL_COOLDOWN_MS + 200L)
+            scheduleResume(POST_CALL_COOLDOWN_MS + 200L)
             return
         }
         val now = System.currentTimeMillis()
         if (now < pausedUntil || PikraState.isPendingActive()) {
             val postCall = now < postCallCooldownUntil
             PikraState.setEngineStatus(if (postCall) STATUS_AFTER_CALL else STATUS_OPENING_CALL)
-            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — 8초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
-            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            PikraState.micInterlockText = if (postCall) "통화 종료 유예 — ${POST_CALL_COOLDOWN_MS / 1000}초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
+            scheduleResume(1_000L)
             return
         }
-        if (!audioModeNormal()) {
+        if (!audioModeAllowsMic()) {
             // 통화 오디오 모드(HFP/SCO)가 아직 NORMAL로 안 돌아왔다 — 전환 중에 마이크를 열지 않고 잠시 뒤 다시 본다.
             PikraState.setEngineStatus("통화 오디오 정리 중…")
             PikraState.micInterlockText = "통화 오디오 모드 정리 대기 — 잠시 뒤 다시 듣기"
-            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            scheduleResume(1_000L)
             return
         }
         val key = PikraState.getGeminiApiKey(this)
@@ -2830,7 +3097,7 @@ class PikraService : Service() {
         val record = createAudioRecord()
         if (record == null) {
             PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
-            mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
+            scheduleResume(2_000L)
             return
         }
         val preferredNote = applyPreferredMicIfConfigured(record)
@@ -2842,7 +3109,7 @@ class PikraService : Service() {
             } catch (_: Exception) {
             }
             PikraState.setEngineStatus("마이크 시작 실패 — 다시 시도 중")
-            mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
+            scheduleResume(2_000L)
             return
         }
         noteMicStarted(record, "Gemini Live 호출어", preferredNote)
@@ -3007,9 +3274,8 @@ class PikraService : Service() {
                 if (nowMs - lastCallCheckAt >= 1_000L) {
                     lastCallCheckAt = nowMs
                     if (isInCall()) {
-                        inCallSinceLaunch = true
-                        PikraState.setEngineStatus(STATUS_IN_CALL)
-                        PikraState.micInterlockText = "통화 중 — 마이크 사용 안 함"
+                        PikraState.setEngineStatus(if (callConfirmed) STATUS_IN_CALL else STATUS_OPENING_CALL)
+                        PikraState.micInterlockText = if (callConfirmed) "통화 중 — 마이크 사용 안 함" else "통화 여는 중 — 마이크 잠금"
                         break
                     }
                 }
@@ -3197,7 +3463,7 @@ class PikraService : Service() {
             }
             noteMicStopped(if (unexpected && running) "통화 감지·읽기 오류 — 자동 재시작 예정" else "정지")
             if (unexpected && running) {
-                mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+                scheduleResume(1_000L)
             }
         }
     }
@@ -3425,6 +3691,10 @@ class PikraService : Service() {
         pausedUntil = now + PAUSE_AFTER_LAUNCH_MS
         postCallCooldownUntil = 0L
         inCallSinceLaunch = false
+        otherMicSince = 0L
+        callQuietSince = 0L
+        audioModeWaitSince = 0L
+        noMicSince = 0L
 
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PICKLE_CALL_URI)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -3489,8 +3759,7 @@ class PikraService : Service() {
     override fun onDestroy() {
         running = false
         PikraState.isListening = false
-        callLatched = false
-        callNormalTicks = 0
+        resetCallLatch()
         try {
             unregisterReceiver(screenStateReceiver)
         } catch (_: Exception) {
@@ -3758,8 +4027,21 @@ class PikraService : Service() {
         const val BLOCK_IN_CALL = "in_call"
         const val BLOCK_OPENING = "opening"
 
-        /** IN_COMMUNICATION만 남아 통화 신호가 없는(실패한 통화) 상태를 풀어 주는 시간. */
-        const val STUCK_COMM_MODE_RELEASE_MS = 30_000L
+        /**
+         * 통화 신호(통화 모드·Telecom·다른 앱 마이크 캡처·클릭 유예)가 모두 사라진 채 이만큼 이어지면
+         * 통화 종료로 보고 래치를 푼다(예전 3틱 카운터를 시간 기준으로 바꿈 — 호출 빈도와 무관하게 3초).
+         */
+        const val CALL_END_CONFIRM_MS = 3_000L
+
+        /** 다른 앱 마이크 캡처가 이만큼 이어져야 '실제 통화'로 확정한다(잠깐 스치는 캡처 무시). */
+        const val OTHER_MIC_CONFIRM_MS = 1_500L
+
+        /** 통화가 아닌데 오디오 모드(IN_COMMUNICATION)만 남았을 때 마이크를 열지 않고 기다려 주는 최대 시간. */
+        const val AUDIO_MODE_WAIT_MAX_MS = 3_000L
+
+        /** 마이크 재개 워치독: 주기(1초)와 고착 판정(막는 사유 없이 5초 멈춤). */
+        const val RESUME_WATCHDOG_TICK_MS = 1_000L
+        const val RESUME_WATCHDOG_STUCK_MS = 5_000L
 
         /** 화면 꺼짐 호출어 소리 증폭 파이프(16kHz mono PCM16, 20ms=320샘플 프레임). */
         const val AMP_SAMPLE_RATE = 16000
@@ -3821,8 +4103,8 @@ class PikraService : Service() {
         /** 호출어 발동 뒤 재발동 방지(15초) — 연속 오발사 방지. */
         const val WAKE_COOLDOWN_MS = 15_000L
 
-        /** 통화가 끝난 뒤 다시 듣기 전 유예(8초) — 종료음·버튼 딸깍 소리로 재호출되지 않게. */
-        const val POST_CALL_COOLDOWN_MS = 8_000L
+        /** 통화가 끝난 뒤 다시 듣기 전 유예(3초) — 종료음·버튼 딸깍 소리로 재호출되지 않게. (2026-12-26: 8초→3초) */
+        const val POST_CALL_COOLDOWN_MS = 3_000L
 
         /** 호출 직후 피클 통화가 뜰 시간 동안 마이크를 비켜주는 시간. 통화 상태가 보이면 끝나는 즉시 다시 듣는다. */
         const val PAUSE_AFTER_LAUNCH_MS = 8_000L

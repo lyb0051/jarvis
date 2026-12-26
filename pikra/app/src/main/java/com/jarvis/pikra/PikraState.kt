@@ -143,6 +143,24 @@ object PikraState {
     @Volatile
     var micInterlockText: String = ""
 
+    // ---- 통화 판정·마이크 재개 진단 (2026-12-26) ----
+    // 고착 시 다음 진단 로그에서 1초 만에 원인을 알 수 있게 isInCallInner의 매 판정 근거를 한 줄로 남긴다.
+    /** 예: "mode=NORMAL · 통화모드=아니오 · IN_COMM=아니오 · Telecom=아니오 · 다른앱마이크=예(VOICE_COMMUNICATION 1개) · 클릭유예=아니오 · 래치=예 · 확정=예 · 종료후보=0.0/3.0초 · …" */
+    @Volatile
+    var callStateDiag: String = ""
+
+    /** 마지막으로 통화 래치가 풀린 순간의 요약(종료음 여부·당시 상태). 진단 [기록]에 한 줄로 보인다. */
+    @Volatile
+    var lastCallEndNote: String = ""
+
+    /** resumeCapture()가 건너뛰어진 까닭 한 줄(blockedBy=…). 같은 사유가 이어지면 5초에 한 번만 갱신한다. */
+    @Volatile
+    var lastResumeSkipNote: String = ""
+
+    /** 마이크 재개 워치독이 고착을 감지해 복구한 기록. */
+    @Volatile
+    var lastWatchdogNote: String = ""
+
     // ---- 호출어 마이크 실제 입력 장치·라우팅 진단 (2026-12-26) ----
     // "통화 끝난 뒤 위응 위응" 소리가 날 때 어느 마이크(폰 내장/안경 블루투스)로 들어갔는지 확인하기 위한 기록.
     /** 최근 AudioRecord가 실제로 들어간 입력 장치(record.routedDevice). 예: "내장 마이크 (bottom)" / "블루투스 통화 마이크(SCO) (W630_3224)" / "미확인". */
@@ -399,6 +417,11 @@ object PikraState {
     @Synchronized
     fun isPendingActive(now: Long = System.currentTimeMillis()): Boolean =
         pendingSince > 0L && now in pendingSince..pendingUntil && !pendingClicked
+
+    /** 자동 클릭 창(pending)이 몇 ms 남았는지 — 활성 상태가 아니면 0. 진단용. */
+    @Synchronized
+    fun pendingRemainingMs(now: Long = System.currentTimeMillis()): Long =
+        if (pendingSince > 0L && now in pendingSince..pendingUntil && !pendingClicked) pendingUntil - now else 0L
 
     @Synchronized
     fun isAllowedPackage(pkg: String?): Boolean {

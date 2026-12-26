@@ -33,10 +33,25 @@ object PikraAutoSync {
     /** 트리거가 연달아 와도 이 간격 안에는 다시 시도하지 않는다. */
     private const val MIN_INTERVAL_MS = 60_000L
 
+    /**
+     * 'Wi-Fi 라디오 꺼짐 — 켜지면 실행 대기' 로그 반복 최소 간격(2026-12-26).
+     * 예전에는 1분 주기 틱마다 같은 줄이 쪄져 [Wi-Fi 로그]가 45줄 도배되고 중요한 Wi-Fi 로그를 덮었다.
+     * 이제 '꺼짐 대기' 상태로 처음 바뀔 때만 로그로 남기고, 이어지는 반복은 30분에 한 번만 남긴다.
+     */
+    private const val WIFI_OFF_NOTE_REPEAT_MS = 30 * 60_000L
+
     private val running = AtomicBoolean(false)
 
     @Volatile
     private var lastAttemptAt = 0L
+
+    /** Wi-Fi 꺼짐으로 대기 중이라는 로그를 이미 남겼는지(상태 전환 1회 로그용). */
+    @Volatile
+    private var wifiOffNoteActive = false
+
+    /** 마지막으로 Wi-Fi 꺼짐 대기 로그를 남긴 시각. */
+    @Volatile
+    private var lastWifiOffNoteAt = 0L
 
     private fun stamp(ms: Long = System.currentTimeMillis()): String =
         SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date(ms))
@@ -88,9 +103,22 @@ object PikraAutoSync {
             // ---- 미루는 조건: pending만 남긴다(끝난 뒤 다른 트리거가 다시 부른다). ----
             if (!isWifiRadioEnabled(ctx)) {
                 PikraState.setAutoSyncPending(ctx, true)
-                note(ctx, "Wi-Fi 라디오 꺼짐 — 켜지면 실행 대기($trigger)")
+                // 상태가 처음 '꺼짐 대기'로 바뀔 때(또는 30분에 1회)만 로그로 남긴다 — 1분 도배 방지.
+                val first = !wifiOffNoteActive
+                val due = now - lastWifiOffNoteAt >= WIFI_OFF_NOTE_REPEAT_MS
+                if (first || due) {
+                    wifiOffNoteActive = true
+                    lastWifiOffNoteAt = now
+                    val suffix = if (!first) " (30분마다 1회 기록)" else ""
+                    note(ctx, "Wi-Fi 라디오 꺼짐 — 켜지면 실행 대기($trigger)$suffix")
+                } else {
+                    PikraState.lastAutoSyncNote = "${PikraDiag.formatTime(now)} · Wi-Fi 라디오 꺼짐 — 켜지면 실행 대기($trigger)"
+                }
                 return
             }
+            // Wi-Fi 라디오가 켜져 있다 — 다음에 꺼졌을 때 다시 상태 전환 로그를 남긴다.
+            wifiOffNoteActive = false
+            lastWifiOffNoteAt = 0L
             if (GlassesManager.connectionState != "connected") {
                 PikraState.setAutoSyncPending(ctx, true)
                 note(ctx, "안경 연결 대기($trigger)")

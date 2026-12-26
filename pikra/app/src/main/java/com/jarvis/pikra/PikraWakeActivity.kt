@@ -199,8 +199,12 @@ class PikraWakeActivity : Activity() {
         }
 
         // 풀스크린 알림을 눌러 늦게 열린 경우에도 자동 클릭 창(20초)이 살아 있게 다시 준비한다.
-        var launchAt = PikraState.lastLaunchAt(this)
-        if (!PikraState.isPendingActive()) {
+        // 2026-12-26: 이미 이 호출의 '통화 시작'을 눌렀다면(클릭 시각 >= 호출 시각) 다시 pending을 걸지 않는다.
+        // (예전에는 늦게 온 onNewIntent가 클릭 뒤 pending을 다시 걸어 20초 동안 '통화 여는 중'으로 마이크를 막았다.)
+        val existingLaunchAt = PikraState.lastLaunchAt(this)
+        val clickedForLaunch = existingLaunchAt > 0L && PikraState.lastClickAt(this) >= existingLaunchAt
+        var launchAt = existingLaunchAt
+        if (existingLaunchAt <= 0L || (!PikraState.isPendingActive() && !clickedForLaunch)) {
             PikraState.beginPending(this, targetPackage)
             launchAt = PikraState.lastLaunchAt(this)
         }

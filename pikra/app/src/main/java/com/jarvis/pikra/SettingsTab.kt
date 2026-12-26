@@ -8,6 +8,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 
 /** 설정 탭 — 권한·잠금 화면·배터리·호출음·증폭·문자·진단 로그·앱 정보를 토스식 섹션 목록으로. */
@@ -21,12 +22,16 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var glassesButtonRow: LinearLayout
     private lateinit var engineAutoRow: LinearLayout
     private lateinit var engineVoskRow: LinearLayout
+    private lateinit var micAutoRow: LinearLayout
+    private lateinit var micBuiltinRow: LinearLayout
     private lateinit var geminiKeyInput: EditText
     private lateinit var geminiKeyStatus: TextView
     private var geminiStatusMessage: String? = null
     private var geminiStatusOk: Boolean = false
     private var geminiTestInFlight: Boolean = false
     private lateinit var versionView: TextView
+    private lateinit var soundVolumeTitle: TextView
+    private lateinit var soundVolumeSeek: SeekBar
 
     override val view: View by lazy { build() }
 
@@ -122,6 +127,21 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         ) { selectEngine(PikraState.WAKE_ENGINE_VOSK) }
         engineCard.addView(engineVoskRow)
         content.addView(engineCard)
+
+        // ---- 호출어 마이크 (기본: 자동 / 필요할 때만 폰 내장 고정) ----
+        val micCard = ui.card(padV = 6)
+        micAutoRow = choiceRow(
+            "호출어 마이크: 자동 (기본)",
+            "안드로이드가 고르는 마이크로 들어요 · 폰이 떨어져 있어도 안경 마이크로 들을 수 있어요"
+        ) { selectMic(PikraState.WAKE_MIC_AUTO) }
+        micCard.addView(micAutoRow)
+        micCard.addView(ui.divider())
+        micBuiltinRow = choiceRow(
+            "호출어 마이크: 폰 내장 고정",
+            "항상 폰 내장 마이크로만 들어요 · 통화 뒤 안경 블루투스와 부딪혀 '위응' 소리가 날 때만 켜세요 (폰이 5m쯤 떨어져 있으면 잘 안 들려요)"
+        ) { selectMic(PikraState.WAKE_MIC_BUILTIN) }
+        micCard.addView(micBuiltinRow)
+        content.addView(micCard)
 
         val geminiCard = ui.card()
         geminiCard.addView(ui.body("Gemini API 키", 16f).apply {
@@ -223,6 +243,41 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             refresh()
         }
         soundCard.addView(amplifyRow)
+        soundCard.addView(ui.divider())
+        // ---- 피크라 소리 크기 (통역 출력·차임·호출 확인음에 같은 비율로 적용) ----
+        soundVolumeTitle = TextView(activity).apply {
+            text = "피크라 소리 크기 · ${PikraState.getPikraSoundVolumePercent(activity)}%"
+            textSize = 16f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(ui.textColor)
+        }
+        val soundVolumeHint = ui.body("통역 출력·종료 차임·호출 확인음에 모두 같은 비율로 적용해요 (100% = 원래 크기, 0% = 무음)", 13f).apply {
+            setTextColor(ui.sub)
+            setPadding(0, ui.dp(3), 0, ui.dp(4))
+        }
+        soundVolumeSeek = SeekBar(activity).apply {
+            max = 100
+            progress = PikraState.getPikraSoundVolumePercent(activity)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    PikraState.setPikraSoundVolumePercent(activity, progress)
+                    soundVolumeTitle.text = "피크라 소리 크기 · $progress%"
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        val soundVolumeBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(4), ui.dp(12), ui.dp(4), ui.dp(10))
+        }
+        soundVolumeBox.addView(soundVolumeTitle)
+        soundVolumeBox.addView(soundVolumeHint)
+        soundVolumeBox.addView(soundVolumeSeek)
+        soundCard.addView(soundVolumeBox)
         content.addView(soundCard)
 
         // ---- 진단 ----
@@ -318,6 +373,16 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             else "호출어 엔진: 자동 (Gemini Live → 오프라인)"
         )
         PikraService.reapplyPath(activity)
+        refresh()
+    }
+
+    private fun selectMic(mode: String) {
+        PikraState.setWakeMicMode(activity, mode)
+        activity.toast(
+            if (mode == PikraState.WAKE_MIC_BUILTIN) "호출어 마이크: 폰 내장 고정"
+            else "호출어 마이크: 자동 (기본)"
+        )
+        PikraService.reapplyMic(activity)
         refresh()
     }
 
@@ -426,6 +491,14 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         val engineMode = PikraState.getWakeEngineMode(activity)
         (engineAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_AUTO) }
         (engineVoskRow.tag as? TextView)?.let { applyChoiceBadge(it, engineMode == PikraState.WAKE_ENGINE_VOSK) }
+        val micMode = PikraState.getWakeMicMode(activity)
+        (micAutoRow.tag as? TextView)?.let { applyChoiceBadge(it, micMode == PikraState.WAKE_MIC_AUTO) }
+        (micBuiltinRow.tag as? TextView)?.let { applyChoiceBadge(it, micMode == PikraState.WAKE_MIC_BUILTIN) }
+        if (::soundVolumeSeek.isInitialized) {
+            val vol = PikraState.getPikraSoundVolumePercent(activity)
+            if (soundVolumeSeek.progress != vol) soundVolumeSeek.progress = vol
+            soundVolumeTitle.text = "피크라 소리 크기 · $vol%"
+        }
         if (::geminiKeyStatus.isInitialized) {
             val saved = PikraState.hasGeminiApiKey(activity)
             geminiKeyInput.hint =

@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -131,6 +132,7 @@ class PikraService : Service() {
 
     private var voskModel: Model? = null
     private var audioRecord: AudioRecord? = null
+    private val micStartTimestamps = ArrayDeque<Long>()
     private var captureThread: Thread? = null
     private var captureFlag: AtomicBoolean? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -238,9 +240,11 @@ class PikraService : Service() {
 
     /** v0.1.1: 직접 합성한 두 음 차임(C6→E6)을 담은 정적 AudioTrack. 재생 지연이 없다. */
     private var wakeTrack: AudioTrack? = null
+    private var wakeTrackVolume: Float = -1f
 
     /** 통화 종료 차임(E6→C6 하행)을 담은 정적 AudioTrack. */
     private var endTrack: AudioTrack? = null
+    private var endTrackVolume: Float = -1f
 
     /** AudioTrack을 못 쓸 때만 쓰는 예전 '띵' 소리(백업). */
     private var toneGenerator: ToneGenerator? = null
@@ -283,6 +287,10 @@ class PikraService : Service() {
     @Volatile
     private var inCallSinceLaunch = false
 
+    /** 실시간 통역(통역 탭)이 마이크를 쓰는 동안 호출어 듣기를 잠시 멈추는 표시. */
+    @Volatile
+    private var interpPaused = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -314,8 +322,37 @@ class PikraService : Service() {
                 return START_STICKY
             }
             ACTION_REAPPLY_PATH -> {
-                // 설정(상시 오프라인 대기·화면 꺼짐 호출어 증폭)을 바꾼 직후 듣기 경로를 바로 맞춘다.
-                if (running) mainHandler.post { if (running) applyScreenStatePath() }
+                // 설정(상시 오프라인 대기·화면 꺼짐 호출어 증폭·호출어 마이크)을 바꾼 직후 듣기 경로를 바로 맞춘다.
+                val restartMic = intent.getBooleanExtra(EXTRA_RESTART_MIC, false)
+                if (running) mainHandler.post {
+                    if (!running) return@post
+                    if (restartMic) {
+                        // 호출어 마이크 설정 변경 — 지금 잡고 있는 마이크를 내리고 새 설정으로 다시 연다.
+                        stopCapture()
+                        destroySpeechRecognizer()
+                        resumeCapture()
+                    } else {
+                        applyScreenStatePath()
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_INTERP_PAUSE -> {
+                // 실시간 통역 시작 — 같은 마이크를 쓰므로 통역이 도는 동안 호출어 듣기를 잠시 멈춘다.
+                interpPaused = true
+                if (running) mainHandler.post {
+                    if (!running) return@post
+                    stopCapture()
+                    destroySpeechRecognizer()
+                    mainHandler.removeCallbacks(resumeRunnable)
+                    PikraState.setEngineStatus("통역 중 — 호출어 듣기 잠시 멈춤")
+                    PikraState.micInterlockText = "통역 중 — 마이크를 통역이 쓰고 있어요"
+                }
+                return START_STICKY
+            }
+            ACTION_INTERP_RESUME -> {
+                interpPaused = false
+                if (running) mainHandler.post { if (running) resumeCapture() }
                 return START_STICKY
             }
             else -> {
@@ -366,6 +403,12 @@ class PikraService : Service() {
         useGoogleEngine = isSpeechRecognizerAvailable()
         screenOffVoskModelFailedAt = 0L
         registerNetworkCallback()
+        if (interpPaused) {
+            // 통역 중에 듣기 서비스가 시작됐다 — 통역이 끝날 때까지 호출어 듣기를 멈춘다.
+            PikraState.setEngineStatus("통역 중 — 호출어 듣기 잠시 멈춤")
+            PikraState.micInterlockText = "통역 중 — 마이크를 통역이 쓰고 있어요"
+            return
+        }
         if (shouldUseGeminiWake()) {
             // 자동 설정 + Gemini API 키 + 온라인: Gemini Transcribe Live 1로 호출어·명령을 듣는다.
             PikraState.wakeEngineLabel = "Gemini Live 1 (연결 중…)"
@@ -460,6 +503,14 @@ class PikraService : Service() {
 
     private fun resumeCapture() {
         if (!running) return
+        if (interpPaused) {
+            // 통역 중에는 같은 마이크를 통역이 쓴다 — 호출어 듣기는 잠시 멈춘다.
+            stopCapture()
+            destroySpeechRecognizer()
+            PikraState.setEngineStatus("통역 중 — 호출어 듣기 잠시 멈춤")
+            PikraState.micInterlockText = "통역 중 — 마이크를 통역이 쓰고 있어요"
+            return
+        }
         val block = micBlockReason()
         if (block != null) {
             if (block == BLOCK_IN_CALL) {
@@ -583,6 +634,7 @@ class PikraService : Service() {
      */
     private fun startScreenOffVoskPath() {
         if (!running) return
+        if (interpPaused) return
         if (shouldUseGeminiWake()) {
             // 그 사이 Gemini로 듣게 됐으면 Vosk 대신 Gemini 경로로
             startGeminiWakePath()
@@ -673,6 +725,7 @@ class PikraService : Service() {
     /** 화면 켜짐/꺼짐·잠금 상태가 바뀌었을 때(또는 설정 변경 직후) 듣기 경로를 바로 맞춘다. */
     private fun applyScreenStatePath() {
         if (!running) return
+        if (interpPaused) return
         val block = micBlockReason()
         if (block != null) {
             // 통화 중에는 화면이 켜져도 화면 꺼짐 캡처가 마이크를 잡고 있지 않게 내린다.
@@ -889,6 +942,7 @@ class PikraService : Service() {
         }
         val readEnd = pipe[0]
         val writeEnd = pipe[1]
+        val preferredNote = applyPreferredMicIfConfigured(record)
         try {
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -900,6 +954,7 @@ class PikraService : Service() {
             releaseQuietly(record)
             return null
         }
+        noteMicStarted(record, "증폭 파이프(SpeechRecognizer)", preferredNote)
         val out = ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)
         val src = AmplifiedSource(record, readEnd, out, AtomicBoolean(true))
         ampSessionAvgGain = 0.0
@@ -1054,6 +1109,7 @@ class PikraService : Service() {
 
     private fun startSpeechRecognition() {
         if (!running || !useGoogleEngine) return
+        if (interpPaused) return
         PikraState.applyPendingEngineStatus()
         if (!hasMicPermission()) {
             PikraState.setEngineStatus("마이크 권한 없음", force = true)
@@ -1624,16 +1680,29 @@ class PikraService : Service() {
         }
     }
 
+    /** 설정된 '피크라 소리 크기'(0~1)를 차임 PCM에 그대로 곱한다 — 시스템 최소 볼륨보다 더 작게도 가능. */
+    private fun scaledChime(base: ShortArray, volume: Float): ShortArray {
+        val v = volume.coerceIn(0f, 1f)
+        if (v >= 0.999f) return base
+        return ShortArray(base.size) { i ->
+            (base[i] * v).toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
     /** 미리 만든 차임 PCM을 넣은 MODE_STATIC AudioTrack을 만든다(재생 시 write·로딩 지연 없음). */
     private fun createWakeTrack(): AudioTrack? {
-        val pcm = CHIME_PCM ?: buildWakeChime().also { CHIME_PCM = it }
-        return createChimeTrack(pcm)
+        val base = CHIME_PCM ?: buildWakeChime().also { CHIME_PCM = it }
+        val vol = PikraState.getPikraSoundVolume(this)
+        wakeTrackVolume = vol
+        return createChimeTrack(scaledChime(base, vol))
     }
 
     /** 통화 종료 차임(E6→C6) PCM을 넣은 MODE_STATIC AudioTrack. */
     private fun createEndTrack(): AudioTrack? {
-        val pcm = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
-        return createChimeTrack(pcm)
+        val base = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
+        val vol = PikraState.getPikraSoundVolume(this)
+        endTrackVolume = vol
+        return createChimeTrack(scaledChime(base, vol))
     }
 
     private fun createChimeTrack(pcm: ShortArray): AudioTrack? {
@@ -1668,6 +1737,15 @@ class PikraService : Service() {
         if (!PikraState.isWakeToneEnabled(this)) return
         // 1순위: 합성 차임(C6→E6). 미리 만들어 둔 트랙이라 호출 즉시 소리가 난다.
         try {
+            val vol = PikraState.getPikraSoundVolume(this)
+            if (wakeTrack != null && wakeTrackVolume != vol) {
+                // '피크라 소리 크기'가 바뀌었으면 새 게인으로 다시 만든다.
+                try {
+                    wakeTrack?.release()
+                } catch (_: Exception) {
+                }
+                wakeTrack = null
+            }
             val track = wakeTrack ?: createWakeTrack()?.also { wakeTrack = it }
             if (track != null) {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
@@ -1706,6 +1784,14 @@ class PikraService : Service() {
         lastEndToneAt = now
         // 1순위: 하행 차임(E6→C6). 미리 만들어 둔 트랙이라 즉시 소리가 난다.
         try {
+            val vol = PikraState.getPikraSoundVolume(this)
+            if (endTrack != null && endTrackVolume != vol) {
+                try {
+                    endTrack?.release()
+                } catch (_: Exception) {
+                }
+                endTrack = null
+            }
             val track = endTrack ?: createEndTrack()?.also { endTrack = it }
             if (track != null) {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
@@ -1879,6 +1965,7 @@ class PikraService : Service() {
      */
     private fun startCapture(screenOffVosk: Boolean = false) {
         if (!running) return
+        if (interpPaused) return
         if (shouldUseGeminiWake()) {
             // 그 사이 Gemini로 듣게 됐으면 Vosk 캡처 대신 Gemini 경로로
             mainHandler.post { if (running) resumeCapture() }
@@ -1916,6 +2003,13 @@ class PikraService : Service() {
             val postCall = now < postCallCooldownUntil
             PikraState.setEngineStatus(if (postCall) STATUS_AFTER_CALL else STATUS_OPENING_CALL)
             PikraState.micInterlockText = if (postCall) "통화 종료 유예 — 8초 뒤 다시 듣기" else "통화 여는 중 — 마이크 잠금"
+            mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 1_000L)
+            return
+        }
+        if (!audioModeNormal()) {
+            // 통화 오디오 모드(HFP/SCO)가 아직 NORMAL로 안 돌아왔다 — 전환 중에 마이크를 열지 않고 잠시 뒤 다시 본다.
+            PikraState.setEngineStatus("통화 오디오 정리 중…")
+            PikraState.micInterlockText = "통화 오디오 모드 정리 대기 — 잠시 뒤 다시 듣기"
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 1_000L)
             return
         }
@@ -1966,6 +2060,7 @@ class PikraService : Service() {
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 2_000L)
             return
         }
+        val preferredNote = applyPreferredMicIfConfigured(record)
         try {
             record.startRecording()
         } catch (e: Exception) {
@@ -1981,6 +2076,7 @@ class PikraService : Service() {
             mainHandler.postDelayed({ if (running) startCapture(screenOffVosk) }, 2_000L)
             return
         }
+        noteMicStarted(record, if (screenOffVosk) "Vosk 오프라인 호출어" else "Vosk 기본 캡처", preferredNote)
         val flag = AtomicBoolean(true)
         audioRecord = record
         captureFlag = flag
@@ -2015,6 +2111,116 @@ class PikraService : Service() {
         MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
         MediaRecorder.AudioSource.DEFAULT -> "DEFAULT"
         else -> "source=$source"
+    }
+
+    // ------------------------------------------------------------------
+    // 호출어 마이크 선택·라우팅 진단 (2026-12-26)
+    //   · 기본은 '자동' — setPreferredDevice를 부르지 않고 안드로이드가 고르게 둔다.
+    //     (폰이 5m 떨어져 있어도 안경 마이크로 호출어를 들을 수 있어야 함 — 영빈님 지시)
+    //   · 설정에서 '폰 내장 고정'을 고른 경우에만 TYPE_BUILTIN_MIC(가능하면 address=bottom)을
+    //     선호 장치로 지정한다(통화 뒤 안경 블루투스와 부딪히는 '위응 위응' 소리 대응).
+    //   · 실제로 어느 장치로 들어갔는지(record.routedDevice)와 AudioManager 상태를 진단에 남긴다.
+    // ------------------------------------------------------------------
+
+    /** 폰 내장 마이크 장치 — address가 'bottom'인 것을 우선하고, 없으면 첫 TYPE_BUILTIN_MIC. */
+    private fun findBuiltinMicDevice(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val builtins = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            builtins.firstOrNull {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && it.address.equals("bottom", ignoreCase = true)
+            } ?: builtins.firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** AudioDeviceInfo를 진단용 한 줄로 — 종류(productName, address). */
+    private fun inputDeviceLabel(device: AudioDeviceInfo?): String {
+        if (device == null) return "미확인"
+        val type = PikraState.audioDeviceTypeLabel(device.type)
+        val name = try {
+            device.productName?.toString()?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        val addr = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address.orEmpty().trim() else ""
+        } catch (_: Exception) {
+            ""
+        }
+        val extras = listOf(name, addr)
+            .filter { it.isNotBlank() && !it.equals(type, ignoreCase = true) }
+            .distinct()
+            .joinToString(", ")
+        return if (extras.isEmpty()) type else "$type ($extras)"
+    }
+
+    private fun audioManagerModeLabel(mode: Int): String = when (mode) {
+        AudioManager.MODE_NORMAL -> "NORMAL"
+        AudioManager.MODE_RINGTONE -> "RINGTONE"
+        AudioManager.MODE_IN_CALL -> "IN_CALL"
+        AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+        else -> "mode=$mode"
+    }
+
+    /**
+     * 통화 오디오 모드가 완전히 풀렸을 때(mode=NORMAL)인지.
+     * 통화가 끝난 직후 HFP(SCO)→A2DP 전환이 끝나기 전에 AudioRecord를 다시 열면
+     * 안경 오디오 모드가 출렁이며 전환음이 반복될 수 있어, NORMAL일 때만 새로 연다.
+     */
+    private fun audioModeNormal(): Boolean = try {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.mode == AudioManager.MODE_NORMAL
+    } catch (_: Exception) {
+        true
+    }
+
+    /** 새 AudioRecord에 '폰 내장 고정' 설정을 적용한다(자동이면 아무것도 하지 않는다). 결과 문구를 돌려준다. */
+    private fun applyPreferredMicIfConfigured(record: AudioRecord): String {
+        if (!PikraState.isBuiltinMicForced(this)) return "자동 (설정 안 함)"
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return "미지원(API<23)"
+        val mic = findBuiltinMicDevice() ?: return "내장 마이크 없음 — 자동으로 둠"
+        return try {
+            val ok = record.setPreferredDevice(mic)
+            val label = inputDeviceLabel(mic)
+            if (ok) "성공($label)" else "거부됨($label) — 자동으로 둠"
+        } catch (e: Exception) {
+            "오류(${e.javaClass.simpleName})"
+        }
+    }
+
+    /** 마이크(AudioRecord)를 실제로 시작한 직후: 실제 라우팅 장치·AudioManager 상태·최근 1분 시작 횟수를 진단에 남긴다. */
+    private fun noteMicStarted(record: AudioRecord, engine: String, preferredNote: String) {
+        val now = System.currentTimeMillis()
+        val routed = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) record.routedDevice else null
+        } catch (_: Exception) {
+            null
+        }
+        val routedText = inputDeviceLabel(routed)
+        PikraState.micRoutedDeviceText = routedText
+        PikraState.micPreferredNote = preferredNote
+        PikraState.lastMicStartAt = now
+        PikraState.lastMicEngineLabel = engine
+        micStartTimestamps.addLast(now)
+        while (micStartTimestamps.isNotEmpty() && now - micStartTimestamps.first() > 60_000L) {
+            micStartTimestamps.removeFirst()
+        }
+        PikraState.micStartsLastMinute = micStartTimestamps.size
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val modeText = if (am != null) audioManagerModeLabel(am.mode) else "?"
+        val scoText = if (am != null && am.isBluetoothScoOn) "켜짐" else "꺼짐"
+        PikraState.lastMicNote = SimpleDateFormat("M월 d일 HH:mm:ss", Locale.KOREA).format(Date(now)) +
+            " · 마이크 시작($engine) → 입력 장치: $routedText · 선호=$preferredNote · 모드=$modeText · SCO=$scoText" +
+            " · 최근 1분 시작 ${micStartTimestamps.size}회"
+    }
+
+    private fun noteMicStopped(reason: String) {
+        PikraState.lastMicStopAt = System.currentTimeMillis()
+        PikraState.lastMicStopReason = reason
     }
 
     private fun createAudioRecord(): AudioRecord? {
@@ -2243,6 +2449,7 @@ class PikraService : Service() {
                 screenOffVoskRunning = false
                 PikraState.screenOffVoskActive = false
             }
+            noteMicStopped(if (unexpected && running) "통화 감지·읽기 오류 — 자동 재시작 예정" else "정지")
             if (unexpected && running) {
                 mainHandler.postDelayed({
                     if (running) {
@@ -2290,6 +2497,7 @@ class PikraService : Service() {
     }
 
     private fun stopCapture() {
+        val hadMic = audioRecord != null || ampSource != null
         mainHandler.removeCallbacks(resumeRunnable)
         stopAmplifiedSource()
         stopGeminiClient()
@@ -2332,6 +2540,7 @@ class PikraService : Service() {
         PikraState.screenOffVoskActive = false
         PikraState.geminiConnected = false
         PikraState.lastRms = 0.0
+        if (hadMic) noteMicStopped("정지 요청")
     }
 
     private fun heardText(jsonStr: String?, isFinal: Boolean): String {
@@ -2357,6 +2566,7 @@ class PikraService : Service() {
     /** Gemini Live 호출어 경로를 시작한다(이미 돌고 있으면 아무 것도 하지 않는다). */
     private fun startGeminiWakePath() {
         if (!running) return
+        if (interpPaused) return
         if (geminiRunning && geminiClient != null && captureFlag?.get() == true) return
         if (!hasMicPermission()) {
             PikraState.setEngineStatus("마이크 권한 없음", force = true)
@@ -2385,6 +2595,13 @@ class PikraService : Service() {
             mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
             return
         }
+        if (!audioModeNormal()) {
+            // 통화 오디오 모드(HFP/SCO)가 아직 NORMAL로 안 돌아왔다 — 전환 중에 마이크를 열지 않고 잠시 뒤 다시 본다.
+            PikraState.setEngineStatus("통화 오디오 정리 중…")
+            PikraState.micInterlockText = "통화 오디오 모드 정리 대기 — 잠시 뒤 다시 듣기"
+            mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
+            return
+        }
         val key = PikraState.getGeminiApiKey(this)
         if (key.isEmpty()) {
             geminiFallbackReason = "API 키 없음"
@@ -2399,6 +2616,7 @@ class PikraService : Service() {
             mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
             return
         }
+        val preferredNote = applyPreferredMicIfConfigured(record)
         try {
             record.startRecording()
         } catch (e: Exception) {
@@ -2410,6 +2628,7 @@ class PikraService : Service() {
             mainHandler.postDelayed({ if (running) resumeCapture() }, 2_000L)
             return
         }
+        noteMicStarted(record, "Gemini Live 호출어", preferredNote)
         geminiFallbackReason = ""
         geminiReady = false
         geminiInterimWakeKey = null
@@ -2759,6 +2978,7 @@ class PikraService : Service() {
                 audioRecord = null
                 captureFlag = null
             }
+            noteMicStopped(if (unexpected && running) "통화 감지·읽기 오류 — 자동 재시작 예정" else "정지")
             if (unexpected && running) {
                 mainHandler.postDelayed({ if (running) resumeCapture() }, 1_000L)
             }
@@ -3107,6 +3327,9 @@ class PikraService : Service() {
         const val ACTION_TEST_LAUNCH = "com.jarvis.pikra.action.TEST_LAUNCH"
         const val ACTION_REAPPLY_PATH = "com.jarvis.pikra.action.REAPPLY_PATH"
         const val NOTIFICATION_ID = 3001
+        const val EXTRA_RESTART_MIC = "restart_mic"
+        const val ACTION_INTERP_PAUSE = "com.jarvis.pikra.action.INTERP_PAUSE"
+        const val ACTION_INTERP_RESUME = "com.jarvis.pikra.action.INTERP_RESUME"
 
         const val PICKLE_CALL_URI = "pickle://call"
 
@@ -3427,6 +3650,37 @@ class PikraService : Service() {
             try {
                 context.startService(
                     Intent(context, PikraService::class.java).apply { action = ACTION_REAPPLY_PATH }
+                )
+            } catch (_: Exception) {
+            }
+        }
+        /** 호출어 마이크 설정(자동 ↔ 폰 내장 고정)을 바꾼 직후 지금 마이크를 내리고 새 설정으로 다시 연다. */
+        fun reapplyMic(context: Context) {
+            try {
+                context.startService(
+                    Intent(context, PikraService::class.java).apply {
+                        action = ACTION_REAPPLY_PATH
+                        putExtra(EXTRA_RESTART_MIC, true)
+                    }
+                )
+            } catch (_: Exception) {
+            }
+        }
+        /** 실시간 통역 시작 — 호출어 듣기를 잠시 멈춘다(통역이 끝나면 interpResume). */
+        fun interpPause(context: Context) {
+            try {
+                context.startService(
+                    Intent(context, PikraService::class.java).apply { action = ACTION_INTERP_PAUSE }
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        /** 실시간 통역 종료 — 멈췄던 호출어 듣기를 다시 켠다. */
+        fun interpResume(context: Context) {
+            try {
+                context.startService(
+                    Intent(context, PikraService::class.java).apply { action = ACTION_INTERP_RESUME }
                 )
             } catch (_: Exception) {
             }

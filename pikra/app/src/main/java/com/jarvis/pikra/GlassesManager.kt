@@ -139,6 +139,13 @@ object GlassesManager {
     @Volatile var wifiPass: String = ""
     @Volatile var wifiIp: String = ""
 
+    /** 안경이 0x73 0x08 알림으로 알려 준 Wi-Fi IP 전용 콜백(이미 늦게 온 뒤에도 wifiIp에 남는다). */
+    @Volatile var onWifiIp: ((ip: String) -> Unit)? = null
+    @Volatile var lastWifiIpNotifyAt: Long = 0L
+    /** 0x73 0x09 P2P/Wi-Fi 오류 코드 (255=0xFF는 흔한 잡음 — 중단하지 않음). */
+    @Volatile var lastWifiErrorCode: Int = -1
+    @Volatile var lastWifiErrorAt: Long = 0L
+
     /**
      * 안경 뒤쪽 터치 키(0x59 GPT_UPLOAD 프레임) 콜백 — PikraService가 등록해 피클 통화를 연다.
      * 안경이 버튼을 누르면 0x59 스트림(40바이트 패킷)을 연달아 보내므로 첫 패킷에서만 부른다.
@@ -1057,6 +1064,43 @@ object GlassesManager {
                     lastRecordingStopAt = System.currentTimeMillis()
                     appendLog("${nowTime()} 안경 내장 음성 녹음 종료(0x73 0A 01)")
                 }
+                // 안경이 알려 주는 Wi-Fi Direct(P2P) IP — 프레임 바이트 7..10 = payload[1..4]
+                payload.size >= 5 && (payload[0].toInt() and 0xFF) == 0x08 -> {
+                    val ip = (1..4).joinToString(".") { (payload[it].toInt() and 0xFF).toString() }
+                    if (ip != "0.0.0.0") {
+                        wifiIp = ip
+                        lastWifiIpNotifyAt = System.currentTimeMillis()
+                        appendLog("${nowTime()} Wi-Fi IP 알림(0x73 08): $ip · ${hex.take(100)}")
+                        onWifiIp?.invoke(ip)
+                        if (wifiSsid.isNotBlank()) onWifiInfo?.invoke(wifiSsid, wifiPass, ip)
+                    } else {
+                        appendLog("${nowTime()} 수신 0x73 08(IP 0.0.0.0): ${hex.take(120)}")
+                    }
+                }
+                // P2P/Wi-Fi 오류 알림 — 255(0xFF)는 공식 앱도 자주 보는 잡음(중단 안 함)
+                payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x09 -> {
+                    val code = payload[1].toInt() and 0xFF
+                    lastWifiErrorCode = code
+                    lastWifiErrorAt = System.currentTimeMillis()
+                    appendLog(
+                        "${nowTime()} P2P/Wi-Fi 오류 알림(0x73 09): $code" +
+                            (if (code == 0xFF) " (255는 흔한 잡음 — 중단하지 않음)" else "") +
+                            " · ${hex.take(120)}"
+                    )
+                }
+                // 볼륨·모드 알림(공식 앱 레이아웃: 음악 [2..4], 통화 [6..8], 시스템 [10..12], 모드 [13])
+                payload.size >= 14 && (payload[0].toInt() and 0xFF) == 0x12 -> {
+                    val musicCur = payload[4].toInt() and 0xFF
+                    val musicMax = payload[3].toInt() and 0xFF
+                    val callCur = payload[8].toInt() and 0xFF
+                    val callMax = payload[7].toInt() and 0xFF
+                    val sysCur = payload[12].toInt() and 0xFF
+                    val sysMax = payload[11].toInt() and 0xFF
+                    val mode = payload[13].toInt() and 0xFF
+                    appendLog(
+                        "${nowTime()} 수신 0x73 0x12: [음악=$musicCur/$musicMax 통화=$callCur/$callMax 시스템=$sysCur/$sysMax 모드=${"%02X".format(mode)}] ${hex.take(120)}"
+                    )
+                }
                 else -> appendLog("${nowTime()} 수신 0x73:$tag ${hex.take(120)}")
             }
             return
@@ -1210,10 +1254,23 @@ object GlassesManager {
         else -> (hcWriteCharUuid ?: writeCharUuid) != null
     }
 
+    /**
+     * HeyCyan P2P 재설정(0x41 02 01 0F).
+     * P2P 피어를 못 찾았을 때 한 번만 보내고, 전송 중(다운로드)에는 부르지 않는다.
+     */
+    fun sendP2pReset(context: Context): Boolean {
+        init(context)
+        if (!connected) return false
+        val w = hcWriteCharUuid ?: writeCharUuid ?: return false
+        sendFrameToChar(w, buildHeyCyanFrame(0x41, byteArrayOf(0x02, 0x01, 0x0F)), "P2P 재설정(HeyCyan)")
+        return true
+    }
+
     fun clearWifiInfo() {
         wifiSsid = ""
         wifiPass = ""
         wifiIp = ""
+        lastWifiErrorCode = -1
     }
 
     /** 안경 파일 삭제(0x44 + [0x30, 0x00], 연구 노트 기준 — EyeVue 문서값, HeyCyan은 시험용·미검증). 반드시 사용자 확인 뒤에만 보낸다. */

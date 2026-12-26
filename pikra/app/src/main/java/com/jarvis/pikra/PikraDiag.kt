@@ -47,6 +47,9 @@ object PikraDiag {
             "호출어·명령 매칭: $matched",
             "인식 엔진: $engine",
             "마이크 소스: $source",
+            "마이크 입력 장치: ${micInputLine(context)}",
+            "마이크 시작/정지: ${micTimingLine()}",
+            audioStateLine(context),
             "호출어 엔진: ${wakeEngineDiagLine(context)}",
             "Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}",
             "마지막 Gemini 상태: ${PikraState.geminiLastStatus.ifBlank { "(아직 없음)" }}",
@@ -56,6 +59,49 @@ object PikraDiag {
             voskHeardLine(now),
             "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}"
         )
+    }
+
+    /** 실제로 신호가 들어간 입력 장치(record.routedDevice) + 설정·선호 장치 결과 한 줄. */
+    private fun micInputLine(context: Context): String {
+        val routed = PikraState.micRoutedDeviceText.ifBlank { "(아직 시작 전)" }
+        val pref = PikraState.micPreferredNote.ifBlank { "자동 (설정 안 함)" }
+        val modeSetting = if (PikraState.isBuiltinMicForced(context)) "폰 내장 고정" else "자동 (기본)"
+        return "$routed · 설정=$modeSetting · 선호=$pref"
+    }
+
+    /** 마지막 마이크 시작·정지 시각과 최근 1분 시작 횟수(1초 재시작 루프 감지용). */
+    private fun micTimingLine(): String {
+        val start = PikraState.lastMicStartAt
+        val stop = PikraState.lastMicStopAt
+        val startText = if (start > 0L) formatTime(start) else "없음"
+        val stopText = if (stop > 0L) {
+            formatTime(stop) + (if (PikraState.lastMicStopReason.isNotBlank()) " (${PikraState.lastMicStopReason})" else "")
+        } else "없음"
+        return "마지막 시작 $startText · 마지막 정지 $stopText · 최근 1분 시작 ${PikraState.micStartsLastMinute}회"
+    }
+
+    /** 지금 AudioManager 상태 — 통화 오디오 모드·SCO·통화 장치. */
+    @Suppress("DEPRECATION")
+    private fun audioStateLine(context: Context): String {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val mode = when (am.mode) {
+                AudioManager.MODE_NORMAL -> "NORMAL"
+                AudioManager.MODE_RINGTONE -> "RINGTONE"
+                AudioManager.MODE_IN_CALL -> "IN_CALL"
+                AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+                else -> "mode=${am.mode}"
+            }
+            val sco = if (am.isBluetoothScoOn) "켜짐" else "꺼짐"
+            val comm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val d = am.communicationDevice
+                if (d == null) "없음"
+                else PikraState.audioDeviceTypeLabel(d.type) + "(" + (d.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
+            } else "-"
+            "오디오 모드: $mode · SCO=$sco · 통화 장치=$comm"
+        } catch (_: Exception) {
+            "오디오 모드: 확인 못 함"
+        }
     }
 
     /** 지금 호출어를 듣는 엔진 한 줄. 예: "Gemini Live 1 (연결됨)" / "Vosk 폴백 (API 키 없음)". */
@@ -126,6 +172,8 @@ object PikraDiag {
         if (wakeStatus.isNotBlank()) lines.add("최근 화면 켜짐 호출: $wakeStatus")
         val release = PikraState.lastCallReleaseNote
         if (release.isNotBlank()) lines.add("통화 전 마이크 반납: $release")
+        val micNote = PikraState.lastMicNote
+        if (micNote.isNotBlank()) lines.add("최근 마이크: $micNote")
         val buttonAt = GlassesManager.lastButtonAt
         if (buttonAt > 0L) {
             val action = PikraState.lastGlassesButtonNote.ifBlank { "피클 통화 열기" }
@@ -196,6 +244,8 @@ object PikraDiag {
         sb.appendLine("시스템·알림 효과음 억제: ${if (PikraState.isMuteRecognizerBeepEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine(muteStreamsLine(context))
         sb.appendLine("호출어 인식 엔진 설정: ${if (PikraState.getWakeEngineMode(context) == PikraState.WAKE_ENGINE_VOSK) "오프라인(Vosk)만" else "자동 (Gemini Live → 오프라인)"}")
+        sb.appendLine("호출어 마이크 설정: ${if (PikraState.isBuiltinMicForced(context)) "폰 내장 고정" else "자동 (기본)"}")
+        sb.appendLine("통역: ${PikraInterpreter.diagLine(context)}")
         sb.appendLine("Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}")
         sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("안경 버튼(0x59) 통화 열기: ${if (PikraState.isGlassesButtonCallEnabled(context)) "켜짐" else "꺼짐"}")

@@ -2,6 +2,7 @@ package com.jarvis.pikra
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioDeviceInfo
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -141,6 +142,32 @@ object PikraState {
     /** 마이크 인터락 상태 한 줄(진단·홈 화면 표시). 예: "통화 중 — 마이크 사용 안 함" / "마이크 사용 가능". */
     @Volatile
     var micInterlockText: String = ""
+
+    // ---- 호출어 마이크 실제 입력 장치·라우팅 진단 (2026-12-26) ----
+    // "통화 끝난 뒤 위응 위응" 소리가 날 때 어느 마이크(폰 내장/안경 블루투스)로 들어갔는지 확인하기 위한 기록.
+    /** 최근 AudioRecord가 실제로 들어간 입력 장치(record.routedDevice). 예: "내장 마이크 (bottom)" / "블루투스 통화 마이크(SCO) (W630_3224)" / "미확인". */
+    @Volatile
+    var micRoutedDeviceText: String = ""
+
+    /** '호출어 마이크=폰 내장 고정'일 때 setPreferredDevice 결과. 예: "성공(내장 마이크 bottom)" / "자동 (설정 안 함)". */
+    @Volatile
+    var micPreferredNote: String = ""
+
+    /** 마지막 마이크 시작·정지 시각과 사유(진단 로그용). */
+    @Volatile
+    var lastMicStartAt: Long = 0L
+    @Volatile
+    var lastMicStopAt: Long = 0L
+    @Volatile
+    var lastMicStopReason: String = ""
+    @Volatile
+    var lastMicEngineLabel: String = ""
+    @Volatile
+    var lastMicNote: String = ""
+
+    /** 최근 1분 안에 AudioRecord를 시작한 횟수(1초 재시작 루프 감지용). */
+    @Volatile
+    var micStartsLastMinute: Int = 0
 
     /**
      * 화면 꺼짐 호출어 소리 증폭(Android 13+ EXTRA_AUDIO_SOURCE 파이프) 진단 상태.
@@ -519,6 +546,78 @@ object PikraState {
         val normalized = if (mode == WAKE_ENGINE_VOSK) WAKE_ENGINE_VOSK else WAKE_ENGINE_AUTO
         prefs(context).edit().putString(KEY_WAKE_ENGINE, normalized).apply()
     }
+
+    // ---- 호출어 마이크 선택 (기본: 자동 = 안드로이드가 고름 / 'builtin' = 폰 내장 마이크 고정) ----
+    // 2026-12-26 영빈님: "피크라 호출을 폰 마이크로 한다고? 그건 안돼지 폰이 5미터 떨어져있을수도있는데"
+    // → 기본은 자동(강제 안 함). 통화 종료 뒤 '위응 위응' 소리가 안경 블루투스 오디오와 부딪힐 때만
+    //   사용자가 설정에서 '폰 내장 고정'을 골라 AudioRecord.setPreferredDevice(TYPE_BUILTIN_MIC)를 켠다.
+    const val WAKE_MIC_AUTO = "auto"
+    const val WAKE_MIC_BUILTIN = "builtin"
+    private const val KEY_WAKE_MIC_MODE = "wake_mic_mode_v1"
+
+    fun getWakeMicMode(context: Context): String {
+        val value = prefs(context).getString(KEY_WAKE_MIC_MODE, WAKE_MIC_AUTO) ?: WAKE_MIC_AUTO
+        return if (value == WAKE_MIC_BUILTIN) WAKE_MIC_BUILTIN else WAKE_MIC_AUTO
+    }
+
+    fun setWakeMicMode(context: Context, mode: String) {
+        val normalized = if (mode == WAKE_MIC_BUILTIN) WAKE_MIC_BUILTIN else WAKE_MIC_AUTO
+        prefs(context).edit().putString(KEY_WAKE_MIC_MODE, normalized).apply()
+    }
+
+    fun isBuiltinMicForced(context: Context): Boolean = getWakeMicMode(context) == WAKE_MIC_BUILTIN
+
+    /** AudioDeviceInfo.type → 진단용 짧은 이름. */
+    fun audioDeviceTypeLabel(type: Int): String = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "내장 마이크"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "블루투스 통화 마이크(SCO)"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "블루투스(A2DP)"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "유선 헤드셋"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "유선 이어폰"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB 입력"
+        AudioDeviceInfo.TYPE_TELEPHONY -> "통화(Telephony)"
+        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL -> "라인 입력"
+        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC -> "HDMI"
+        AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "원격 서브믹스"
+        AudioDeviceInfo.TYPE_FM_TUNER -> "FM"
+        AudioDeviceInfo.TYPE_TV_TUNER -> "TV"
+        AudioDeviceInfo.TYPE_IP -> "IP 오디오"
+        AudioDeviceInfo.TYPE_BUS -> "버스"
+        else -> "type=$type"
+    }
+
+    // ---- 실시간 통역(통역 탭) 언어 설정 — 듣는 언어(기본 자동 감지) / 번역할 언어(기본 한국어) ----
+    private const val KEY_INTERP_SOURCE = "interp_source_lang_v1"
+    private const val KEY_INTERP_TARGET = "interp_target_lang_v1"
+
+    fun getInterpSourceCode(context: Context): String =
+        prefs(context).getString(KEY_INTERP_SOURCE, PikraInterpreter.SOURCE_AUTO) ?: PikraInterpreter.SOURCE_AUTO
+
+    fun setInterpSourceCode(context: Context, code: String) {
+        prefs(context).edit().putString(KEY_INTERP_SOURCE, code).apply()
+    }
+
+    fun getInterpTargetCode(context: Context): String =
+        prefs(context).getString(KEY_INTERP_TARGET, PikraInterpreter.TARGET_DEFAULT) ?: PikraInterpreter.TARGET_DEFAULT
+
+    fun setInterpTargetCode(context: Context, code: String) {
+        prefs(context).edit().putString(KEY_INTERP_TARGET, code).apply()
+    }
+
+    // ---- 피크라 소리 크기 (0~100%, 기본 100%) ----
+    // 피크라가 직접 내는 모든 소리(통역 출력·종료 차임·호출 확인음)에 같은 소프트웨어 게인으로 적용한다.
+    // (시스템 최소 볼륨 단계보다 더 작게 만들 수 있다 — 통화 오디오·시스템 블루투스 설정은 건드리지 않는다.)
+    private const val KEY_PIKRA_SOUND_VOLUME = "pikra_sound_volume_percent"
+
+    fun getPikraSoundVolumePercent(context: Context): Int =
+        prefs(context).getInt(KEY_PIKRA_SOUND_VOLUME, 100).coerceIn(0, 100)
+
+    fun setPikraSoundVolumePercent(context: Context, percent: Int) {
+        prefs(context).edit().putInt(KEY_PIKRA_SOUND_VOLUME, percent.coerceIn(0, 100)).apply()
+    }
+
+    /** 0.0~1.0 게인(기본 1.0). */
+    fun getPikraSoundVolume(context: Context): Float = getPikraSoundVolumePercent(context) / 100f
 
     // ---- Gemini API 키 (폰 로컬 비공개 SharedPreferences에만 저장 — 절대 로그·진단에 출력하지 않는다) ----
     private const val SECRET_PREFS = "pikra_secret"

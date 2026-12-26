@@ -172,6 +172,7 @@ class MainActivity : Activity() {
 
         tabs.add(HomeTab(this))
         tabs.add(GlassesTab(this))
+        tabs.add(InterpTab(this))
         tabs.add(DiaryTab(this))
         tabs.add(SettingsTab(this))
         for (t in tabs) {
@@ -194,8 +195,9 @@ class MainActivity : Activity() {
         val specs = listOf(
             Triple("홈", R.drawable.ic_tab_home, 0),
             Triple("안경", R.drawable.ic_tab_glasses, 1),
-            Triple("일기", R.drawable.ic_tab_diary, 2),
-            Triple("설정", R.drawable.ic_tab_settings, 3)
+            Triple("통역", R.drawable.ic_tab_interp, 2),
+            Triple("일기", R.drawable.ic_tab_diary, 3),
+            Triple("설정", R.drawable.ic_tab_settings, 4)
         )
         for ((label, iconRes, index) in specs) {
             val item = LinearLayout(this).apply {

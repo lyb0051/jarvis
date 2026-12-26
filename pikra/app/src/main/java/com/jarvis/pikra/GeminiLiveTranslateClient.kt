@@ -19,7 +19,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * · Live API WebSocket(`BidiGenerateContent`, v1beta)으로 16kHz mono PCM(100ms 청크)을 보내고,
  *   `generationConfig.translationConfig`(targetLanguageCode)로 지정한 도착 언어의 **24kHz PCM 오디오**를 받는다.
- *   (원어는 따로 보내지 않아도 모델이 자동으로 감지한다. 사용자가 '듣는 언어'를 고르면 systemInstruction에만 반영)
+ *   (원어는 모델이 자동으로 감지한다. '듣는 언어' 설정과 '번역할 언어'는 systemInstruction 가이드에 반영한다 —
+ *    2026-12-26 실서버 실측으로 다듬은 [sourceInstructionFor] 문구 사용.)
  * · 받아쓴 원문·번역문 텍스트는 요청하지도, 저장하지도 않는다 — 오디오만 주고받는다.
  * · 한 연결은 최대 10분이라 sessionResumption 핸들로 9분 30초에 세션을 이어서 재연결한다.
  * · 연결 오류는 1→2→4초 백오프로 다시 시도하고, 4번 연속 실패하면 [Listener.onGivingUp]으로 알린다.
@@ -402,7 +403,7 @@ class GeminiLiveTranslateClient(
         /**
          * setup JSON — 번역 설정(도착 언어)·오디오 출력·세션 재개.
          *  · echoTargetLanguage=false: 입력이 이미 도착 언어이면 조용히 있는다(불필요한 되풀이·잡음 방지).
-         *  · sourceInstruction이 있으면 systemInstruction으로 "듣는 언어는 X"를 알려 준다(없으면 자동 감지).
+         *  · sourceInstruction은 항상 넣는다(자동 감지/특정 언어 모두 기본 번역 가이드 — [sourceInstructionFor]).
          */
         internal fun buildSetupJson(handle: String?, targetLanguageCode: String, sourceInstruction: String?): String {
             val translation = JSONObject()
@@ -426,11 +427,29 @@ class GeminiLiveTranslateClient(
             return JSONObject().put("setup", setup).toString()
         }
 
-        /** '듣는 언어' 코드 → 모델 지시문. auto면 null(모델 자동 감지). */
-        fun sourceInstructionFor(sourceCode: String, sourceLabel: String, targetLabel: String): String? {
-            if (sourceCode == PikraInterpreter.SOURCE_AUTO) return null
-            return "The speaker is speaking $sourceLabel. Treat the input audio as $sourceLabel " +
-                "and translate everything you hear into $targetLabel."
+        /**
+         * '듣는 언어'(원어) 설정 → 모델 systemInstruction. 자동 감지(`SOURCE_AUTO`)일 때도 기본 번역 가이드를 준다.
+         *
+         * 2026-12-26 실서버(gemini-4-live-translate) 실측 후 교체:
+         *  · 이전 문구 `"The speaker is speaking X. Treat the input audio as X and translate everything you hear into Y."`
+         *    는 모델이 X가 아닌 말(한국어 잡음·저음량 말·자기 스피커 에코)까지 X로 '듣게' 강제해 엉뚱한 번역
+         *    (한국어 반 외계어 반)을 만들었다.
+         *    — 실측: 한국어→English 설정에서 영어 음성 → `"今天天氣真"`(무의미), English→한국어 설정에서
+         *      저음량 한국어 → `"Pick it up → 주워. 주워."`, `"The speaker is speaking X"` 선행 문장이 있는
+         *      지시문은 3/3회 재현.
+         *  · 그래서 원어를 '단정'하지 않고 "오직 분명한 X만 → 자연스러운 구어체 Y(톤·감정 보존, 직역 금지)" +
+         *    "배경음악·효과음·잡음·무음·이미 Y인 말에는 침묵" 규칙만 준다. 이 문구는 실측에서 영어→한국어 정상,
+         *    한국어·TV 말소리·음악·무음 침묵, 한국어→영어 정상, 영어 침묵을 모두 만족했다.
+         */
+        fun sourceInstructionFor(sourceCode: String, sourceLabel: String, targetLabel: String): String {
+            if (sourceCode == PikraInterpreter.SOURCE_AUTO) {
+                return "Translate clearly spoken dialogue into natural, colloquial $targetLabel matching the speaker's tone and emotion " +
+                    "(do not translate word-for-word). Ignore and remain silent for background music, sound effects, noise, silence, " +
+                    "or speech that is already in $targetLabel."
+            }
+            return "Only translate clear spoken $sourceLabel into natural, colloquial $targetLabel matching the speaker's tone and emotion " +
+                "(do not translate word-for-word). Ignore and remain silent for background music, sound effects, noise, silence, " +
+                "or speech that is already in $targetLabel."
         }
     }
 }

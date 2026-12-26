@@ -8,6 +8,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,8 +33,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  · 이전 코드는 무음 조각까지 write한 뒤 `lastAudioWrittenAt`을 갱신하고, `isPlayingBack()`이
  *    '큐에 뭐라도 있거나 최근 400ms 안에 write했으면 true'라서 말이 없을 때도 마이크 전송이 첫 몇 초 뒤 영구 차단됐다.
  *  · 이제 `lastAudioWrittenAt`은 **실제 번역 음성(outRms >= OUT_SPEECH_RMS)** 일 때만 갱신하고, 에코 가드는
- *    **폰 스피커 출력일 때만 · 실제 음성 재생 중 + 짧은 테일(200ms) · 최대 1.2초**로 제한한다.
+ *    **폰 스피커 출력일 때만 · 실제 음성 재생 중 + 짧은 테일 · 최대 상한**으로 제한한다.
  *    안경·블루투스·유선 출력은 에코가 거의 없어 풀 전송(차단 없음), 무음 수신 중에는 항상 100% 전송.
+ *
+ * 2026-12-26 통역 에코 반복 수정 (실기 제보: "번역후 들리는게 끝났을때 마지막 문장 반복하네"):
+ *  · 스피커로 번역 음성이 나오는 동안 마이크가 다시 열리면 그 소리가 마이크로 되돌아가 모델이 자기 말을
+ *    다시 번역해 마지막 문장을 반복한다(실서버 실측: 자기 번역 음성 x4 → `"오늘 날씨가 정말 날씨가 오늘 정말…"`).
+ *  · 그래서 실제 번역 음성이 나오는 동안의 에코 가드 상한을 1.2초 → **6초(OUT_ECHO_GUARD_MAX_MS)**,
+ *    재생이 끝난 뒤 테일을 200ms → **450ms(OUT_ECHO_TAIL_MS)** 로 늘려 문장 끝이 스피커에서 나오는 동안
+ *    마이크를 닫아 둔다(6초 상한과 400ms 발화 간격으로 연속 발화에서도 영구 차단되지 않는다).
+ *  · AudioRecord 세션에 `AcousticEchoCanceler` · `NoiseSuppressor` 를 지원 시 부착 시도(실패해도 통역은 계속).
+ *    결과는 `[통역 로그]`에 `AEC=켜짐/미지원 · NS=켜짐/미지원`으로 남긴다.
  *
  * 2026-12-26 무음 수정·진단:
  *  · [start]는 호출어 서비스에 '마이크 놓기'를 요청한 뒤, PikraService가 stopCapture()+destroySpeechRecognizer()를
@@ -107,6 +118,8 @@ object PikraInterpreter {
     @Volatile var writeFail: Int = 0
     @Volatile var writeLast: Int = 0
     @Volatile var outRoutedText: String = "-"
+    /** 하드웨어/플랫폼 에코 캔슬러·노이즈 서프레서 부착 결과 (`AEC=켜짐 · NS=미지원` 등). */
+    @Volatile var echoCancelText: String = "-"
     @Volatile var soundVolumePercent: Int = 100
     @Volatile var setupComplete: Boolean = false
     @Volatile var reconnectCount: Int = 0
@@ -147,6 +160,7 @@ object PikraInterpreter {
         writeFail = 0
         writeLast = 0
         outRoutedText = "-"
+        echoCancelText = "-"
         soundVolumePercent = 100
         setupComplete = false
         reconnectCount = 0
@@ -183,6 +197,7 @@ object PikraInterpreter {
             "전송=$sentChunks(실패 $sendFails·미준비 $skippedNotReady·재생중 $skippedPlaying)·" +
             "수신=${recvChunks}조각/${recvBytes}B·음성수신=$recvSpeechChunks/전체$recvChunks·출력RMS=최대${outRmsMax.toInt()}·" +
             "에코가드=${if (outputIsSpeaker()) "스피커(최대 ${OUT_ECHO_GUARD_MAX_MS}ms·테일 ${OUT_ECHO_TAIL_MS}ms)" else "외부출력(풀전송)"}·" +
+            "에코억제($echoCancelText)·" +
             "write=${writeOk}/${writeFail}(마지막 $writeLast)·" +
             "출력=$outRoutedText·소리크기=${soundVolumePercent}%·STREAM_MUSIC=$musicVolumeText" +
             (if (lastServerError.isNotBlank()) "·최근오류=${lastServerError.take(120)}" else "") +
@@ -200,10 +215,10 @@ object PikraInterpreter {
     // ---- 2026-12-26 통역 무음(전송 영구 정지) 수정 상수 ----
     /** 수신 24kHz PCM 조각을 '실제 번역 음성'으로 볼 최소 RMS(실측: 무음 패딩 < 30, 실제 말소리 1594~4906). */
     const val OUT_SPEECH_RMS = 150.0
-    /** 마지막 실제 음성 조각을 쓴 뒤에도 에코 가드를 유지하는 짧은 테일(스피커 출력일 때만). */
-    private const val OUT_ECHO_TAIL_MS = 200L
-    /** 스피커 출력이라도 실제 음성이 이 시간을 넘겨 계속되면 마이크를 다시 통과시킨다(영구 차단 방지). */
-    private const val OUT_ECHO_GUARD_MAX_MS = 1_200L
+    /** 마지막 실제 음성 조각을 쓴 뒤에도 에코 가드를 유지하는 테일(스피커 출력일 때만). 200ms → 450ms(2026-12-26). */
+    private const val OUT_ECHO_TAIL_MS = 450L
+    /** 스피커 출력이라도 실제 음성이 이 시간을 넘겨 계속되면 마이크를 다시 통과시킨다(영구 차단 방지). 1.2초 → 6초(2026-12-26). */
+    private const val OUT_ECHO_GUARD_MAX_MS = 6_000L
     /** 이 간격 이상 음성이 끊기면 다음 음성은 새 발화(새 보호 시간)로 본다. */
     private const val SPEECH_BURST_GAP_MS = 400L
 
@@ -232,6 +247,9 @@ object PikraInterpreter {
     /** 직전 수신 조각이 실제 음성이었는지(로그 전환용). */
     @Volatile private var lastOutWasSpeech: Boolean = false
     @Volatile private var interrupted: Boolean = false
+    /** AudioRecord 세션에 붙인 하드웨어/플랫폼 에코 캔슬러·노이즈 서프레서. stop()·마이크 재열기 때 반드시 release(). */
+    @Volatile private var echoCanceler: AcousticEchoCanceler? = null
+    @Volatile private var noiseSuppressor: NoiseSuppressor? = null
     private var pauseWakeRequested = false
     @Volatile private var startGeneration: Int = 0
 
@@ -475,6 +493,7 @@ object PikraInterpreter {
             } catch (_: Exception) {
             }
         }
+        releaseAudioEffects()
         val ct = captureThread
         captureThread = null
         if (ct != null && Thread.currentThread() !== ct) {
@@ -514,7 +533,7 @@ object PikraInterpreter {
         statusText = "꺼짐"
         appendLog(
             "통역 중지 · setup=$setupComplete · ${statsLine()} · write ${writeOk}/${writeFail} · " +
-                "에코가드=${if (outputIsSpeaker()) "스피커" else "외부출력(풀전송)"}·출력=${outRoutedText}"
+                "에코가드=${if (outputIsSpeaker()) "스피커" else "외부출력(풀전송)"}·$echoCancelText·출력=${outRoutedText}"
         )
         val ctx = context?.applicationContext ?: appContext
         if (ctx != null) resumeWakeIfNeeded(ctx)
@@ -632,7 +651,9 @@ object PikraInterpreter {
                         PikraState.audioDeviceTypeLabel(dev.type) +
                             "(" + (dev.productName?.toString()?.trim().orEmpty().ifBlank { "-" }) + ")"
                     } else "미확인"
-                    appendLog("AudioRecord 열림(source=$source) · routed=${micRoutedText}")
+                    // 하드웨어/플랫폼 AEC·노이즈 억제를 지원하면 붙여 본다(VOICE_RECOGNITION은 효과가 없을 수 있어 결과를 로그로 남긴다).
+                    val fx = attachAudioEffects(record)
+                    appendLog("AudioRecord 열림(source=$source) · routed=${micRoutedText} · $fx")
                     return record
                 }
                 appendLog("AudioRecord 초기화 실패(source=$source · state=${record.state})")
@@ -660,6 +681,71 @@ object PikraInterpreter {
             record.setPreferredDevice(mic)
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * AudioRecord 세션에 하드웨어/플랫폼 `AcousticEchoCanceler` · `NoiseSuppressor` 를 지원 시 부착한다.
+     *  · `AcousticEchoCanceler.isAvailable()` / `NoiseSuppressor.isAvailable()` 일 때만 만지고 전부 try/catch.
+     *  · VOICE_RECOGNITION 소스에서는 일부 기기에서 효과가 안 붙을 수 있다 — 그래도 시도하고 결과를
+     *    `AEC=켜짐/미지원 · NS=켜짐/미지원`으로 돌려 `[통역 로그]`에 남긴다. 실패해도 통역은 계속 돈다.
+     */
+    private fun attachAudioEffects(record: AudioRecord): String {
+        releaseAudioEffects()
+        val session = try {
+            record.audioSessionId
+        } catch (_: Exception) {
+            0
+        }
+        if (session <= 0) {
+            echoCancelText = "AEC=미지원 · NS=미지원"
+            return echoCancelText
+        }
+        var aec = "미지원"
+        if (AcousticEchoCanceler.isAvailable()) {
+            try {
+                val h = AcousticEchoCanceler.create(session)
+                if (h != null) {
+                    h.enabled = true
+                    echoCanceler = h
+                    aec = if (h.enabled) "켜짐" else "꺼짐"
+                } else {
+                    aec = "생성실패"
+                }
+            } catch (e: Exception) {
+                aec = "오류(${e.javaClass.simpleName})"
+            }
+        }
+        var ns = "미지원"
+        if (NoiseSuppressor.isAvailable()) {
+            try {
+                val h = NoiseSuppressor.create(session)
+                if (h != null) {
+                    h.enabled = true
+                    noiseSuppressor = h
+                    ns = if (h.enabled) "켜짐" else "꺼짐"
+                } else {
+                    ns = "생성실패"
+                }
+            } catch (e: Exception) {
+                ns = "오류(${e.javaClass.simpleName})"
+            }
+        }
+        echoCancelText = "AEC=$aec · NS=$ns"
+        return echoCancelText
+    }
+
+    /** 부착한 AEC·NS 핸들을 해제한다(마이크 stop/재열기 전에 호출). */
+    private fun releaseAudioEffects() {
+        try {
+            echoCanceler?.release()
+        } catch (_: Exception) {
+        }
+        echoCanceler = null
+        try {
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        noiseSuppressor = null
     }
 
     private fun createPlaybackTrack(): AudioTrack? {
@@ -730,6 +816,7 @@ object PikraInterpreter {
                         if (readErrors >= 10 && ctx != null && now - lastReopenAt > 3_000L) {
                             lastReopenAt = now
                             appendLog("마이크 재열기 시도 (누적 오류 ${readErrors}회)")
+                            releaseAudioEffects()
                             try {
                                 rec.stop()
                             } catch (_: Exception) {

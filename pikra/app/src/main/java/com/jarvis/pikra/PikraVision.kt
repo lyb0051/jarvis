@@ -1,14 +1,19 @@
 package com.jarvis.pikra
 
+import android.content.ContentUris
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -37,6 +42,20 @@ object PikraVision {
     private const val VISION_URL_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 
     private const val PHOTO_WAIT_TIMEOUT_MS = 12_000L
+
+    /** 촬영 완료 알림이 아직 안 왔을 때, 목록·다운로드 실패 뒤 이만큼 더 기다렸다가 Wi-Fi를 한 번 더 시도한다. */
+    private const val CAPTURE_EXTRA_WAIT_MS = 18_000L
+
+    /** 폰에 이미 가져온 사진 중 "방금 찍은 사진"으로 볼 파일명 촬영 시각의 여유(안경·폰 시계 오차). */
+    private const val JUST_CAPTURED_SLACK_MS = 5_000L
+
+    /** 자동 동기화·수동 가져오기가 저장하는 폴더(MediaStore RELATIVE_PATH Pictures/자비스 안경). */
+    private const val LOCAL_ALBUM = "자비스 안경"
+    private const val MAX_LOCAL_PHOTO_BYTES = 20 * 1024 * 1024
+
+    /** 안경 Wi-Fi 작업(설명·삭제) 소유자 표시 — 자동 동기화와 겹치지 않게 한다. */
+    private const val JOB_OWNER = "vision"
+
     private const val DELETE_SETTLE_MS = 1_200L
     private const val DELETE_VERIFY_ATTEMPTS = 3
     private const val DELETE_VERIFY_GAP_MS = 900L
@@ -84,6 +103,10 @@ object PikraVision {
             speak(ctx, "지금 안경 사진을 가져오는 중이에요. 끝나면 다시 불러 주세요.", "건너뜀: 가져오기 진행 중")
             return
         }
+        if (!GlassesWifi.claimJob(JOB_OWNER)) {
+            speak(ctx, "지금 다른 안경 작업 중이에요. 잠시 뒤에 다시 불러 주세요.", "건너뜀: 다른 작업 진행 중")
+            return
+        }
         busy = true
         Thread({ doExplain(ctx, source) }, "pikra-vision-explain").start()
     }
@@ -100,45 +123,29 @@ object PikraVision {
                 speak(ctx, "안경에 사진 촬영 명령을 보내지 못했어요.", "실패: 촬영 명령 전송 실패")
                 return
             }
-            // 2) 안경의 촬영 완료 알림(0x73 01 계열) 대기
+            // 2) 안경의 촬영 완료 알림(0x73 01 계열) 대기 — 오면 바로(더 기다리지 않는다), 12초 넘으면 일단 진행
             val gotEvent = GlassesManager.waitForPhotoCaptured(sentAt, PHOTO_WAIT_TIMEOUT_MS)
-            note("촬영 완료 알림 ${if (gotEvent) "수신" else "없음(시간 초과)"} — Wi-Fi로 최신 사진 확인")
+            note("촬영 완료 알림 ${if (gotEvent) "수신" else "없음(${PHOTO_WAIT_TIMEOUT_MS / 1000}초 시간 초과)"} — 사진 가져와 설명 시도")
             if (gotEvent) Thread.sleep(300L)
-            // 3) Wi-Fi(P2P)로 목록을 받아 최신 사진 1장 확보
-            if (!GlassesWifi.fetchListBlocking(ctx)) {
+            // 3) 방금 찍은 사진 확보 — 안경 Wi-Fi → (실패 시) 알림 더 기다렸다 한 번 더 → 폰에 이미 가져온 사진
+            val photo = fetchJustTakenPhoto(ctx, before, sentAt, gotEvent)
+            if (photo == null) {
                 speak(
                     ctx,
-                    "사진은 찍었는데 안경 Wi-Fi로 사진 목록을 받지 못했어요.",
-                    "실패: 목록 실패(${GlassesWifi.lastError.ifBlank { "원인 미상" }})"
+                    "사진은 찍었는데 사진을 받아오지 못해서 설명하지 못했어요.",
+                    "실패: 사진 확보 실패(안경 Wi-Fi 2회 실패 · 폰 사진 없음)"
                 )
                 return
             }
-            val newest = GlassesWifi.newestPhoto()
-            if (newest == null) {
-                speak(ctx, "안경에서 새 사진을 찾지 못했어요.", "실패: 목록에 사진 없음(파일 ${GlassesWifi.files.size}개)")
-                return
-            }
-            if (newest.name == before && !gotEvent) {
-                speak(ctx, "새 사진이 찍히지 않은 것 같아요.", "실패: 새 파일 없음(이전과 같은 ${newest.name.take(40)})")
-                return
-            }
-            GlassesWifi.noteCapturedName(newest.name)
-            note("최신 사진 확인: ${newest.name.take(48)} (${GlassesWifi.formatSize(newest.size)})")
-            // 4) 사진 바이트 받기(갤러리에 저장하지 않음 — 분석용)
-            val bytes = GlassesWifi.downloadFileBytesForTask(ctx, newest)
-            if (bytes == null || bytes.isEmpty()) {
-                speak(ctx, "사진은 찍혔는데 안경에서 사진을 받아오지 못했어요.", "실패: 사진 바이트 받기 실패")
-                return
-            }
-            // 5) 피크라 자체 Gemini로 설명 생성
-            val desc = describeImage(ctx, bytes, mimeOfName(newest.name))
+            // 4) 피크라 자체 Gemini로 설명 생성
+            val desc = describeImage(ctx, photo.bytes, mimeOfName(photo.name))
             if (desc.isNullOrBlank()) {
-                speak(ctx, "사진은 받았는데 설명을 만들지 못했어요.", "실패: Gemini 설명 생성 실패")
+                speak(ctx, "사진은 받았는데 설명을 만들지 못했어요.", "실패: Gemini 설명 생성 실패(경로=${photo.how})")
                 return
             }
             ok = true
-            // 6) 안경 스피커로 읽어 준다(설명 원문은 로그·저장 안 함).
-            speak(ctx, desc, "사진 설명 준비 완료 (${desc.length}자 · ${lastModelUsed}) → 말로 읽음")
+            // 5) 안경 스피커로 읽어 준다(설명 원문은 로그·저장 안 함).
+            speak(ctx, desc, "사진 설명 준비 완료 (${desc.length}자 · $lastModelUsed · 경로=${photo.how}) → 말로 읽음")
         } catch (e: Exception) {
             note("설명 예외: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
             speak(ctx, "사진을 설명하다가 문제가 생겼어요.", "실패: 예외 ${e.javaClass.simpleName}")
@@ -149,7 +156,148 @@ object PikraVision {
                 GlassesWifi.releaseNetwork()
             } catch (_: Exception) {
             }
+            GlassesWifi.releaseJob(JOB_OWNER)
             if (!ok) appendLog("설명 흐름 종료(실패)")
+        }
+    }
+
+    private data class PhotoSource(val name: String, val bytes: ByteArray, val how: String)
+
+    private class LocalCandidate(val name: String, val capturedAt: Long, val load: () -> ByteArray?)
+
+    /**
+     * 방금 "이거 뭐야"로 찍은 사진을 확보한다.
+     *  1) 안경 Wi-Fi(P2P) 목록 → 이전 최신과 다른(방금 찍힌) 사진 1장의 바이트.
+     *  2) 실패하면 — 촬영 완료 알림이 아직 없을 때는 그 알림을 더 기다렸다가(최대 CAPTURE_EXTRA_WAIT_MS)
+     *     Wi-Fi를 한 번 더 시도한다(통화 중 촬영이 오래 걸려 그동안 안경 HTTP 서버가 500을 주던 2026-12-26 22:31 실기 대응).
+     *  3) 그래도 안 되면 폰에 이미 가져와 있는 사진(Pictures/자비스 안경 — 자동 동기화·수동 가져오기)에서 고른다.
+     *     파일명의 촬영 시각이 이번 촬영(sentAt) 이후면 '방금 찍은 사진', 아니면 폴더의 가장 최근 사진을
+     *     '이미 가져온 사진'으로 쓰고 그 사실을 진단 로그에 남긴다.
+     */
+    private fun fetchJustTakenPhoto(ctx: Context, before: String, sentAt: Long, gotEvent: Boolean): PhotoSource? {
+        var eventSeen = gotEvent
+        for (attempt in 1..2) {
+            if (attempt > 1) {
+                try {
+                    GlassesWifi.releaseNetwork()
+                } catch (_: Exception) {
+                }
+                if (!eventSeen) {
+                    note("촬영 완료 알림을 더 기다림(최대 ${CAPTURE_EXTRA_WAIT_MS / 1000}초) 뒤 Wi-Fi 한 번 더")
+                    eventSeen = GlassesManager.waitForPhotoCaptured(sentAt, CAPTURE_EXTRA_WAIT_MS)
+                    if (eventSeen) note("촬영 완료 알림 수신 — Wi-Fi 재시도")
+                    if (eventSeen) Thread.sleep(300L)
+                } else {
+                    Thread.sleep(600L)
+                }
+            }
+            if (!GlassesWifi.fetchListBlocking(ctx)) {
+                note("목록 실패(${attempt}차): ${GlassesWifi.lastError.ifBlank { "원인 미상" }}")
+                continue
+            }
+            val newest = GlassesWifi.newestPhoto()
+            if (newest == null) {
+                note("목록에 사진 없음(${attempt}차 · 파일 ${GlassesWifi.files.size}개)")
+                continue
+            }
+            if (newest.name == before && !eventSeen) {
+                note("목록 최신이 이전과 같음(${attempt}차 · ${newest.name.take(40)}) — 아직 촬영 중으로 보고 재시도")
+                continue
+            }
+            GlassesWifi.noteCapturedName(newest.name)
+            note("안경 최신 사진 확인(${attempt}차): ${newest.name.take(48)} (${GlassesWifi.formatSize(newest.size)})")
+            val bytes = GlassesWifi.downloadFileBytesForTask(ctx, newest)
+            if (bytes != null && bytes.isNotEmpty()) return PhotoSource(newest.name, bytes, "안경 Wi-Fi")
+            note("사진 바이트 받기 실패(${attempt}차)")
+        }
+        try {
+            GlassesWifi.releaseNetwork()
+        } catch (_: Exception) {
+        }
+        // 안경 Wi-Fi로 못 받았다 — 폰에 이미 가져와 있는 사진으로 대신한다.
+        val local = findLocalPhoto(ctx, sentAt) ?: return null
+        note("안경 Wi-Fi 실패 → ${local.how}으로 설명: ${local.name.take(48)}")
+        return PhotoSource(local.name, local.bytes, local.how)
+    }
+
+    /**
+     * 폰에 이미 가져와 있는 안경 사진(Pictures/자비스 안경)에서 고른다.
+     *  · 파일명 촬영 시각이 이번 촬영(sentAt) 이후(± JUST_CAPTURED_SLACK_MS)인 사진이 있으면 → "폰 사진(방금 찍은 사진)"
+     *  · 없으면 폴더의 가장 최근 사진 → "폰 사진(이미 가져온 사진 · 방금 찍은 사진 확인 안 됨)"
+     */
+    private fun findLocalPhoto(ctx: Context, sentAt: Long): PhotoSource? {
+        val candidates = ArrayList<LocalCandidate>()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val projection = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.DATE_ADDED
+                )
+                val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                ctx.contentResolver.query(collection, projection, selection, arrayOf("%$LOCAL_ALBUM%"), null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        val name = c.getString(1) ?: continue
+                        if (!isImageName(name)) continue
+                        val addedMs = c.getLong(2) * 1000L
+                        val capturedAt = GlassesWifi.capturedAtOfName(name).let { if (it > 0L) it else addedMs }
+                        val uri = ContentUris.withAppendedId(collection, id)
+                        candidates.add(LocalCandidate(name, capturedAt) { readLocalBytes(ctx, uri) })
+                    }
+                }
+            } else {
+                val base = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: ctx.filesDir
+                val dir = File(base, LOCAL_ALBUM)
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && isImageName(f.name)) {
+                        val capturedAt = GlassesWifi.capturedAtOfName(f.name).let { if (it > 0L) it else f.lastModified() }
+                        candidates.add(LocalCandidate(f.name, capturedAt) {
+                            try {
+                                if (f.length() in 1..MAX_LOCAL_PHOTO_BYTES.toLong()) f.readBytes() else null
+                            } catch (_: Exception) {
+                                null
+                            }
+                        })
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (candidates.isEmpty()) return null
+        val justNow = candidates.filter { it.capturedAt >= sentAt - JUST_CAPTURED_SLACK_MS }.maxByOrNull { it.capturedAt }
+        val pick = justNow ?: candidates.maxByOrNull { it.capturedAt } ?: return null
+        val bytes = pick.load()
+        if (bytes == null || bytes.isEmpty()) return null
+        val how = if (justNow != null) {
+            "폰 사진(방금 찍은 사진)"
+        } else {
+            "폰 사진(이미 가져온 사진 · 방금 찍은 사진 확인 안 됨)"
+        }
+        return PhotoSource(pick.name, bytes, how)
+    }
+
+    private fun isImageName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "heic" || ext == "heif"
+    }
+
+    private fun readLocalBytes(ctx: Context, uri: android.net.Uri): ByteArray? {
+        return try {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = java.io.ByteArrayOutputStream()
+                val tmp = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(tmp)
+                    if (n <= 0) break
+                    if (buf.size() + n > MAX_LOCAL_PHOTO_BYTES) return null
+                    buf.write(tmp, 0, n)
+                }
+                buf.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -316,6 +464,10 @@ object PikraVision {
             speak(ctx, "지금 안경 사진을 가져오는 중이에요. 끝나면 다시 불러 주세요.", "건너뜀: 가져오기 진행 중")
             return
         }
+        if (!GlassesWifi.claimJob(JOB_OWNER)) {
+            speak(ctx, "지금 다른 안경 작업 중이에요. 잠시 뒤에 다시 불러 주세요.", "건너뜀: 다른 작업 진행 중")
+            return
+        }
         busy = true
         Thread({ doDeleteLast(ctx, source) }, "pikra-vision-delete").start()
     }
@@ -410,6 +562,7 @@ object PikraVision {
                 GlassesWifi.releaseNetwork()
             } catch (_: Exception) {
             }
+            GlassesWifi.releaseJob(JOB_OWNER)
         }
     }
 
@@ -429,6 +582,15 @@ object PikraVision {
      */
     private fun speak(ctx: Context, text: String, noteText: String) {
         note(noteText)
+        // 통화 중(SCO)에는 STREAM_MUSIC TTS가 통화 오디오에 묻혀 들리지 않을 수 있다(실기 미검증).
+        // 같은 내용을 알림으로도 남겨 결과를 놓치지 않게 한다. 설명 원문은 로그에 남기지 않는다.
+        if (PikraState.inCall) {
+            try {
+                PikraNotify.postAlert(ctx, text)
+                appendLog("${PikraDiag.formatTime(System.currentTimeMillis()).substringAfter(' ')} 통화 중 — TTS와 함께 알림으로도 표시")
+            } catch (_: Exception) {
+            }
+        }
         mainHandler.post {
             try {
                 ensureTts(ctx)

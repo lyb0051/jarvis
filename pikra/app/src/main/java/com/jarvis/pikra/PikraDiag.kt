@@ -263,6 +263,8 @@ object PikraDiag {
         sb.appendLine("통역: ${PikraInterpreter.diagLine(context)}")
         sb.appendLine("[통역 로그]")
         for (line in PikraInterpreter.logSnapshot().takeLast(25)) sb.appendLine(line)
+        sb.appendLine("[사진 설명 로그]")
+        for (line in PikraVision.logSnapshot().takeLast(25)) sb.appendLine(line)
         sb.appendLine("매일 자동 가져오기(날짜 변경): ${if (PikraState.isAutoSyncEnabled(context)) "켜짐" else "꺼짐"} · 마지막 날짜=${PikraState.getLastAutoSyncDate(context).ifBlank { "없음" }} · 오늘=${PikraState.todayDateString()} · 대기=${if (PikraState.isAutoSyncPending(context)) "예" else "아니요"}")
         sb.appendLine("자동 동기화 최근: ${PikraState.lastAutoSyncNote.ifBlank { "(아직 없음)" }}")
         sb.appendLine("사진 설명·삭제 최근: ${PikraState.lastVisionNote.ifBlank { "(아직 없음)" }}")

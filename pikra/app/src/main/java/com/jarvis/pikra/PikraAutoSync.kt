@@ -150,6 +150,12 @@ object PikraAutoSync {
                 return
             }
             if (!running.compareAndSet(false, true)) return
+            // 사진 설명·삭제(PikraVision)와 겹쳐 같은 GlassesWifi 상태를 덮어쓰지 않게 소유자 표시를 먼저 잡는다.
+            if (!GlassesWifi.claimJob(JOB_OWNER)) {
+                running.set(false)
+                PikraState.setAutoSyncPending(ctx, true)
+                return
+            }
             lastAttemptAt = now
             // 실행 도중 앱이 종료되면 다음에 다시 시도하도록 pending을 남겨 둔다.
             PikraState.setAutoSyncPending(ctx, true)
@@ -255,7 +261,10 @@ object PikraAutoSync {
                 GlassesWifi.releaseNetwork()
             } catch (_: Exception) {
             }
+            GlassesWifi.releaseJob(JOB_OWNER)
             running.set(false)
         }
     }
+
+    private const val JOB_OWNER = "autosync"
 }

@@ -174,6 +174,30 @@ object GlassesWifi {
     /** 목록만 받아 둔 뒤(ready) 아무 작업이 없을 때 P2P/안경 Wi-Fi를 자동 해제하는 시간(ms) — 배터리 보호. */
     private const val IDLE_RELEASE_MS = 60_000L
 
+    /** 추측(게이트웨이·DNS·하드코딩) 후보 IP용 짧은 연결 타임아웃 — 안경이 아니면 빨리 포기한다(2026-12-26 22:30 실기). */
+    private const val FALLBACK_CONNECT_TIMEOUT_MS = 1_200
+
+    /** 안경 서버가 HTTP 500 등으로 응답했을 때 목록을 한 번 더 물어보기 전 대기(촬영 중 일시 상태 대비). */
+    private const val LIST_RETRY_GAP_MS = 700L
+
+    /** HeyCyan인데 P2P 그룹조차 못 만들었을 때 일반 AP(WifiNetworkSpecifier)를 짧게 한 번만 시도한다. */
+    private const val AP_SHORT_TIMEOUT_MS = 8_000L
+
+    /** 안경 Wi-Fi 작업 소유자 표시 — 사진 설명·삭제(PikraVision)와 자동 동기화(PikraAutoSync)가 겹치지 않게 한다. */
+    @Volatile private var jobOwner: String? = null
+
+    @Synchronized
+    fun claimJob(owner: String): Boolean {
+        if (jobOwner != null) return false
+        jobOwner = owner
+        return true
+    }
+
+    @Synchronized
+    fun releaseJob(owner: String) {
+        if (jobOwner == owner) jobOwner = null
+    }
+
     private val idleHandler = Handler(Looper.getMainLooper())
     private val idleReleaseRunnable = Runnable {
         if (busy || stage == "downloading" || stage == "listing" || thumbBusy) return@Runnable
@@ -374,6 +398,8 @@ object GlassesWifi {
                 if (cancelRequested) return
                 if (ok) return
                 if (stage == "error") return // 목록 실패는 이미 fail 처리
+                // P2P 그룹·네트워크까지 붙었는지 — 아래 정리에서 지워지기 전에 기억한다.
+                val p2pLinkWasUp = p2pNetwork != null || transportText == TRANSPORT_P2P
                 appendLog("${stamp()} Wi-Fi Direct(P2P) 경로 실패 — WifiNetworkSpecifier(안경 AP) 경로로 다시 시도")
                 // P2P 그룹·수신기 정리 후 아래 기존 경로로 내려간다.
                 val c = p2pConnector
@@ -392,13 +418,25 @@ object GlassesWifi {
                     fail("안경 Wi-Fi에 연결하지 못했어요 (Wi-Fi Direct·일반 모두 실패)")
                     return
                 }
+                if (p2pLinkWasUp) {
+                    // 2026-12-26 22:31 실기: P2P 그룹(안경 IP 192.168.49.28)은 붙어 HTTP 응답(500)까지 받았는데
+                    // 목록만 실패하자 일반 AP(WifiNetworkSpecifier)로 내려가 2회×27초를 버리고 최종 실패했다.
+                    // HeyCyan(W630)은 같은 SSID가 일반 AP로 잡히지 않아 이 경로가 성공한 적이 없다 — 바로 끝낸다.
+                    appendLog("${stamp()} P2P 그룹은 잡혔지만 목록 실패 — WifiNetworkSpecifier(안경 AP) 경로는 건너뜀")
+                    fail("안경 Wi-Fi 목록을 받지 못했어요 (P2P 연결됨 · 목록 실패)")
+                    return
+                }
             }
 
-            // ---- 기존 경로: WifiNetworkSpecifier(안경 AP, EyeVue 등) + 2초 준비 대기 + 1회 재시도 ----
+            // ---- 기존 경로: WifiNetworkSpecifier(안경 AP, EyeVue 등) + 준비 대기 + 재시도 ----
+            //  · EyeVue(AP가 유일한 경로): 지금까지처럼 2회 × 25초(+5초 여유).
+            //  · HeyCyan인데 P2P 연결 자체가 안 된 경우: 8초 한 번만(일반 AP가 없을 가능성이 커서 오래 기다리지 않는다).
             transportText = TRANSPORT_AP
             stage = "connecting"
             statusText = "안경 Wi-Fi에 연결하는 중… (${info!!.ssid})"
-            val network = connectToWifiWithRetry(ctx, info.ssid, info.pass)
+            val apAttempts = if (connector != null) 1 else 2
+            val apTimeoutMs = if (connector != null) AP_SHORT_TIMEOUT_MS else REQUEST_TIMEOUT_MS
+            val network = connectToWifiWithRetry(ctx, info.ssid, info.pass, apAttempts, apTimeoutMs)
             if (cancelRequested) return
             if (network == null) {
                 fail("안경 Wi-Fi에 연결하지 못했어요 (SSID ${info.ssid})")
@@ -1190,21 +1228,33 @@ object GlassesWifi {
 
     // ---------------- 2) 안경 Wi-Fi 연결 (WifiNetworkSpecifier + 재시도) ----------------
 
-    private fun connectToWifiWithRetry(ctx: Context, ssid: String, pass: String): Network? {
+    private fun connectToWifiWithRetry(
+        ctx: Context,
+        ssid: String,
+        pass: String,
+        attempts: Int = 2,
+        requestTimeoutMs: Long = REQUEST_TIMEOUT_MS
+    ): Network? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        // 안경 AP가 뜰 시간을 2초 주고 시작한다.
-        appendLog("${stamp()} WifiNetworkSpecifier: 안경 AP 준비 2초 대기 후 연결 시도 (SSID=$ssid)")
-        Thread.sleep(2_000L)
-        var net = connectToWifi(ctx, ssid, pass)
-        if (net == null && !cancelRequested) {
-            appendLog("${stamp()} WifiNetworkSpecifier 실패 — 2초 뒤 한 번 더 시도")
-            Thread.sleep(2_000L)
-            net = connectToWifi(ctx, ssid, pass)
+        val readyWaitMs = if (requestTimeoutMs >= REQUEST_TIMEOUT_MS) 2_000L else 1_000L
+        // 안경 AP가 뜰 시간을 주고 시작한다.
+        appendLog("${stamp()} WifiNetworkSpecifier: 안경 AP 준비 ${readyWaitMs / 1000}초 대기 후 연결 시도 (SSID=$ssid · 최대 ${requestTimeoutMs / 1000}초 × ${attempts}회)")
+        Thread.sleep(readyWaitMs)
+        var net = connectToWifi(ctx, ssid, pass, requestTimeoutMs)
+        if (net == null && !cancelRequested && attempts > 1) {
+            appendLog("${stamp()} WifiNetworkSpecifier 실패 — ${readyWaitMs / 1000}초 뒤 한 번 더 시도")
+            Thread.sleep(readyWaitMs)
+            net = connectToWifi(ctx, ssid, pass, requestTimeoutMs)
         }
         return net
     }
 
-    private fun connectToWifi(ctx: Context, ssid: String, pass: String): Network? {
+    private fun connectToWifi(
+        ctx: Context,
+        ssid: String,
+        pass: String,
+        requestTimeoutMs: Long = REQUEST_TIMEOUT_MS
+    ): Network? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         connectivityManager = cm
@@ -1242,7 +1292,7 @@ object GlassesWifi {
         }
         networkCallback = cb
         try {
-            cm.requestNetwork(request, cb, REQUEST_TIMEOUT_MS.toInt())
+            cm.requestNetwork(request, cb, requestTimeoutMs.toInt())
         } catch (e: SecurityException) {
             appendLog("${stamp()} Wi-Fi 권한이 필요해요 (${e.javaClass.simpleName} ${e.message ?: ""})")
             networkCallback = null
@@ -1252,7 +1302,7 @@ object GlassesWifi {
             networkCallback = null
             return null
         }
-        val deadline = System.currentTimeMillis() + REQUEST_TIMEOUT_MS + 5_000L
+        val deadline = System.currentTimeMillis() + requestTimeoutMs + 5_000L
         while (System.currentTimeMillis() < deadline) {
             if (cancelRequested) return null
             if (latch.await(200, TimeUnit.MILLISECONDS)) break
@@ -1316,32 +1366,79 @@ object GlassesWifi {
 
     // ---------------- 3) 파일 목록 ----------------
 
+    /**
+     * 파일 목록 조회.
+     *  · 1순위는 [ips]의 첫 번째(안경이 BLE로 알려 준 IP — 없으면 첫 후보). 이 IP로 모든 경로를 정상 타임아웃으로 묻는다.
+     *    이 IP가 HTTP 응답을 한 번이라도 주면 "안경 서버"로 확정하고 추측 후보 IP들은 두드리지 않는다.
+     *  · 응답은 왔는데 목록이 없으면(HTTP 500 등 — 2026-12-26 22:31 실기: 촬영·통화 중 안경 서버가 500)
+     *    [LIST_RETRY_GAP_MS] 뒤 그 IP로 한 번만 더 묻는다.
+     *  · 첫 IP가 연결조차 안 될 때만 나머지 추측 IP를 [FALLBACK_CONNECT_TIMEOUT_MS]의 짧은 타임아웃으로 확인한다(첫 경로만).
+     *    예전에는 5개 후보 × 3개 경로를 각각 5초 타임아웃 + bindProcessToNetwork 재시도로 훑어 13초를 썼다.
+     */
     private fun fetchFileList(ips: List<String>, heycyanFirst: Boolean): Pair<List<GlassesFile>, String>? {
+        if (ips.isEmpty()) return null
         val paths = if (heycyanFirst) {
             listOf("/files/media.config", "/?custom=1&cmd=3015", "/app/getfilelist")
         } else {
             listOf("/?custom=1&cmd=3015", "/app/getfilelist", "/files/media.config")
         }
-        for (path in paths) {
-            for (ip in ips) {
-                if (cancelRequested) return null
-                val url = "http://$ip$path"
-                val res = httpGetText(url)
-                if (res == null) {
-                    continue // httpGetText가 실패 사유를 로그에 남긴다.
-                }
-                appendLog("${stamp()} GET $url → HTTP ${res.code} (${res.body.length}자)")
-                if (res.code !in 200..299) continue
-                val parsed = when {
-                    path == "/?custom=1&cmd=3015" -> parseXmlList(res.body)
-                    path == "/app/getfilelist" -> parseJsonList(res.body)
-                    else -> parsePlainList(res.body)
-                }
-                if (parsed.isNotEmpty()) return sortNewestFirst(parsed) to "http://$ip$path"
-                appendLog("${stamp()} 응답은 왔지만 파일이 없음: ${res.body.take(100).replace("\n", " ")}")
+        val primary = ips.first()
+        val first = tryFetchListAt(primary, paths, CONNECT_TIMEOUT_MS, allowBindRetry = true)
+        if (first.found != null) return first.found
+        if (first.answered) {
+            appendLog("${stamp()} 안경 서버($primary)가 응답했지만 목록이 없음 — ${LIST_RETRY_GAP_MS}ms 뒤 한 번 더")
+            try {
+                Thread.sleep(LIST_RETRY_GAP_MS)
+            } catch (_: InterruptedException) {
+            }
+            val again = tryFetchListAt(primary, paths, CONNECT_TIMEOUT_MS, allowBindRetry = false)
+            if (again.found != null) return again.found
+            if (ips.size > 1) {
+                appendLog("${stamp()} 목록 재시도도 없음 — 추측 IP ${ips.size - 1}개는 시도하지 않음")
+            }
+            return null
+        }
+        for (ip in ips.drop(1)) {
+            if (cancelRequested) return null
+            val quick = tryFetchListAt(ip, listOf(paths[0]), FALLBACK_CONNECT_TIMEOUT_MS, allowBindRetry = false)
+            if (quick.found != null) return quick.found
+            if (quick.answered) {
+                // 이 IP가 안경 서버 — 나머지 경로도 이 IP로 확인한다.
+                val rest = tryFetchListAt(ip, paths.drop(1), CONNECT_TIMEOUT_MS, allowBindRetry = false)
+                if (rest.found != null) return rest.found
+                return null
             }
         }
         return null
+    }
+
+    private class ListAttempt(val found: Pair<List<GlassesFile>, String>?, val answered: Boolean)
+
+    /** 한 IP에 대해 경로들을 차례로 요청 — (목록 결과, HTTP 응답을 한 번이라도 받았는지). */
+    private fun tryFetchListAt(
+        ip: String,
+        paths: List<String>,
+        connectTimeoutMs: Int,
+        allowBindRetry: Boolean
+    ): ListAttempt {
+        var answered = false
+        for (path in paths) {
+            if (cancelRequested) return ListAttempt(null, answered)
+            val url = "http://$ip$path"
+            val res = httpGetText(url, connectTimeoutMs, allowBindRetry)
+            if (res == null) continue // httpGetText가 실패 사유를 로그에 남긴다.
+            answered = true
+            appendLog("${stamp()} GET $url → HTTP ${res.code} (${res.body.length}자)")
+            if (res.code !in 200..299) continue
+            val parsed = when {
+                path == "/?custom=1&cmd=3015" -> parseXmlList(res.body)
+                path == "/app/getfilelist" -> parseJsonList(res.body)
+                else -> parsePlainList(res.body)
+            }
+            if (parsed.isNotEmpty()) return ListAttempt(sortNewestFirst(parsed) to url, true)
+            appendLog("${stamp()} 응답은 왔지만 파일이 없음: ${res.body.take(100).replace("\n", " ")}")
+        }
+        return ListAttempt(null, answered)
     }
 
     /** EyeVue 일반: XML <File><NAME>…</NAME><SIZE>…</SIZE><TIMECODE>…</TIMECODE></File> */
@@ -1520,11 +1617,11 @@ object GlassesWifi {
      *  · forceProcessBind=true면 URL.openConnection()을 쓴다(호출 쪽이 잠깐 bindProcessToNetwork를 걸어 둔 상태).
      *  · User-Agent: okhttp/4.9.2 필수 — 없으면 안경 /files/media.config가 400을 돌려준다.
      */
-    private fun openHttp(url: String, forceProcessBind: Boolean): HttpURLConnection {
+    private fun openHttp(url: String, forceProcessBind: Boolean, connectTimeoutMs: Int = CONNECT_TIMEOUT_MS): HttpURLConnection {
         val net = if (forceProcessBind) null else activeNetwork
         val raw = if (net != null) net.openConnection(URL(url)) else URL(url).openConnection()
         return (raw as HttpURLConnection).apply {
-            connectTimeout = CONNECT_TIMEOUT_MS
+            connectTimeout = connectTimeoutMs
             readTimeout = READ_TIMEOUT_MS
             requestMethod = "GET"
             instanceFollowRedirects = true
@@ -1534,11 +1631,11 @@ object GlassesWifi {
         }
     }
 
-    private fun doHttpGet(url: String, forceProcessBind: Boolean): HttpText? {
+    private fun doHttpGet(url: String, forceProcessBind: Boolean, connectTimeoutMs: Int = CONNECT_TIMEOUT_MS): HttpText? {
         var conn: HttpURLConnection? = null
         lastHttpConnectError = false
         return try {
-            conn = openHttp(url, forceProcessBind)
+            conn = openHttp(url, forceProcessBind, connectTimeoutMs)
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
@@ -1555,14 +1652,19 @@ object GlassesWifi {
         }
     }
 
-    private fun httpGetText(url: String): HttpText? {
+    private fun httpGetText(
+        url: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        allowBindRetry: Boolean = true
+    ): HttpText? {
         if (transportText == TRANSPORT_P2P && p2pNetwork != null) {
             // 1차: P2P 네트워크에만 묶인 연결.
-            val viaNet = doHttpGet(url, forceProcessBind = false)
+            val viaNet = doHttpGet(url, forceProcessBind = false, connectTimeoutMs = connectTimeoutMs)
             if (viaNet != null) return viaNet
             // 연결 예외면 잠깐 프로세스를 P2P 네트워크에 묶어 한 번 더(삼성 멀티네트워크 대비).
+            // 추측 IP·짧은 타임아웃 시도에서는 하지 않는다(시간만 두 배).
             val cm = connectivityManager
-            if (lastHttpConnectError && cm != null) {
+            if (allowBindRetry && lastHttpConnectError && cm != null) {
                 val bound = try {
                     cm.bindProcessToNetwork(p2pNetwork)
                 } catch (_: Exception) {
@@ -1570,7 +1672,7 @@ object GlassesWifi {
                 }
                 appendLog("${stamp()} P2P 라우팅 재시도: bindProcessToNetwork=$bound")
                 try {
-                    val viaBind = doHttpGet(url, forceProcessBind = true)
+                    val viaBind = doHttpGet(url, forceProcessBind = true, connectTimeoutMs = connectTimeoutMs)
                     if (viaBind != null) return viaBind
                 } finally {
                     try {
@@ -1582,7 +1684,7 @@ object GlassesWifi {
             appendLog("${stamp()} GET $url → 연결 실패")
             return null
         }
-        val res = doHttpGet(url, forceProcessBind = false)
+        val res = doHttpGet(url, forceProcessBind = false, connectTimeoutMs = connectTimeoutMs)
         if (res == null) appendLog("${stamp()} GET $url → 연결 실패")
         return res
     }
@@ -1885,47 +1987,65 @@ object GlassesWifi {
         }
     }
 
-    /** 작업용으로 파일 원본 바이트만 받는다(갤러리에 저장하지 않음 — Gemini 분석용). 크기 상한 초과 시 null. */
+    /**
+     * 작업용으로 파일 원본 바이트만 받는다(갤러리에 저장하지 않음 — Gemini 분석용). 크기 상한 초과 시 null.
+     * 자동 동기화의 다운로드(downloadOne)처럼 연결 예외가 나면 그 자리에서 한 번 다시 연결(ensureLinkBeforeTransfer)해
+     * 새 IP로 재시도한다.
+     */
     fun downloadFileBytesForTask(ctx: Context, f: GlassesFile, maxBytes: Int = 20 * 1024 * 1024): ByteArray? {
-        val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
-        if (ip.isBlank()) {
-            appendLog("${stamp()} 파일 바이트 받기 실패: 안경 IP 없음")
-            return null
-        }
-        for (path in downloadPathCandidates(f)) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = openHttp(buildUrl(ip, path), forceProcessBind = false)
-                val code = conn.responseCode
-                if (code !in 200..299) continue
-                val buf = java.io.ByteArrayOutputStream()
-                conn.inputStream.use { input ->
-                    val tmp = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(tmp)
-                        if (n <= 0) break
-                        if (buf.size() + n > maxBytes) {
-                            appendLog("${stamp()} 파일이 너무 큼(${buf.size() + n}B) — 건너뜀: ${f.name}")
-                            return null
+        var linkRetries = 0
+        while (true) {
+            val ip = verifiedIp.ifBlank { baseIps.firstOrNull().orEmpty() }
+            if (ip.isBlank()) {
+                appendLog("${stamp()} 파일 바이트 받기 실패: 안경 IP 없음")
+                return null
+            }
+            var connectFailed = false
+            for (path in downloadPathCandidates(f)) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = openHttp(buildUrl(ip, path), forceProcessBind = false)
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        appendLog("${stamp()} 작업용 파일 받기 HTTP $code: $path")
+                        continue
+                    }
+                    val buf = java.io.ByteArrayOutputStream()
+                    conn.inputStream.use { input ->
+                        val tmp = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(tmp)
+                            if (n <= 0) break
+                            if (buf.size() + n > maxBytes) {
+                                appendLog("${stamp()} 파일이 너무 큼(${buf.size() + n}B) — 건너뜀: ${f.name}")
+                                return null
+                            }
+                            buf.write(tmp, 0, n)
                         }
-                        buf.write(tmp, 0, n)
+                    }
+                    val out = buf.toByteArray()
+                    if (out.isEmpty()) continue
+                    appendLog("${stamp()} 작업용 파일 받기 완료: ${f.name} (${out.size}B)")
+                    return out
+                } catch (e: Exception) {
+                    connectFailed = true
+                    appendLog("${stamp()} 작업용 파일 받기 오류(${f.name}): ${e.javaClass.simpleName}")
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Exception) {
                     }
                 }
-                val out = buf.toByteArray()
-                if (out.isEmpty()) continue
-                appendLog("${stamp()} 작업용 파일 받기 완료: ${f.name} (${out.size}B)")
-                return out
-            } catch (e: Exception) {
-                appendLog("${stamp()} 작업용 파일 받기 오류(${f.name}): ${e.javaClass.simpleName}")
-            } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Exception) {
-                }
             }
+            if (!connectFailed || linkRetries >= 1) return null
+            linkRetries++
+            appendLog("${stamp()} 작업용 사진 받기 중 연결 예외 → 그 시점에 다시 연결 시도")
+            if (!ensureLinkBeforeTransfer(ctx)) return null
         }
-        return null
     }
+
+    /** 파일명에서 촬영 시각을 뽑는다(모르면 0) — "이거 뭐야"가 폰에 이미 가져온 사진에서 방금 찍은 사진을 고를 때 쓴다. */
+    fun capturedAtOfName(name: String): Long = parseCapturedAt(name)
 
     private fun buildUrl(ip: String, path: String): String {
         val enc = path.split("/").joinToString("/") { seg ->

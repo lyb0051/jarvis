@@ -17,8 +17,8 @@ android {
         applicationId = "com.jarvis.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.5.0"
+        versionCode = 24
+        versionName = "0.5.1"
     }
 
     signingConfigs {
@@ -72,6 +72,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.alphacephei:vosk-android:0.3.75")
+    // 0.5.1: 무료 Gemini Transcribe Live 1(gemini-transcribe-live-1) 실시간 음성 인식 — WebSocket(BidiGenerateContent) 클라이언트
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 자비스의 눈: 폰 카메라 실시간 미리보기와 프레임 캡처 (나중에 안경 스트림도 같은 자리에 붙는다)
     implementation("androidx.camera:camera-core:1.4.1")

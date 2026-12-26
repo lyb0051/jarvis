@@ -121,6 +121,35 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private var voskModel: Model? = null
 
+    // ---------- 0.5.1 Gemini Transcribe Live 1 실시간 음성 인식 (무료 티어) ----------
+    /** 지금 Gemini Live 캡처가 돌고 있는지. */
+    @Volatile
+    private var geminiRunning = false
+
+    /** `setupComplete`를 받아 오디오를 보낼 수 있는 상태인지. */
+    @Volatile
+    private var geminiReady = false
+
+    private var geminiClient: GeminiLiveSttClient? = null
+    private var geminiReconnectCount = 0
+
+    /** 연속 실패·429 뒤 이 시각까지는 Gemini를 건너뛰고 오프라인 Vosk로 듣는다. */
+    private var geminiFallbackUntil = 0L
+
+    /** Vosk 폴백 사유(진단·설정 표시용). 받아쓴 원문은 절대 넣지 않는다. */
+    private var geminiFallbackReason = ""
+
+    /** interim(실시간) 호출어 후보의 연속 확인 상태 — 같은 문구가 연속 2회일 때만 발동(오호출 방지 최우선). */
+    private var geminiInterimWakeKey: String? = null
+    private var geminiInterimWakeCount = 0
+    private var geminiInterimWakeAt = 0L
+
+    /** 이번 명령 턴의 말을 Gemini Live가 받아 적었는지(그러면 한 번 더 REST 받아쓰기를 하지 않는다). */
+    private var turnFromGeminiLive = false
+
+    /** 오프라인 Vosk 모델을 압축 해제하는 중인지. */
+    private var voskLoading = false
+
     /** 우리가 직접 연 마이크와 Vosk 인식기. 원거리용 프리게인·음량 측정을 위해 직접 다룬다. */
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
@@ -552,6 +581,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         isCommandCapturing = false
         pendingPartialCommand = ""
         commandSubmittedThisTurn = false
+        turnFromGeminiLive = false
+        resetGeminiInterimWake()
+        geminiFallbackUntil = 0L
+        geminiFallbackReason = ""
+        _sttEngineLabel.value = "꺼짐"
+        _geminiLiveStatus.value = "꺼짐"
         mainHandler.removeCallbacksAndMessages(null)
         reactionInFlight = false
         stopWakeWordService()
@@ -563,36 +598,50 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun initVoskAndListen() {
-        if (voskModel != null) {
+        // 0.5.1: Gemini Live(자동·키 있음·온라인)면 오프라인 모델 압축 해제를 기다리지 않고 바로 듣기 시작한다.
+        // 오프라인 Vosk 모델은 폴백과 재연결 빈틈을 위해 뒤에서 준비해 둔다.
+        ensureVoskModelLoaded()
+        if (shouldUseGeminiLive() || voskModel != null) {
             startAmbientListening()
-            return
         }
+    }
+
+    /** 오프라인 Vosk 모델을 (아직 없으면) 압축 해제한다. 준비되면 지금 상태에 맞게 듣기를 시작한다. */
+    private fun ensureVoskModelLoaded() {
+        if (voskModel != null || voskLoading) return
+        voskLoading = true
         appendDiary("오프라인 한국어 호출어 모델 로딩 중...")
         StorageService.unpack(
             this,
             "model-ko",
             "model-dir",
             { unpackedModel ->
+                voskLoading = false
                 voskModel = unpackedModel
                 if (_isRunning.value) {
                     appendDiary("주변 소리 듣기 준비 완료")
-                    startAmbientListening()
+                    if (!geminiRunning) startAmbientListening()
                 }
             },
             { exception ->
+                voskLoading = false
                 appendDiary("Vosk 모델 로드 실패: ${exception.message}")
+                if (_isRunning.value && !geminiRunning) {
+                    mainHandler.postDelayed({
+                        if (_isRunning.value && !geminiRunning && !isCommandCapturing) startAmbientListening()
+                    }, GEMINI_FALLBACK_RETRY_MS)
+                }
             }
         )
     }
 
     /**
-     * 마이크를 열어 듣기 시작한다. 받아 적은 말에 "자비스"가 들어오면 그 순간 명령 모드로 넘어간다.
-     * Vosk 기본 리스너 대신 AudioRecord를 직접 다루는 이유는
-     * (1) AGC가 붙은 VOICE_RECOGNITION 입력을 쓰고, (2) 인식기에 넣기 전에 소리를 키우고(프리게인),
-     * (3) 지금 들어오는 음량을 화면에 보여 주기 위해서다.
+     * 마이크를 열어 듣기 시작한다(0.5.1 음성 인식 엔진 라우터).
+     *  · 자동(기본): 무료 Gemini Transcribe Live 1(실시간 WebSocket)로 호출어와 말을 받아 적고,
+     *    API 키가 없거나 인터넷이 끊기거나 연결이 연속 실패하면 오프라인 Vosk로 자동 폴백한다.
+     *  · 오프라인 Vosk만: 예전(0.5.0)처럼 Vosk 하나로 호출어·명령을 처리한다.
      */
     private fun startAmbientListening() {
-        val model = voskModel ?: return
         if (!_isRunning.value || isCommandCapturing || micYielded || isGoogleHandoffActive()) return
 
         stopWakeWordService()
@@ -600,6 +649,43 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             appendDiary("마이크 권한이 없어 듣지 못합니다")
             return
         }
+        if (shouldUseGeminiLive()) {
+            startGeminiLiveListening()
+            return
+        }
+        val model = voskModel
+        if (model == null) {
+            // 오프라인 모델이 아직 없으면 풀고, 준비되면 콜백이 다시 부른다.
+            ensureVoskModelLoaded()
+            return
+        }
+        startVoskListening(model)
+    }
+
+    /** 0.5.1: 지금 Gemini Transcribe Live 1로 들을 수 있는지. */
+    private fun shouldUseGeminiLive(): Boolean =
+        JarvisPrefs.getSttEngine(this) == JarvisPrefs.STT_ENGINE_AUTO &&
+            JarvisPrefs.getApiKey(this).isNotBlank() &&
+            hasNetworkConnection() &&
+            System.currentTimeMillis() >= geminiFallbackUntil
+
+    /** 지금 오프라인 Vosk로 듣는 까닭을 한 줄로. */
+    private fun voskActiveLabel(): String = when {
+        JarvisPrefs.getSttEngine(this) == JarvisPrefs.STT_ENGINE_VOSK -> "오프라인 Vosk (오프라인만 설정)"
+        JarvisPrefs.getApiKey(this).isBlank() -> "오프라인 Vosk 자동 폴백 (API 키 없음)"
+        !hasNetworkConnection() -> "오프라인 Vosk 자동 폴백 (인터넷 없음)"
+        geminiFallbackReason.isNotBlank() -> "오프라인 Vosk 자동 폴백 (${geminiFallbackReason.take(60)})"
+        System.currentTimeMillis() < geminiFallbackUntil -> "오프라인 Vosk 자동 폴백 (곧 Gemini 재시도)"
+        else -> "오프라인 Vosk"
+    }
+
+    /**
+     * 예전부터 쓰던 오프라인 Vosk 호출어·명령 경로.
+     * Vosk 기본 리스너 대신 AudioRecord를 직접 다루는 이유는
+     * (1) AGC가 붙은 VOICE_RECOGNITION 입력을 쓰고, (2) 인식기에 넣기 전에 소리를 키우고(프리게인),
+     * (3) 지금 들어오는 음량을 화면에 보여 주기 위해서다.
+     */
+    private fun startVoskListening(model: Model) {
         val sensitivity = JarvisPrefs.getSensitivity(this)
         val record = createAudioRecord()
         if (record == null) {
@@ -642,6 +728,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val flag = java.util.concurrent.atomic.AtomicBoolean(true)
         audioRecord = record
         captureFlag = flag
+        _sttEngineLabel.value = voskActiveLabel()
+        _geminiLiveStatus.value = if (geminiFallbackReason.isNotBlank()) {
+            "오프라인 폴백 (${geminiFallbackReason.take(80)})"
+        } else {
+            "사용 안 함 (오프라인 Vosk로 듣는 중)"
+        }
         _phase.value = JarvisState.WAKE_LISTENING
         captureThread = Thread(
             { captureLoop(recognition, record, sensitivity, agcEffect, nsEffect, flag) },
@@ -813,6 +905,494 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ==================================================================
+    // 0.5.1 Gemini Transcribe Live 1 (gemini-transcribe-live-1) 실시간 경로
+    //   · 16kHz mono PCM 100ms(1,600샘플=3,200바이트) 청크를 WebSocket으로 보낸다.
+    //   · 로컬 RMS 게이트: 조용한 구간은 보내지 않는다(무음 데이터·무료 한도 절약, 오호출 방지).
+    //     말이 시작되면 직전 0.5초 프리롤부터, 발화가 끝나면 1.0초 테일 무음을 보낸 뒤 audioStreamEnd.
+    //   · 60초 넘게 조용하면 서버 무활동(120초) 종료를 막기 위해 100ms 무음만 보낸다.
+    //   · 호출어는 '자비스·쟈비스·피크라·피클아·피클라' — final 즉시, interim은 같은 문구 연속 2회.
+    //     "자비스 오늘 날씨 어때"처럼 호출어 뒤에 말이 이어지면 그 뒤를 명령으로 나눠 처리한다.
+    //   · 재연결·시작 빈틈(geminiReady=false)에는 같은 마이크 PCM을 오프라인 Vosk가 인라인으로 이어받는다.
+    //   · 받아쓴 원문은 저장·기록하지 않는다(호출어 매칭 뒤 메모리에서 버린다).
+    // ==================================================================
+
+    /** Gemini Live 경로를 연다. 고정 민감도 값을 쓰는 Vosk와 같은 AGC·소음 억제를 적용한다. */
+    private fun startGeminiLiveListening() {
+        val key = JarvisPrefs.getApiKey(this)
+        if (key.isBlank()) {
+            // 키가 사라졌으면 라우터를 다시 통해 오프라인으로 듣는다.
+            startAmbientListening()
+            return
+        }
+        val sensitivity = JarvisPrefs.getSensitivity(this)
+        val record = createAudioRecord()
+        if (record == null) {
+            appendDiary("마이크를 열지 못했습니다 — 다른 앱이 쓰고 있으면 끝난 뒤 다시 시도합니다")
+            return
+        }
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            appendDiary("마이크를 시작하지 못했습니다: ${e.message}")
+            return
+        }
+        val agcEffect = createAgc(record)
+        // 0.4.8: 차 안처럼 시끄러운 곳 대비 — '멀리'가 아니면 폰의 소음 억제를 켠다.
+        val nsEffect = createNoiseSuppressor(record, enable = sensitivity != MicSensitivity.FAR)
+        val flag = java.util.concurrent.atomic.AtomicBoolean(true)
+        audioRecord = record
+        captureFlag = flag
+        geminiRunning = true
+        geminiReady = false
+        resetGeminiInterimWake()
+        _phase.value = JarvisState.WAKE_LISTENING
+        _sttEngineLabel.value = "Gemini Transcribe Live 1 (실시간)"
+        _geminiLiveStatus.value = "연결 중…"
+        val client = GeminiLiveSttClient(key, geminiLiveListener)
+        geminiClient = client
+        client.start()
+        captureThread = Thread(
+            { geminiCaptureLoop(client, record, sensitivity, agcEffect, nsEffect, flag) },
+            "jarvis-gemini-mic"
+        ).apply {
+            priority = Thread.NORM_PRIORITY + 2
+            start()
+        }
+    }
+
+    /** Gemini Live 클라이언트 콜백(메인 스레드). 연결 상태를 갱신하고 인식 결과를 처리한다. */
+    private val geminiLiveListener = object : GeminiLiveSttClient.Listener {
+        override fun onConnecting(reconnectCount: Int) {
+            geminiReady = false
+            geminiReconnectCount = reconnectCount
+            _geminiLiveStatus.value = if (reconnectCount > 0) "재연결 중… (#$reconnectCount)" else "연결 중…"
+        }
+
+        override fun onReady(resumed: Boolean, reconnectCount: Int) {
+            geminiReady = true
+            geminiReconnectCount = reconnectCount
+            resetGeminiInterimWake()
+            _geminiLiveStatus.value = "연결됨" + (if (resumed) " (세션 재개)" else "") + " · 재연결 ${reconnectCount}회"
+        }
+
+        override fun onGoAway(timeLeft: String?) {
+            val left = timeLeft?.takeIf { it.isNotBlank() }?.let { " · 남은 시간 $it" } ?: ""
+            _geminiLiveStatus.value = "곧 재연결 (goAway$left)"
+        }
+
+        override fun onInterim(text: String) {
+            if (_isRunning.value) handleGeminiTranscript(text, isFinal = false)
+        }
+
+        override fun onFinal(text: String) {
+            if (_isRunning.value) handleGeminiTranscript(text, isFinal = true)
+        }
+
+        override fun onFailure(reason: String, retryInMs: Long?, reconnectCount: Int) {
+            geminiReady = false
+            geminiReconnectCount = reconnectCount
+            val safe = GeminiLiveSttClient.maskKey(reason).take(100)
+            _geminiLiveStatus.value = "연결 오류: $safe (#$reconnectCount/${GeminiLiveSttClient.MAX_CONSECUTIVE_FAILURES}" +
+                (if (retryInMs != null) ", ${retryInMs / 1000}초 뒤 재시도" else "") + ")"
+        }
+
+        override fun onGivingUp(reason: String, reconnectCount: Int) {
+            val safe = GeminiLiveSttClient.maskKey(reason).take(100)
+            geminiFallbackReason = safe
+            geminiFallbackUntil = System.currentTimeMillis() + GEMINI_FALLBACK_RETRY_MS
+            appendDiary("Gemini Live 연결 실패 — 오프라인 Vosk로 전환 (60초 뒤 다시 시도)")
+            _geminiLiveStatus.value = "오프라인 폴백 (연결 실패: $safe)"
+            // 캐처 루프를 내리고 300ms 뒤 라우터로 다시 듣는다(지금은 Vosk 폴백).
+            stopWakeWordService()
+            mainHandler.removeCallbacks(geminiRetryRunnable)
+            mainHandler.postDelayed(geminiRetryRunnable, GEMINI_FALLBACK_RETRY_MS)
+            mainHandler.postDelayed({
+                if (_isRunning.value && !isCommandCapturing && !micYielded && !isGoogleHandoffActive()) {
+                    startAmbientListening()
+                }
+            }, 300L)
+        }
+
+        override fun onNote(note: String) {
+            _geminiLiveStatus.value = GeminiLiveSttClient.maskKey(note).take(120)
+        }
+    }
+
+    /** 60초 뒤 Gemini Live를 다시 시도한다(그동안은 오프라인 Vosk로 듣는다). */
+    private val geminiRetryRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!_isRunning.value) return
+            if (JarvisPrefs.getSttEngine(this@JarvisService) != JarvisPrefs.STT_ENGINE_AUTO ||
+                JarvisPrefs.getApiKey(this@JarvisService).isBlank() ||
+                !hasNetworkConnection()
+            ) {
+                mainHandler.postDelayed(this, GEMINI_FALLBACK_RETRY_MS)
+                return
+            }
+            geminiFallbackUntil = 0L
+            geminiFallbackReason = ""
+            if (isCommandCapturing || micYielded || isGoogleHandoffActive() ||
+                _phase.value == JarvisState.THINKING || _phase.value == JarvisState.SPEAKING
+            ) {
+                mainHandler.postDelayed(this, GEMINI_FALLBACK_RETRY_MS)
+                return
+            }
+            startAmbientListening()
+        }
+    }
+
+    /**
+     * Gemini Live 오디오 캐처 루프 — 20ms 프레임을 모아 100ms 덩어리로 보낸다.
+     * 게이트·프리롤·테일·audioStreamEnd·60초 무음 킵얼라이브는 위 주석의 전략을 따른다.
+     */
+    private fun geminiCaptureLoop(
+        client: GeminiLiveSttClient,
+        record: AudioRecord,
+        sensitivity: MicSensitivity,
+        agcEffect: AutomaticGainControl?,
+        nsEffect: NoiseSuppressor?,
+        running: java.util.concurrent.atomic.AtomicBoolean
+    ) {
+        val frame = ShortArray(GEMINI_FRAME_SAMPLES)
+        val frameBytes = ByteArray(GEMINI_FRAME_SAMPLES * 2)
+        val chunkBytes = ByteArray(GEMINI_CHUNK_FRAMES * GEMINI_FRAME_SAMPLES * 2)
+        val preroll = Array(GEMINI_PREROLL_CHUNKS) { ByteArray(chunkBytes.size) }
+        var prerollHead = 0
+        var prerollCount = 0
+        var chunkFill = 0
+        var chunkSamples = 0
+        var sumSqChunk = 0.0
+        var maxAbsChunk = 0
+        var streaming = false
+        var tailChunksLeft = 0
+        var lastSentAt = 0L
+        var lastLevelAt = 0L
+        var quietFrames = 100
+        // 재연결·시작 빈틈 폴백: Gemini가 준비되기 전까지 같은 PCM을 오프라인 Vosk가 계속 받는다.
+        var fallbackRecognizer: Recognizer? = null
+        val fallbackBytes = ByteArray(GEMINI_FRAME_SAMPLES * 2)
+        val gain = sensitivity.gain
+        val gate = sensitivity.gateRms
+        try {
+            while (running.get() && _isRunning.value) {
+                val read = record.read(frame, 0, frame.size)
+                if (read <= 0) {
+                    if (read < 0) break
+                    continue
+                }
+                val nowMs = System.currentTimeMillis()
+                var sumSq = 0.0
+                var maxAbs = 0
+                for (i in 0 until read) {
+                    val v = frame[i].toDouble()
+                    sumSq += v * v
+                    val s = frame[i].toInt()
+                    val abs = if (s < 0) -s else s
+                    if (abs > maxAbs) maxAbs = abs
+                    frameBytes[i * 2] = (s and 0xFF).toByte()
+                    frameBytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+                }
+                // 범블비 클립용 링버퍼 — Vosk 루프와 같은 규칙
+                val rms = Math.sqrt(sumSq / read)
+                val quiet = rms < maxOf(gate, CLIP_VAD_RMS)
+                if (quiet) {
+                    quietFrames++
+                } else {
+                    if (quietFrames >= 6) voiceRing.utteranceStart = voiceRing.position()
+                    quietFrames = 0
+                }
+                voiceRing.write(frame, read)
+                // ---- 재연결·시작 빈틈 폴백: Gemini가 준비되지 않았으면 오프라인 Vosk가 호출어를 받는다 ----
+                if (!client.isReady()) {
+                    val model = voskModel
+                    if (model != null) {
+                        if (fallbackRecognizer == null) {
+                            fallbackRecognizer = try {
+                                Recognizer(model, SAMPLE_RATE.toFloat()).also { it.setWords(true) }
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        val rec = fallbackRecognizer
+                        if (rec != null) {
+                            val silent = rms < gate
+                            for (i in 0 until read) {
+                                var v = frame[i].toInt()
+                                if (gain != 1.0f) v = (v * gain).toInt().coerceIn(-32768, 32767)
+                                if (silent) v = 0
+                                fallbackBytes[i * 2] = (v and 0xFF).toByte()
+                                fallbackBytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                            }
+                            val finished = try {
+                                rec.acceptWaveForm(fallbackBytes, read * 2)
+                            } catch (_: Exception) {
+                                false
+                            }
+                            val json = if (finished) {
+                                try {
+                                    rec.result
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            } else {
+                                try {
+                                    rec.partialResult
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            }
+                            mainHandler.post {
+                                if (running.get()) handleCaptureJson(json, finished)
+                            }
+                        }
+                    }
+                } else if (fallbackRecognizer != null) {
+                    // Gemini가 다시 연결됐다 — 빈틈 폴백 Vosk는 내린다.
+                    try {
+                        fallbackRecognizer?.close()
+                    } catch (_: Exception) {
+                    }
+                    fallbackRecognizer = null
+                }
+                val dst = chunkFill * GEMINI_FRAME_SAMPLES * 2
+                if (dst + read * 2 <= chunkBytes.size) {
+                    System.arraycopy(frameBytes, 0, chunkBytes, dst, read * 2)
+                }
+                sumSqChunk += sumSq
+                chunkSamples += read
+                if (maxAbs > maxAbsChunk) maxAbsChunk = maxAbs
+                chunkFill++
+                if (chunkFill < GEMINI_CHUNK_FRAMES) continue
+                // ---- 100ms 덩어리 완성 ----
+                if (nowMs - lastLevelAt >= 100L) {
+                    lastLevelAt = nowMs
+                    val normalized = (maxAbsChunk / 32768f).coerceIn(0f, 1f)
+                    mainHandler.post { _inputLevel.value = normalized }
+                }
+                val chunkRms = if (chunkSamples > 0) Math.sqrt(sumSqChunk / chunkSamples) else 0.0
+                val speech = chunkRms >= GEMINI_AUDIO_GATE_RMS
+                chunkFill = 0
+                sumSqChunk = 0.0
+                chunkSamples = 0
+                maxAbsChunk = 0
+                if (!streaming) {
+                    if (speech) {
+                        // 말 시작 — 직전 0.5초 프리롤(조용한 구간)을 먼저 보내 첫 음절이 잘리지 않게 한다.
+                        for (k in 0 until prerollCount) {
+                            val idx = (prerollHead - prerollCount + k + GEMINI_PREROLL_CHUNKS * 2) % GEMINI_PREROLL_CHUNKS
+                            if (client.sendAudio(preroll[idx])) lastSentAt = nowMs
+                        }
+                        prerollCount = 0
+                        if (client.sendAudio(chunkBytes)) lastSentAt = nowMs
+                        streaming = true
+                        tailChunksLeft = GEMINI_TAIL_CHUNKS
+                    } else {
+                        System.arraycopy(chunkBytes, 0, preroll[prerollHead], 0, chunkBytes.size)
+                        prerollHead = (prerollHead + 1) % GEMINI_PREROLL_CHUNKS
+                        if (prerollCount < GEMINI_PREROLL_CHUNKS) prerollCount++
+                        // 서버 무활동(120초) 종료 방지: 60초 넘게 아무것도 안 보냈으면 100ms 무음만 보낸다.
+                        if (client.isReady() && nowMs - lastSentAt >= GEMINI_KEEPALIVE_MS) {
+                            if (client.sendAudio(ByteArray(chunkBytes.size))) {
+                                client.sendAudioStreamEnd()
+                                lastSentAt = nowMs
+                            }
+                        }
+                    }
+                } else {
+                    if (client.sendAudio(chunkBytes)) lastSentAt = nowMs
+                    if (speech) {
+                        tailChunksLeft = GEMINI_TAIL_CHUNKS
+                    } else {
+                        // 발화 끝 — 1.0초 테일 무음을 더 보낸 뒤 스트림을 닫아 서버가 문장을 확정하게 한다.
+                        tailChunksLeft--
+                        if (tailChunksLeft <= 0) {
+                            client.sendAudioStreamEnd()
+                            streaming = false
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                mainHandler.post { appendDiary("마이크 입력 오류: ${e.message}") }
+            }
+        } finally {
+            val unexpectedStop = running.get()
+            running.set(false)
+            try {
+                fallbackRecognizer?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                client.stop()
+            } catch (_: Exception) {
+            }
+            if (geminiClient === client) {
+                geminiClient = null
+                geminiRunning = false
+                geminiReady = false
+            }
+            try {
+                agcEffect?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                nsEffect?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                record.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            if (audioRecord === record) {
+                audioRecord = null
+                captureFlag = null
+            }
+            mainHandler.post { _inputLevel.value = 0f }
+            // 누가 멈추라고 하지 않았는데 끝났으면(오류 등) 1초 뒤 스스로 다시 살아난다.
+            if (unexpectedStop && _isRunning.value && !micYielded && !isGoogleHandoffActive()) {
+                mainHandler.postDelayed({
+                    if (_isRunning.value && !isCommandCapturing && !micYielded && !isGoogleHandoffActive()) {
+                        startAmbientListening()
+                    }
+                }, 1000L)
+            }
+        }
+    }
+
+    /** 발동 직후 interim 확인 상태를 비운다. */
+    private fun resetGeminiInterimWake() {
+        geminiInterimWakeKey = null
+        geminiInterimWakeCount = 0
+        geminiInterimWakeAt = 0L
+    }
+
+    /** interim(실시간) 호출어 후보 — 같은 문구가 연속 [GeminiWakeMatcher.INTERIM_CONFIRM_COUNT]회 확인돼야 발동. */
+    private fun confirmGeminiInterimWake(compact: String, now: Long): Boolean {
+        val same = geminiInterimWakeKey == compact &&
+            now - geminiInterimWakeAt <= GeminiWakeMatcher.INTERIM_CONFIRM_WINDOW_MS
+        geminiInterimWakeCount = if (same) geminiInterimWakeCount + 1 else 1
+        geminiInterimWakeKey = compact
+        geminiInterimWakeAt = now
+        if (geminiInterimWakeCount >= GeminiWakeMatcher.INTERIM_CONFIRM_COUNT) {
+            resetGeminiInterimWake()
+            return true
+        }
+        return false
+    }
+
+    /** "헤이 구글"·"오케이 구글"(띄어쓰기 무시) — 들리면 구글 어시스턴트에 마이크를 양보한다. */
+    private fun containsGoogleHotwordLoose(text: String): Boolean {
+        if (GOOGLE_HOTWORDS.any { text.contains(it) }) return true
+        val compact = text.replace(WHITESPACE_REGEX, "")
+        return GOOGLE_HOTWORDS.any { compact.contains(it.replace(" ", "")) }
+    }
+
+    /** Gemini Live가 호출어를 확인했다 — '띵' 소리와 함께 명령 받기 시작(이번 턴은 실시간 받아쓰기). */
+    private fun wakeFromGeminiLive() {
+        beginCommandCapture(fromGeminiLive = true)
+    }
+
+    /**
+     * Gemini Transcribe Live 1이 받아 적은 말을 처리한다(원문은 메모리 매칭에만 쓰고 저장·기록하지 않는다).
+     *  · 호출어는 공백·양끝 구두점을 지운 전체 문장이 '자비스·쟈비스·피크라·피클아·피클라'일 때만:
+     *    final(확정)은 즉시, interim(실시간)은 같은 문구가 연속 2회일 때만 발동한다.
+     *  · "자비스 오늘 날씨 어때"처럼 호출어로 시작하고 말이 이어지면 그 뒤를 명령으로 쓴다.
+     *  · 호출어 확인 뒤 명령 턴에서는 interim은 적응형 말 끝 대기(650/900/1800ms)로 조기 실행, final은 즉시 확정한다.
+     */
+    private fun handleGeminiTranscript(text: String, isFinal: Boolean) {
+        if (!_isRunning.value) return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val compact = GeminiWakeMatcher.normalize(clean)
+        if (compact.isEmpty()) return
+        val now = System.currentTimeMillis()
+
+        if (!isCommandCapturing) {
+            if (containsGoogleHotwordLoose(clean)) {
+                pauseForGoogleAssistant()
+                return
+            }
+            if (GeminiWakeMatcher.isWakeOnly(compact)) {
+                if (isFinal) {
+                    resetGeminiInterimWake()
+                    wakeFromGeminiLive()
+                } else if (confirmGeminiInterimWake(compact, now)) {
+                    wakeFromGeminiLive()
+                }
+                return
+            }
+            val rest = GeminiWakeMatcher.splitWakePrefix(clean)
+            if (rest != null) {
+                if (rest.isEmpty()) {
+                    // 호출어만 다시 들린 interim(예: "자비스") — 카운트는 위에서 처리됐다.
+                    if (!isFinal) resetGeminiInterimWake()
+                    return
+                }
+                // "자비스 오늘 날씨 어때" — 호출어 뒤 명령이 바로 이어진 한 문장
+                val usable = rest.length >= 2 || END_SILENCE_CLEAR_COMMAND_WORDS.contains(rest)
+                if (isFinal) {
+                    resetGeminiInterimWake()
+                    wakeFromGeminiLive()
+                    if (usable) submitCommand(rest) else noteCommandPartial(rest)
+                } else if (usable) {
+                    resetGeminiInterimWake()
+                    wakeFromGeminiLive()
+                    noteCommandPartial(rest)
+                }
+                return
+            }
+            // 호출어가 아닌 interim은 연속 확인을 끊고 버린다(메모리에서 바로 폐기).
+            if (!isFinal) {
+                resetGeminiInterimWake()
+                return
+            }
+            resetGeminiInterimWake()
+            if (compact.length >= 2 && !NOISE_WORDS.contains(compact)) {
+                // 주변에 들린 말 — "먼저 말 걸기"가 쓰는 2분 메모리 버퍼에만 남긴다(디스크·로그·일기 저장 없음).
+                if (JarvisPrefs.getReaction(this) != AmbientReaction.OFF) {
+                    rememberAmbient(clean)
+                    if (compact.length >= AMBIENT_MIN_EVENT_CHARS) onAmbientEvent(TRIGGER_SOUND)
+                }
+            }
+            // '호출어 없이 대답'을 직접 켠 경우에만 말 전체를 명령으로 본다.
+            if (!JarvisPrefs.isWakeWordRequired(this) && compact.length >= 2) {
+                isCommandCapturing = true
+                wakeWordConfirmed = true
+                turnFromGeminiLive = true
+                submitCommand(clean, viaWakeWord = false)
+            }
+            return
+        }
+
+        // ---- 호출어 확인 뒤: 명령을 받는 중 ----
+        if (!wakeWordConfirmed || commandSubmittedThisTurn) return
+        val prefixed = GeminiWakeMatcher.splitWakePrefix(clean)
+        if (prefixed != null && prefixed.isEmpty()) {
+            // 호출어만 다시 들린 것 — 명령이 아니다.
+            return
+        }
+        val command = prefixed ?: clean
+        if (command.isEmpty()) return
+        if (command.length < 2 && !END_SILENCE_CLEAR_COMMAND_WORDS.contains(command)) return
+        if (NOISE_WORDS.contains(GeminiWakeMatcher.normalize(command))) return
+        turnFromGeminiLive = true
+        if (isFinal) {
+            submitCommand(command)
+        } else {
+            noteCommandPartial(command)
+        }
+    }
+
     /** Vosk 결과를 기존 호출어·주변인식 로직으로 넘긴다(예전 리스너와 동일한 순서). */
     private fun handleCaptureJson(json: String?, isFinal: Boolean) {
         if (!isFinal) {
@@ -867,6 +1447,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun stopWakeWordService() {
         captureFlag?.set(false)
         captureFlag = null
+        // 0.5.1: Gemini Live 스트림도 함께 내린다(Vosk·Gemini 둘 중 돌고 있는 쪽을 모두 정리).
+        val client = geminiClient
+        geminiClient = null
+        geminiRunning = false
+        geminiReady = false
+        try {
+            client?.stop()
+        } catch (_: Exception) {
+        }
         val record = audioRecord
         audioRecord = null
         if (record != null) {
@@ -883,6 +1472,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         isCommandCapturing = false
         wakeWordConfirmed = false
         wakeUtteranceOpen = false
+        turnFromGeminiLive = false
+        resetGeminiInterimWake()
         clearPendingPartialCommand()
         commandSubmittedThisTurn = false
         replyStreamActive = false
@@ -1010,11 +1601,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun containsWakeWord(text: String): Boolean = findWakeWord(text) >= 0
 
     /** 호출어만 듣고 명령을 기다리기 시작한다. [COMMAND_TIMEOUT_MS] 동안 말이 없으면 조용히 복귀. */
-    private fun beginCommandCapture() {
+    private fun beginCommandCapture(fromGeminiLive: Boolean = false) {
         if (isCommandCapturing) return
         isCommandCapturing = true
         wakeWordConfirmed = true
-        wakeUtteranceOpen = true
+        // Vosk는 호출어를 다른 단어로 고쳐 적는 경우가 있어 같은 발화의 첫 단어를 버리는데,
+        // Gemini Live가 깨운 턴은 다음 발화가 곧 명령이므로 그 규칙을 끈다.
+        wakeUtteranceOpen = !fromGeminiLive
+        // 0.5.1: 이번 턴 말을 Gemini Live가 이미 받아 적었는지 — 그러면 REST 받아쓰기를 한 번 더 하지 않는다.
+        turnFromGeminiLive = fromGeminiLive
         // 0.5.0: 호출어를 듣자마자 '띵'이 들리도록 다른 준비보다 먼저 소리를 낸다.
         playWakeTone()
         // 0.4.8: 이 지점부터의 목소리를 Gemini에게 받아쓰게 하려고 위치를 기억한다(호출어 포함 — 받아쓸 때 뺀다).
@@ -1111,7 +1706,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         clearPendingPartialCommand()
         isCommandCapturing = true
         _phase.value = JarvisState.THINKING
-        if (viaWakeWord && geminiSttReady()) {
+        if (viaWakeWord && !turnFromGeminiLive && geminiSttReady()) {
             transcribeAndHandle(command) // 목소리를 먼저 잘라 간 다음
             playFiller(command) // 맞장구로 받아쓰기·생각하는 틈을 메운다
         } else {
@@ -1245,15 +1840,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private val commandTimeoutRunnable = Runnable {
         if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING &&
-            geminiSttReady() && wakeWordConfirmed && !commandSubmittedThisTurn
+            wakeWordConfirmed && !commandSubmittedThisTurn && pendingPartialCommand.isNotBlank() &&
+            (turnFromGeminiLive || geminiSttReady())
         ) {
-            // 시끄러워서 Vosk가 말 끝을 못 잡았어도, 호출어 뒤 소리를 Gemini에게 맡겨 본다.
+            // 시끄러워서 말 끝을 못 잡았어도, 호출어 뒤 소리를 Gemini에게 맡겨 본다.
             submitCommand(pendingPartialCommand, viaWakeWord = true)
             return@Runnable
         }
         if (_isRunning.value && _phase.value == JarvisState.COMMAND_LISTENING) {
             isCommandCapturing = false
             wakeWordConfirmed = false
+            turnFromGeminiLive = false
             clearPendingPartialCommand()
             commandSubmittedThisTurn = false
             _phase.value = JarvisState.WAKE_LISTENING
@@ -2307,6 +2904,20 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val SAMPLE_RATE = 16000
         const val CAPTURE_SAMPLES = 1600
 
+        // ---------- 0.5.1 Gemini Transcribe Live 1 실시간 엔진 ----------
+        /** Gemini 경로 오디오 게이트: 16kHz mono PCM 20ms=320샘플, 100ms(5프레임=3,200B) 덩어리. */
+        const val GEMINI_FRAME_SAMPLES = 320
+        const val GEMINI_CHUNK_FRAMES = 5
+
+        /** 피크라 e6d2e65 실기 검증값(2026-12-26) — 잠금 화면·작은 목소리(RMS 18~44)까지 실린다. */
+        const val GEMINI_AUDIO_GATE_RMS = 22.0
+        const val GEMINI_PREROLL_CHUNKS = 5
+        const val GEMINI_TAIL_CHUNKS = 10
+        const val GEMINI_KEEPALIVE_MS = 60_000L
+
+        /** Gemini 연결을 연속 실패해 오프라인 Vosk로 내려갔을 때, 다시 시도하기까지 기다리는 시간. */
+        const val GEMINI_FALLBACK_RETRY_MS = 60_000L
+
         /** 기기 기본 TTS 대신 Google TTS를 먼저 쓴다(한국어 neural 음성). */
         const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
 
@@ -2619,6 +3230,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         /** 지금 들어오는 마이크 음량(0~1). 화면의 음량 막대가 쓴다. */
         private val _inputLevel = MutableStateFlow(0f)
         val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
+
+        /** 0.5.1: 설정 화면에 보여 줄 지금 듣는 엔진과 Gemini Live 연결 상태. */
+        private val _sttEngineLabel = MutableStateFlow("꺼짐")
+        val sttEngineLabel: StateFlow<String> = _sttEngineLabel.asStateFlow()
+
+        private val _geminiLiveStatus = MutableStateFlow("꺼짐")
+        val geminiLiveStatus: StateFlow<String> = _geminiLiveStatus.asStateFlow()
 
         /** 자비스 앱 화면이 보이는 중인지. MainActivity가 onStart/onStop에서 갱신한다. */
         @Volatile

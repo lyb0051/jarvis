@@ -28,6 +28,7 @@ object JarvisPrefs {
     private const val KEY_VOICE_CLIPS = "voice_clips"
     private const val KEY_PAUSE_MEDIA = "pause_during_media"
     private const val KEY_GEMINI_STT = "gemini_stt"
+    private const val KEY_STT_ENGINE = "stt_engine_v1"
     private const val KEY_FILLERS = "fillers"
     private const val KEY_CAMERA_MODE = "camera_mode"
     const val CAMERA_ALWAYS = "always"
@@ -269,6 +270,28 @@ object JarvisPrefs {
 
     fun setGeminiStt(context: Context, on: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_GEMINI_STT, on).apply()
+    }
+
+    // ---------- 0.5.1 음성 인식 엔진 ----------
+
+    /** 자동(기본): 무료 Gemini Transcribe Live 1(실시간) → 안 되면 오프라인 Vosk 폴백. */
+    const val STT_ENGINE_AUTO = "auto"
+
+    /** 오프라인 Vosk만(예전 0.5.0 방식). */
+    const val STT_ENGINE_VOSK = "vosk"
+
+    fun getSttEngine(context: Context): String {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_STT_ENGINE, null)
+        return if (raw == STT_ENGINE_VOSK) STT_ENGINE_VOSK else STT_ENGINE_AUTO
+    }
+
+    fun setSttEngine(context: Context, engine: String) {
+        val value = if (engine == STT_ENGINE_VOSK) STT_ENGINE_VOSK else STT_ENGINE_AUTO
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STT_ENGINE, value)
+            .apply()
     }
 
     /** 0.4.8: 카메라 보는 방식. 기본은 '필요할 때만'(부를 때·일이 생길 때 한 장, 그 뒤 3분만 계속). */

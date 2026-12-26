@@ -984,6 +984,66 @@ fun SettingsPanel(
             )
         }
 
+        SettingTitle("음성 인식 엔진")
+        var sttEngine by remember { mutableStateOf(JarvisPrefs.getSttEngine(context)) }
+        val engineLabel by JarvisService.sttEngineLabel.collectAsState()
+        val geminiLiveStatus by JarvisService.geminiLiveStatus.collectAsState()
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = sttEngine == JarvisPrefs.STT_ENGINE_AUTO,
+                onClick = {
+                    sttEngine = JarvisPrefs.STT_ENGINE_AUTO
+                    JarvisPrefs.setSttEngine(context, sttEngine)
+                    JarvisService.refreshTiming(context)
+                },
+                label = { Text("자동 (Gemini Live)", fontSize = 12.sp) }
+            )
+            FilterChip(
+                selected = sttEngine == JarvisPrefs.STT_ENGINE_VOSK,
+                onClick = {
+                    sttEngine = JarvisPrefs.STT_ENGINE_VOSK
+                    JarvisPrefs.setSttEngine(context, sttEngine)
+                    JarvisService.refreshTiming(context)
+                },
+                label = { Text("오프라인 Vosk만", fontSize = 12.sp) }
+            )
+        }
+        SettingHint(
+            "자동(기본): 무료 Gemini Transcribe Live 1(실시간)로 '자비스'·'피크라' 호출어와 말을 받아 적어요. " +
+                "API 키가 없거나 인터넷이 끊기거나 연결이 실패하면 오프라인 Vosk가 이어받아요."
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text("지금 듣는 중: $engineLabel", color = Stark.Arc, fontSize = 12.sp)
+        Text("Gemini Live 상태: $geminiLiveStatus", color = Stark.TextDim, fontSize = 12.sp)
+        Spacer(modifier = Modifier.height(6.dp))
+        var liveTestMsg by remember { mutableStateOf("") }
+        var liveTesting by remember { mutableStateOf(false) }
+        OutlinedButton(
+            onClick = {
+                val key = JarvisPrefs.getApiKey(context)
+                if (key.isBlank()) {
+                    liveTestMsg = "✗ API 키가 없어요. 위 [API 키]에서 먼저 넣어 주세요."
+                } else {
+                    liveTesting = true
+                    liveTestMsg = "연결 확인 중..."
+                    GeminiLiveSttClient.testConnection(key) { ok, message ->
+                        liveTesting = false
+                        liveTestMsg = (if (ok) "✓ " else "✗ ") + message
+                    }
+                }
+            },
+            enabled = !liveTesting
+        ) {
+            Text("Gemini Live 연결 테스트")
+        }
+        if (liveTestMsg.isNotBlank()) {
+            Text(
+                liveTestMsg,
+                color = if (liveTestMsg.startsWith("✓")) Stark.Arc else Stark.Gold,
+                fontSize = 12.sp
+            )
+        }
+
         Spacer(modifier = Modifier.height(12.dp))
         var geminiStt by remember { mutableStateOf(JarvisPrefs.isGeminiStt(context)) }
         Row(
@@ -991,8 +1051,8 @@ fun SettingsPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("정확한 받아쓰기 (Gemini)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                SettingHint("'자비스'·'피크라' 뒤에 한 말을 Gemini가 받아 적어요. 차 안처럼 시끄러워도 잘 알아들어요. 대신 대답이 1초쯤 늦어요")
+                Text("정확한 받아쓰기 (Gemini · 오프라인 Vosk로 들을 때)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("'자비스'·'피크라' 뒤에 한 말을 Gemini가 한 번 더 받아 적어요. 차 안처럼 시끄러워도 잘 알아들어요. Gemini Live로 들을 때는 이미 실시간으로 받아 적으므로 이 설정을 쓰지 않아요")
             }
             Switch(
                 checked = geminiStt,

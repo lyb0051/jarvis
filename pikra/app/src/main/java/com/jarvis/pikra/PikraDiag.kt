@@ -61,7 +61,8 @@ object PikraDiag {
             "Vosk 문법 상태: ${PikraState.voskGrammarState.ifBlank { "(아직 없음)" }}",
             voskHeardLine(now),
             "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}",
-            "통화 판정: ${PikraState.callStateDiag.ifBlank { "(아직 없음)" }}"
+            "통화 판정: ${PikraState.callStateDiag.ifBlank { "(아직 없음)" }}",
+            "안경 볼륨·모드(0x73 0x12): ${GlassesManager.volumeModeShortText(now)}"
         )
     }
 
@@ -288,6 +289,10 @@ object PikraDiag {
         sb.appendLine("배터리: $gbatt · 원문: ${GlassesManager.batteryRawHex.ifBlank { "-" }}")
         sb.appendLine("마지막 안경 명령: ${GlassesManager.lastActionText.ifBlank { "-" }} (${GlassesManager.lastTxName.ifBlank { "-" }}) ${GlassesManager.lastTxHex.ifBlank { "" }}")
         sb.appendLine("마지막 notify: ${GlassesManager.lastNotifyHex.ifBlank { "-" }} (${GlassesManager.lastNotifyAt})")
+        sb.appendLine(
+            "볼륨·모드(마지막 0x73 0x12): ${GlassesManager.volumeModeDiagText()}" +
+                if (GlassesManager.lastVolumeModeHex.isNotBlank()) " · ${GlassesManager.lastVolumeModeHex}" else ""
+        )
         val gbtnAt = GlassesManager.lastButtonAt
         val gbtnAction = PikraState.lastGlassesButtonNote.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
         sb.appendLine(

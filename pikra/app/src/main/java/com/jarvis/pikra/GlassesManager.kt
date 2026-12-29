@@ -169,6 +169,21 @@ object GlassesManager {
     @Volatile var lastPhotoEventAt: Long = 0L
     @Volatile var lastPhotoEventHex: String = ""
 
+    /**
+     * 마지막으로 받은 `0x73 0x12` 볼륨·모드 프레임의 값(진단 근거용).
+     * 2026-12-29: 종료 차임이 `출력=블루투스(A2DP)(W630_3224)`로 나갔는데도 안경에서 안 들려,
+     * 통화 직후 안경이 통화 모드(02)에 머물러 A2DP 미디어 소리를 내지 않는지 확인하려고 보관한다.
+     */
+    @Volatile var lastVolumeModeAt: Long = 0L
+    @Volatile var lastVolumeMode: Int = -1
+    @Volatile var lastMusicCur: Int = -1
+    @Volatile var lastMusicMax: Int = -1
+    @Volatile var lastCallCur: Int = -1
+    @Volatile var lastCallMax: Int = -1
+    @Volatile var lastSysCur: Int = -1
+    @Volatile var lastSysMax: Int = -1
+    @Volatile var lastVolumeModeHex: String = ""
+
     /** 안경 BLE 알림 구독이 끝나 실제로 연결된 순간 콜백 — 매일 자동 가져오기 트리거용. */
     @Volatile var onConnected: (() -> Unit)? = null
 
@@ -1124,6 +1139,15 @@ object GlassesManager {
                     val sysCur = payload[12].toInt() and 0xFF
                     val sysMax = payload[11].toInt() and 0xFF
                     val mode = payload[13].toInt() and 0xFF
+                    lastVolumeModeAt = System.currentTimeMillis()
+                    lastVolumeMode = mode
+                    lastMusicCur = musicCur
+                    lastMusicMax = musicMax
+                    lastCallCur = callCur
+                    lastCallMax = callMax
+                    lastSysCur = sysCur
+                    lastSysMax = sysMax
+                    lastVolumeModeHex = hex.take(120)
                     appendLog(
                         "${nowTime()} 수신 0x73 0x12: [음악=$musicCur/$musicMax 통화=$callCur/$callMax 시스템=$sysCur/$sysMax 모드=${"%02X".format(mode)}] ${hex.take(120)}"
                     )
@@ -1310,6 +1334,27 @@ object GlassesManager {
         wifiPass = ""
         wifiIp = ""
         lastWifiErrorCode = -1
+    }
+
+    /**
+     * 마지막 `0x73 0x12` 볼륨·모드 값 한 줄(짧은 진단용). 예: "모드=02 · 음악=6/16 · 통화=7/16 · 시스템=8/16 (3초 전)"
+     * 받은 적이 없으면 "(아직 없음)".
+     */
+    fun volumeModeShortText(now: Long = System.currentTimeMillis()): String {
+        val at = lastVolumeModeAt
+        if (at <= 0L) return "(아직 없음)"
+        val mode = if (lastVolumeMode >= 0) "%02X".format(lastVolumeMode) else "??"
+        val ago = ((now - at) / 1000L).coerceAtLeast(0L)
+        return "모드=$mode · 음악=${lastMusicCur}/${lastMusicMax} · 통화=${lastCallCur}/${lastCallMax}" +
+            " · 시스템=${lastSysCur}/${lastSysMax} (${ago}초 전)"
+    }
+
+    /** 진단 카드용 — 마지막 `0x73 0x12` 받은 시각과 값을 함께 보여 준다. */
+    fun volumeModeDiagText(now: Long = System.currentTimeMillis()): String {
+        val at = lastVolumeModeAt
+        if (at <= 0L) return "(아직 없음)"
+        val time = SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date(at))
+        return "$time — ${volumeModeShortText(now)}"
     }
 
     /**

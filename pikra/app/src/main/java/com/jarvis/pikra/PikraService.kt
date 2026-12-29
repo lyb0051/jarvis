@@ -1827,13 +1827,15 @@ class PikraService : Service() {
     )
 
     /**
-     * 통화 종료 차임 PCM — 시작 차임의 반대 순서인 E6(1318.5Hz) → C6(1046.5Hz) 하행 두 음, 400ms.
+     * 통화 종료 차임 PCM — 세 음 "딩, 딩, 딩동": E6(1318.5Hz) 짧게 → E6 짧게 → C6(1046.5Hz) 길게, 700ms.
+     * 2026-12-29 영빈님: "신호음 같은 거 딩. 딩, 딩동 이러면서. 전화가 꺼지는 소리." — 두 음 차임을 세 음으로.
      * 시작 차임과 같은 합성 방식·같은 피크·같은 페이드아웃이라 귀로 구분된다.
      */
     private fun buildEndChime(): ShortArray = buildChime(
         notes = arrayOf(
-            Triple(0, 230, 1318.5),
-            Triple(120, 280, 1046.5)
+            Triple(0, 130, 1318.5),
+            Triple(170, 130, 1318.5),
+            Triple(340, 360, 1046.5)
         ),
         totalMs = END_CHIME_TOTAL_MS
     )
@@ -1959,7 +1961,7 @@ class PikraService : Service() {
     }
 
     /**
-     * 통화 종료 차임(E6→C6 하행 '띵')을 울린다.
+     * 통화 종료 차임("딩, 딩, 딩동" E6→E6→C6 세 음)을 울린다.
      *  · **당상 켜짐 — ON/OFF 스위치 없음** (2026-12-26 영빈님: "종료효과음은 필수야 on off 필요없어").
      *  · 시작 차임과 같은 STREAM_MUSIC(USAGE_MEDIA + CONTENT_TYPE_SONIFICATION)이라 블루투스 안경 스피커로도 나간다.
      *  · 직전 종료음 재생 시각에서 [END_TONE_DEDUPE_MS] 안이거나 이미 재생 중이면 건너뛴다(중복 호출 기드).
@@ -1992,8 +1994,11 @@ class PikraService : Service() {
      *    미리 만들어 둔 MODE_STATIC 트랙을 `play()`/`reloadStaticData()` 하던 방식이 6번 반복 재생의 1순위 용의자였다.
      *  · 통화 오디오 모드가 아직 NORMAL이 아니면 최대 [END_TONE_MODE_WAIT_MS]까지 짧게 기다렸다가(모드 전환 중 꼬임 방지),
      *    그래도 안 바뀌면 그대로 재생한다 — 소리가 아예 안 들리거나 지나지게 늦어지지 않게.
-     *  · 재생 순간의 AudioManager.mode·SCO·출력 장치(routedDevice)·write() 반환값·재생 길이·STREAM_MUSIC 볼륨을
+     *  · 재생 순간의 AudioManager.mode·SCO·출력 장치(routedDevice)·write() 반환값·재생 길이·STREAM_MUSIC 볼륨과
+     *    안경이 마지막으로 알려 준 0x73 0x12의 모드·음악 볼륨(GlassesManager)을
      *    [PikraState.lastEndToneDiag]와 [GlassesManager] 로그([통화·종료음])에 남긴다.
+     *  · 2026-12-29: 차임이 `출력=블루투스(A2DP)(W630_3224)`로 나갔는데도 안경에서 아무 소리가 안 들려,
+     *    통화 직후 안경이 통화 모드(0x73 0x12 모드=02)에 머물었는지 보려고 안경 모드·음악 볼륨을 같이 찍는다.
      */
     private fun playEndToneOnce(source: String, requestedAt: Long, vol: Float) {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -2019,6 +2024,9 @@ class PikraService : Service() {
         } catch (_: Exception) {
             false
         }
+        // 2026-12-29: 차임이 A2DP(안경)로 나갔는데도 안경에서 안 들리는 원인 확인용 —
+        // 재생 순간에 안경이 마지막으로 알려 준 0x73 0x12의 모드·음악 볼륨을 같이 남긴다(통화 모드 02에 머물렀는지).
+        val glassesModeText = GlassesManager.volumeModeShortText(System.currentTimeMillis())
 
         val base = END_CHIME_PCM ?: buildEndChime().also { END_CHIME_PCM = it }
         val pcm = scaledChime(base, vol)
@@ -2097,15 +2105,16 @@ class PikraService : Service() {
                 val diag = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생($source) · mode=$modeText" +
                     " · SCO=${if (scoBeforePlay) "켜짐" else "꺼짐"} · 출력=$outs · 볼륨=${(vol * 100).toInt()}%" +
                     " · 길이=${durationMs}ms · write=$written/${pcm.size}샘플 · play=$playOk state=$playState" +
-                    " · STREAM_MUSIC=${streamMusicVolumeText(am)}"
+                    " · STREAM_MUSIC=${streamMusicVolumeText(am)}" +
+                    " · 안경(0x73 0x12)=$glassesModeText"
                 PikraState.lastEndToneDiag = diag
-                GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · mode=$modeText · SCO=${if (scoBeforePlay) "켜짐" else "꺼짐"} · 출력=$outs · write=$written/${pcm.size} · vol=${(vol * 100).toInt()}%")
+                GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · mode=$modeText · SCO=${if (scoBeforePlay) "켜짐" else "꺼짐"} · 출력=$outs · write=$written/${pcm.size} · vol=${(vol * 100).toInt()}% · 안경(0x73 0x12)=$glassesModeText")
                 PikraState.lastEndToneNote = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생 — $source"
                 return
             }
-            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack state=$initState(미초기화) · mode=$modeText → 백업 음으로 전환"
+            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack state=$initState(미초기화) · mode=$modeText · 안경(0x73 0x12)=$glassesModeText → 백업 음으로 전환"
         } catch (e: Exception) {
-            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack 실패 ${e.javaClass.simpleName} · mode=$modeText → 백업 음으로 전환"
+            PikraState.lastEndToneDiag = "${PikraDiag.formatTime(requestedAt)} — AudioTrack 실패 ${e.javaClass.simpleName} · mode=$modeText · 안경(0x73 0x12)=$glassesModeText → 백업 음으로 전환"
         } finally {
             try {
                 track?.stop()
@@ -2122,7 +2131,7 @@ class PikraService : Service() {
                 endToneGenerator = it
             }
             gen.startTone(ToneGenerator.TONE_PROP_NACK, END_TONE_MS)
-            GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · 백업 ToneGenerator(${END_TONE_MS}ms) · mode=$modeText")
+            GlassesManager.appendLog("${PikraDiag.formatTime(requestedAt).substringAfter(' ')} [통화·종료음] $source · 백업 ToneGenerator(${END_TONE_MS}ms) · mode=$modeText · 안경(0x73 0x12)=$glassesModeText")
         } catch (_: Exception) {
         }
         PikraState.lastEndToneNote = "${PikraDiag.formatTime(requestedAt)} — 종료음 재생 — $source"
@@ -4110,8 +4119,8 @@ class PikraService : Service() {
         @Volatile
         private var CHIME_PCM: ShortArray? = null
 
-        /** 통화 종료 차임(E6→C6 하행) 길이(ms). */
-        const val END_CHIME_TOTAL_MS = 400
+        /** 통화 종료 차임("딩, 딩, 딩동" E6→E6→C6 세 음) 길이(ms). */
+        const val END_CHIME_TOTAL_MS = 700
 
         /** 종료음 AudioTrack을 못 쓸 때 쓰는 백업 소리 길이(ms). */
         const val END_TONE_MS = 380

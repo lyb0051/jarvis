@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 /** 피크라 알림 채널과 상태 알림. */
 object PikraNotify {
     const val MIC_CHANNEL_ID = "pikra_mic_channel"
+    const val STANDBY_CHANNEL_ID = "pikra_standby_channel"
     const val ALERT_CHANNEL_ID = "pikra_alert_channel"
     const val CALL_CHANNEL_ID = "pikra_call_channel"
     const val ALERT_NOTIFICATION_ID = 3002
@@ -28,6 +29,15 @@ object PikraNotify {
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
                     description = "피크라가 마이크로 호출어를 듣는 동안 보이는 알림"
+                }
+            )
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    STANDBY_CHANNEL_ID,
+                    "피크라 절전 대기",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "피크라가 폰 마이크를 끄고 안경 연결만 유지하는 동안 보이는 알림"
                 }
             )
             manager.createNotificationChannel(

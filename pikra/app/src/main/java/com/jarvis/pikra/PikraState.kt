@@ -23,6 +23,10 @@ object PikraState {
     @Volatile
     var isListening: Boolean = false
 
+    /** 절전 대기 중인지 — 폰 마이크는 꺼지고 서비스·안경 BLE 연결만 살아 있다. */
+    @Volatile
+    var isPowerSaveStandby: Boolean = false
+
     // ---- v0.1.1 실시간 진단 상태 (MainActivity '진단' 섹션이 0.5초마다 읽는다) ----
 
     // 지금 서비스가 무엇을 하고 있는지 한 줄 상태(예: "듣는 중 (구글 음성인식)").
@@ -540,6 +544,20 @@ object PikraState {
         prefs(context).edit().putBoolean(KEY_GLASSES_BUTTON_CALL, enabled).apply()
     }
 
+    // ---- 절전 대기 (안경 버튼으로만 부르기) (기본 켜짐) ----
+    // 2026-12-30 영빈님: 폰 마이크가 켜져 있는 동안 배터리가 빨리 닳아서, 통화 종료음이 울리고 10초 뒤
+    // 폰 마이크(듣기)를 끄고 안경 BLE 연결만 유지하는 절전 대기로 들어간다.
+    // 절전 대기 중에는 이 설정과 상관없이 안경 신호(0x59: 뒤쪽 버튼·'헤이사이언')로 피클 통화를 연다.
+    // 끄면 예전 동작(듣기를 끄면 안경 연결도 끊고, 통화 뒤에도 계속 듣기)으로 돌아간다.
+    private const val KEY_POWER_SAVE_STANDBY = "power_save_standby_v1_enabled"
+
+    fun isPowerSaveStandbyEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_POWER_SAVE_STANDBY, true)
+
+    fun setPowerSaveStandbyEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_POWER_SAVE_STANDBY, enabled).apply()
+    }
+
     // ---- 사진·동영상 가져오기: 폰 저장이 끝난 파일만 안경에서 삭제 (기본 켜짐) ----
     // 2026-12-26 영빈님 요청: "안경에서 휴대폰으로 확실하게 가져왔을 때 성공했을 때만 안경에서 지워지는 걸로."
     // 저장이 확인(기록한 바이트 수 > 0, Content-Length가 있으면 일치)된 항목만 안경에 삭제 명령(0x39)을 보낸다.
@@ -757,6 +775,10 @@ object PikraState {
     // ---- 통화·종료음 진단 (재생 순간의 오디오 모드·SCO·출력 장치·write 결과) ----
     @Volatile
     var lastEndToneDiag: String = ""
+
+    // ---- 절전 대기 진단 한 줄 (최근 [절전 대기] 로그를 진단 로그 [기록]에 보여 준다) ----
+    @Volatile
+    var lastPowerSaveNote: String = ""
 
     // ---- 실시간 통역: 호출어 마이크 완전 해제 핸드셰이크 ----
     /** 통역 시작 요청 시각 — [interpWakeReleasedAt]이 이 값 이상이면 호출어 마이크가 완전히 닫힌 것. */

@@ -195,10 +195,19 @@ class HomeTab(private val activity: MainActivity) : PikraTab {
     override fun refresh() {
         if (!::statusTitle.isInitialized) return
         val listening = PikraState.isListening
+        val standby = PikraState.isPowerSaveStandby
         val status = PikraState.displayEngineStatus()
-        statusBadge.text = if (listening) "● 듣는 중" else "● 대기 중"
-        statusBadge.setTextColor(if (listening) ui.primary else ui.sub)
-        statusTitle.text = if (listening) "피크라가 듣고 있어요" else "듣기가 꺼져 있어요"
+        statusBadge.text = when {
+            listening -> "● 듣는 중"
+            standby -> "● 절전 대기"
+            else -> "● 대기 중"
+        }
+        statusBadge.setTextColor(if (listening || standby) ui.primary else ui.sub)
+        statusTitle.text = when {
+            listening -> "피크라가 듣고 있어요"
+            standby -> "절전 대기 중이에요"
+            else -> "듣기가 꺼져 있어요"
+        }
         val gbp = GlassesManager.batteryPercent
         val glassesLine = when {
             GlassesManager.connectionState == "connected" -> "안경 연결됨" + (if (gbp >= 0) " · 배터리 $gbp%" else "")

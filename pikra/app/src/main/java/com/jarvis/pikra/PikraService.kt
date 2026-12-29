@@ -122,7 +122,7 @@ class PikraService : Service() {
         override fun run() {
             if (!running) return
             mainHandler.postDelayed(this, RESUME_WATCHDOG_TICK_MS)
-            if (interpPaused) {
+            if (interpPaused || powerSaveStandby) {
                 noMicSince = 0L
                 return
             }
@@ -173,6 +173,7 @@ class PikraService : Service() {
         }
     }
 
+    @Volatile
     private var voskModel: Model? = null
     private var audioRecord: AudioRecord? = null
     private val micStartTimestamps = ArrayDeque<Long>()
@@ -309,6 +310,39 @@ class PikraService : Service() {
     @Volatile
     private var cooldownUntil = 0L
 
+    // ---- 절전 대기 (2026-12-30) ----
+    /** 절전 대기 중인지 — 폰 마이크·인식기·워크록은 내리고 안경 BLE 연결만 유지한다. */
+    @Volatile
+    private var powerSaveStandby = false
+
+    /** 절전 대기 중 안경 0x59 스트림(마이크 Opus)에서 '사진 찍어'를 확인하는 세션이 돌고 있는지. */
+    @Volatile
+    private var standbyStreamActive = false
+
+    /** 스트림 세션 세대 번호 — 끝난 세션 스레드의 늦은 결과를 무시한다. */
+    @Volatile
+    private var standbyStreamGen = 0
+
+    private val standbyStreamLock = Any()
+
+    /** 안경 0x59 프레임에서 잘라 낸 40바이트 Opus 패킷 큐(bleHandler 스레드가 넣고 세션 스레드가 꺼낸다). */
+    private val standbyStreamPackets = ArrayDeque<ByteArray>()
+
+    /** 마지막 0x59 패킷을 받은 시각(ms) — 이 뒤 [STANDBY_STREAM_END_SILENCE_MS] 조용하면 스트림이 끝난 것으로 본다. */
+    @Volatile
+    private var standbyStreamLastPacketAt = 0L
+
+    /** 명령 처리 직후 같은 스트림의 남은 0x59 패킷을 다시 세지 않는 시각(ms). */
+    @Volatile
+    private var standbyStreamSuppressUntil = 0L
+
+    /** 안경 스트림 확인 세션 스레드(서비스 종료 때 잠시 기다리기 위함). */
+    @Volatile
+    private var standbyStreamThread: Thread? = null
+
+    /** 종료 차임 뒤 절전 대기 진입을 예약하는 러너블(메인 스레드). */
+    private val powerSaveRunnable = Runnable { checkPowerSaveStandby() }
+
     /** 안경 음성 명령("사진 찍어"·"동영상 찍어"·"그만") 연타 방지용 쿨다운. */
     @Volatile
     private var voiceCommandCooldownUntil = 0L
@@ -359,6 +393,10 @@ class PikraService : Service() {
     /** 실시간 통역(통역 탭)이 마이크를 쓰는 동안 호출어 듣기를 잠시 멈추는 표시. */
     @Volatile
     private var interpPaused = false
+
+    /** 절전 대기 중에 시작한 통역인지 — 통역이 끝나면 다시 절전 대기로 돌아간다. */
+    @Volatile
+    private var interpStartedFromStandby = false
 
     /** 매일 자동 가져오기 트리거: 날짜 변경(자정)·시간대·시간 변경·Wi-Fi 라디오 켜짐. */
     private val autoSyncTriggerReceiver = object : BroadcastReceiver() {
@@ -447,6 +485,13 @@ class PikraService : Service() {
                 val restartMic = intent.getBooleanExtra(EXTRA_RESTART_MIC, false)
                 if (running) mainHandler.post {
                     if (!running) return@post
+                    if (powerSaveStandby) {
+                        // 절전 대기 중 설정 변경 — 절전 대기 설정을 끄면 곧바로 듣기를 다시 켠다.
+                        if (!PikraState.isPowerSaveStandbyEnabled(this@PikraService)) {
+                            startListening()
+                        }
+                        return@post
+                    }
                     if (restartMic) {
                         // 호출어 마이크 설정 변경 — 지금 잡고 있는 마이크를 내리고 새 설정으로 다시 연다.
                         stopCapture()
@@ -465,10 +510,17 @@ class PikraService : Service() {
                 // 안드로이드 16에서 통역 마이크가 무음(0)으로 들어가는 경쟁 상태가 있었다).
                 interpPaused = true
                 PikraState.interpPausedByService = true
+                val wasStandbyForInterp = powerSaveStandby
+                if (wasStandbyForInterp) interpStartedFromStandby = true
                 if (running) mainHandler.post {
                     if (!running) {
                         PikraState.interpWakeReleasedAt = System.currentTimeMillis()
                         return@post
+                    }
+                    if (wasStandbyForInterp) {
+                        // 절전 대기 중 통역 시작 — 통역이 화면 꺼짐에서도 마이크를 쓸 수 있게 마이크 포그라운드로 복귀한다
+                        // (interpPaused=true라 호출어 엔진은 켜지지 않는다).
+                        startListening(fromStandby = true)
                     }
                     stopCapture()
                     destroySpeechRecognizer()
@@ -485,7 +537,13 @@ class PikraService : Service() {
             ACTION_INTERP_RESUME -> {
                 interpPaused = false
                 PikraState.interpPausedByService = false
-                if (running) mainHandler.post {
+                if (interpStartedFromStandby) {
+                    interpStartedFromStandby = false
+                    if (running) mainHandler.post {
+                        // 절전 대기 중 시작한 통역이 끝났다 — 다시 절전 대기로 돌아간다.
+                        if (running && !powerSaveStandby) enterPowerSaveStandby()
+                    }
+                } else if (running) mainHandler.post {
                     if (running) resumeCapture()
                 }
                 // 통역 중에는 미뤄 둔 매일 자동 가져오기가 있으면 이제 실행한다(마이크 정리 뒤 잠시 후).
@@ -499,7 +557,18 @@ class PikraService : Service() {
         }
     }
 
-    private fun startListening() {
+    private fun startListening(fromStandby: Boolean = false) {
+        val wasStandby = powerSaveStandby
+        if (wasStandby) {
+            // 절전 대기 해제 — 폰 마이크·호출어 듣기를 다시 살린다.
+            powerSaveStandby = false
+            PikraState.isPowerSaveStandby = false
+            mainHandler.removeCallbacks(powerSaveRunnable)
+            cancelStandbyStreamSession(clearSuppress = true)
+            val now = System.currentTimeMillis()
+            PikraState.lastPowerSaveNote = "${PikraDiag.formatTime(now)} · [절전 대기] 해제 — 듣기 재개"
+            GlassesManager.appendLog("${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 해제 — 듣기 재개")
+        }
         running = true
         keepStatusOnDestroy = false
         PikraState.isListening = true
@@ -520,9 +589,24 @@ class PikraService : Service() {
                 this,
                 NOTIFICATION_ID,
                 buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             )
         } catch (e: Exception) {
+            if (wasStandby || fromStandby) {
+                // 절전 대기에서 마이크 포그라운드로 돌아가지 못했어도 서비스(안경 BLE 연결)는 살린다.
+                running = true
+                powerSaveStandby = true
+                PikraState.isPowerSaveStandby = true
+                PikraState.isListening = false
+                PikraState.setEngineStatus(STATUS_POWER_SAVE, force = true)
+                val now = System.currentTimeMillis()
+                PikraState.lastPowerSaveNote =
+                    "${PikraDiag.formatTime(now)} · [절전 대기] 마이크 포그라운드 복귀 실패(${e.javaClass.simpleName}) — 절전 대기 유지"
+                GlassesManager.appendLog(
+                    "${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 마이크 포그라운드 복귀 실패(${e.javaClass.simpleName}) — 절전 대기 유지"
+                )
+                return
+            }
             running = false
             PikraState.isListening = false
             PikraState.setEngineStatus("서비스 시작 실패: ${e.javaClass.simpleName}", force = true)
@@ -537,9 +621,11 @@ class PikraService : Service() {
         // 매일 자동 가져오기 — 듣기 시작 시 오늘 날짜와 마지막 동기화 날짜를 비교하고, 1분마다 점검한다.
         mainHandler.removeCallbacks(autoSyncTickRunnable)
         mainHandler.postDelayed(autoSyncTickRunnable, AUTO_SYNC_TICK_MS)
-        PikraAutoSync.maybeRun(this, "듣기 시작")
+        if (!fromStandby) PikraAutoSync.maybeRun(this, "듣기 시작")
         // 안경 뒤쪽 터치 키(0x59 프레임) → 호출어 없이 바로 피클 통화.
         GlassesManager.onGlassesButton = { mainHandler.post { handleGlassesButtonPressed() } }
+        // 절전 대기 중 안경 마이크 스트림(0x59) 명령 인식용 원본 Opus 패킷.
+        GlassesManager.onGlassesAudioFrame = { payload -> onGlassesAudioPayload(payload) }
         // 통화 종료음 재생 요청 훅 — 접근성 서비스가 안경 버튼으로 '통화 종료' 클릭에 성공하면 부른다.
         PikraState.endToneSink = { source -> mainHandler.post { if (running) playEndTone(source) } }
         if (!hasMicPermission()) {
@@ -594,9 +680,14 @@ class PikraService : Service() {
     private fun stopListening() {
         running = false
         PikraState.isListening = false
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        cancelStandbyStreamSession(clearSuppress = true)
+        powerSaveStandby = false
+        PikraState.isPowerSaveStandby = false
         resetCallLatch()
         PikraState.micInterlockText = "듣기 꺼짐"
         GlassesManager.onGlassesButton = null
+        GlassesManager.onGlassesAudioFrame = null
         PikraState.endToneSink = null
         unregisterNetworkCallback()
         PikraState.setEngineStatus("듣기 꺼짐", force = true)
@@ -646,6 +737,12 @@ class PikraService : Service() {
 
     private fun resumeCapture() {
         if (!running) return
+        if (powerSaveStandby) {
+            // 절전 대기 중에는 어떤 경로로도 마이크를 다시 열지 않는다(해제는 안경 신호·사용자 시작만).
+            stopCapture()
+            destroySpeechRecognizer()
+            return
+        }
         if (interpPaused) {
             // 통역 중에는 같은 마이크를 통역이 쓴다 — 호출어 듣기는 잠시 멈춘다.
             stopCapture()
@@ -787,6 +884,7 @@ class PikraService : Service() {
      */
     private fun startScreenOffVoskPath() {
         if (!running) return
+        if (powerSaveStandby) return
         if (interpPaused) return
         if (shouldUseGeminiWake()) {
             // 그 사이 Gemini로 듣게 됐으면 Vosk 대신 Gemini 경로로
@@ -835,7 +933,7 @@ class PikraService : Service() {
 
     /** Vosk 모델 압축 해제가 끝났을 때 지금 상태에 맞는 경로를 시작한다. */
     private fun onVoskModelReady() {
-        if (!running) return
+        if (!running || powerSaveStandby) return
         when {
             shouldUseGeminiWake() -> if (!geminiRunning) startGeminiWakePath()
             shouldUseScreenOffVosk() -> startCapture(screenOffVosk = true)
@@ -878,6 +976,7 @@ class PikraService : Service() {
     /** 화면 켜짐/꺼짐·잠금 상태가 바뀌었을 때(또는 설정 변경 직후) 듣기 경로를 바로 맞춘다. */
     private fun applyScreenStatePath() {
         if (!running) return
+        if (powerSaveStandby) return
         if (interpPaused) return
         val block = micBlockReason()
         if (block != null) {
@@ -1303,7 +1402,7 @@ class PikraService : Service() {
     }
 
     private fun startSpeechRecognition() {
-        if (!running || !useGoogleEngine) return
+        if (!running || powerSaveStandby || !useGoogleEngine) return
         if (interpPaused) return
         PikraState.applyPendingEngineStatus()
         if (!hasMicPermission()) {
@@ -1983,6 +2082,8 @@ class PikraService : Service() {
                 PikraState.lastEndToneDiag = "${PikraDiag.formatTime(now)} — 종료음 예외 ${e.javaClass.simpleName}"
             } finally {
                 endToneBusy = false
+                // 종료 차임이 끝난 뒤 일정 시간(기본 10초) 뒤 절전 대기로 들어간다 — 통화 중·여는 중·쿨다운이면 미룬다.
+                mainHandler.post { if (running) schedulePowerSaveStandby() }
             }
         }, "pikra-endtone").start()
     }
@@ -2441,6 +2542,7 @@ class PikraService : Service() {
      */
     private fun startCapture(screenOffVosk: Boolean = false) {
         if (!running) return
+        if (powerSaveStandby) return
         if (interpPaused) return
         if (shouldUseGeminiWake()) {
             // 그 사이 Gemini로 듣게 됐으면 Vosk 캡처 대신 Gemini 경로로
@@ -3060,6 +3162,7 @@ class PikraService : Service() {
     /** Gemini Live 호출어 경로를 시작한다(이미 돌고 있으면 아무 것도 하지 않는다). */
     private fun startGeminiWakePath() {
         if (!running) return
+        if (powerSaveStandby) return
         if (interpPaused) return
         if (geminiRunning && geminiClient != null && captureFlag?.get() == true) return
         if (!hasMicPermission()) {
@@ -3655,6 +3758,27 @@ class PikraService : Service() {
             }
             return
         }
+        // 절전 대기 중: 0x59는 안경 마이크 스트림(뒤쪽 버튼 톡 또는 '헤이사이언' 녹음)이다.
+        // 설정('안경 버튼으로 통화 열기')과 상관없이, 스트림의 오디오에서 '사진 찍어'를 먼저 확인한다.
+        //  · '사진 찍어'면 사진만 찍고 통화를 열지 않는다.
+        //  · 그 밖이거나 인식이 안 되면 스트림이 끝나고 잠시 뒤 피클 통화를 연다.
+        if (powerSaveStandby) {
+            if (standbyStreamActive) {
+                PikraState.lastGlassesButtonNote = "절전 대기 · 안경 스트림 확인 중 — 중복 무시"
+                return
+            }
+            if (now < standbyStreamSuppressUntil) {
+                PikraState.lastGlassesButtonNote = "절전 대기 · 방금 처리한 안경 스트림 — 잠시 무시"
+                return
+            }
+            if (PikraState.isPendingActive(now)) {
+                PikraState.lastGlassesButtonNote = "통화 여는 중 — 무시"
+                return
+            }
+            if (now < cooldownUntil || now < pausedUntil) return
+            beginStandbyStreamSession()
+            return
+        }
         // 안경 버튼으로 통화 열기 설정이 꺼져 있으면(기본값) 0x59로는 통화를 열지 않는다.
         // 0x59는 뒤쪽 버튼 톡 외에 안경 내장 음성 녹음(0x73 03 01)이 켜질 때도 올라와서,
         // 시끄러운 곳에서 안경이 스스로 보낸 스트림에 통화가 혼자 열리는 것을 막는다.
@@ -3790,9 +3914,365 @@ class PikraService : Service() {
             .build()
     }
 
+    // ------------------------------------------------------------------
+    // 절전 대기 (2026-12-30) — 통화 종료 차임 뒤 일정 시간 뒤 폰 마이크를 끄고 안경 BLE만 유지
+    // ------------------------------------------------------------------
+
+    /** 통화 종료 차임이 끝난 뒤 절전 대기 진입을 예약한다. 설정 꺼짐·이미 대기 중이면 아무 것도 안 한다. */
+    private fun schedulePowerSaveStandby() {
+        if (!running || powerSaveStandby) return
+        if (!PikraState.isPowerSaveStandbyEnabled(this)) return
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        mainHandler.postDelayed(powerSaveRunnable, POWER_SAVE_STANDBY_DELAY_MS)
+    }
+
+    /**
+     * 절전 대기로 들어가도 되는지 확인한다.
+     *  · 통역 중·통화 중·통화 여는 중·호출 쿨다운이면 들어가지 않고 잠시 뒤 다시 본다.
+     */
+    private fun checkPowerSaveStandby() {
+        if (!running || powerSaveStandby) return
+        if (!PikraState.isPowerSaveStandbyEnabled(this)) return
+        val now = System.currentTimeMillis()
+        if (interpPaused || PikraInterpreter.running) {
+            mainHandler.postDelayed(powerSaveRunnable, POWER_SAVE_STANDBY_RECHECK_MS)
+            return
+        }
+        if (isInCall() || PikraState.isPendingActive(now) ||
+            now < pausedUntil || now < postCallCooldownUntil || now < cooldownUntil
+        ) {
+            mainHandler.postDelayed(powerSaveRunnable, POWER_SAVE_STANDBY_RECHECK_MS)
+            return
+        }
+        enterPowerSaveStandby()
+    }
+
+    /**
+     * 절전 대기로 들어간다 — 폰 AudioRecord·SpeechRecognizer·Vosk/Gemini 인식·PARTIAL_WAKE_LOCK("pikra:listen")을
+     * 모두 내리고, 포그라운드 알림을 마이크 타입이 아닌 connectedDevice 타입("피크라 절전 대기 중")으로 바꾼다.
+     * GlassesManager.onServiceStopped()는 부르지 않으므로 안경 BLE 연결·하트비트·재연결 감시는 그대로 살아 있다.
+     */
+    private fun enterPowerSaveStandby() {
+        if (!running || powerSaveStandby) return
+        val now = System.currentTimeMillis()
+        powerSaveStandby = true
+        PikraState.isPowerSaveStandby = true
+        PikraState.isListening = false
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        mainHandler.removeCallbacks(resumeRunnable)
+        mainHandler.removeCallbacks(speechWatchdog)
+        noMicSince = 0L
+        audioModeWaitSince = 0L
+        cancelStandbyStreamSession(clearSuppress = false)
+        // 폰 마이크·인식기·증폭 파이프·Gemini Live 연결을 내린다 → 상태바 마이크 표시가 사라진다.
+        stopCapture()
+        destroySpeechRecognizer()
+        unmuteRecognizerBeeps()
+        // PARTIAL_WAKE_LOCK("pikra:listen") 해제.
+        releaseWakeLock()
+        PikraState.lastRms = 0.0
+        PikraState.screenOffVoskActive = false
+        PikraState.geminiConnected = false
+        PikraState.engineName = ""
+        PikraState.wakeEngineLabel = ""
+        PikraState.micInterlockText = "절전 대기 — 폰 마이크 꺼짐 (안경 버튼·'헤이사이언'으로 부르기)"
+        PikraState.setEngineStatus(STATUS_POWER_SAVE, force = true)
+        PikraState.lastPowerSaveNote =
+            "${PikraDiag.formatTime(now)} · [절전 대기] 듣기 끔 — 안경 BLE 유지 · 종료음 뒤 ${POWER_SAVE_STANDBY_DELAY_MS / 1000}초"
+        GlassesManager.appendLog(
+            "${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 듣기 끔 — 안경 BLE 유지 · 종료음 뒤 ${POWER_SAVE_STANDBY_DELAY_MS / 1000}초"
+        )
+        // 안경 0x59 스트림 명령 인식을 위해 오프라인 Vosk 모델을 미리 준비해 둔다(이미 있으면 다시 안 함).
+        ensureVoskModelLoaded()
+        // 안경 BLE 연결·하트비트·재연결 감시는 GlassesManager.onServiceStarted 때 그대로 살아 있다.
+        // 포그라운드 유지 — 마이크 타입이 아닌 connectedDevice 타입으로 내린다.
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildStandbyNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } catch (e: Exception) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                nm.notify(NOTIFICATION_ID, buildStandbyNotification())
+            } catch (_: Exception) {
+            }
+            GlassesManager.appendLog(
+                "${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 알림 타입 전환 실패(${e.javaClass.simpleName}) — 알림 문구만 절전 대기로"
+            )
+        }
+    }
+
+    private fun buildStandbyNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, PikraService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, PikraNotify.STANDBY_CHANNEL_ID)
+            .setContentTitle("피크라 절전 대기 중")
+            .setContentText("폰 마이크는 꺼져 있어요 · 안경 버튼·'헤이사이언'으로 불러요")
+            .setSmallIcon(R.drawable.ic_stat_pikra)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .addAction(0, "끄기", stopPendingIntent)
+            .build()
+    }
+
+    /** 0x59(GPT_UPLOAD) 페이로드 — bleHandler 스레드에서 들어온다. 절전 대기 중일 때만 모은다. */
+    private fun onGlassesAudioPayload(payload: ByteArray) {
+        if (!powerSaveStandby || payload.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now < standbyStreamSuppressUntil) return
+        synchronized(standbyStreamLock) {
+            // 6바이트 프레임 헤더는 GlassesManager가 이미 떼었다 — 40바이트 Opus 패킷 단위로 큐에 넣는다.
+            var i = 0
+            while (i + STANDBY_STREAM_PACKET_BYTES <= payload.size) {
+                if (standbyStreamPackets.size < STANDBY_STREAM_MAX_PACKETS) {
+                    standbyStreamPackets.addLast(payload.copyOfRange(i, i + STANDBY_STREAM_PACKET_BYTES))
+                }
+                i += STANDBY_STREAM_PACKET_BYTES
+            }
+            standbyStreamLastPacketAt = now
+        }
+        if (!standbyStreamActive) {
+            mainHandler.post {
+                if (powerSaveStandby && !standbyStreamActive && System.currentTimeMillis() >= standbyStreamSuppressUntil) {
+                    beginStandbyStreamSession()
+                }
+            }
+        }
+    }
+
+    /** 절전 대기 중 안경 스트림 확인 세션을 시작한다 — 디코딩·인식은 별도 스레드(runStandbyStreamSession). */
+    private fun beginStandbyStreamSession() {
+        if (!powerSaveStandby || standbyStreamActive) return
+        val now = System.currentTimeMillis()
+        if (now < standbyStreamSuppressUntil) return
+        if (PikraState.isPendingActive(now) || now < cooldownUntil || now < pausedUntil || isInCall()) return
+        standbyStreamActive = true
+        standbyStreamGen++
+        val gen = standbyStreamGen
+        PikraState.lastGlassesButtonNote = "절전 대기 · 안경 스트림 확인 중…"
+        PikraState.lastPowerSaveNote =
+            "${PikraDiag.formatTime(now)} · [절전 대기] 안경 스트림 수신 — '사진 찍어' 확인 중…"
+        GlassesManager.appendLog(
+            "${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 안경 스트림 수신 — '사진 찍어' 확인 중…"
+        )
+        Thread({ runStandbyStreamSession(gen) }, "pikra-standby-stream").also {
+            standbyStreamThread = it
+            it.start()
+        }
+    }
+
+    /** 세션을 취소한다(듣기 재개·서비스 종료·절전 대기 진입 정리). */
+    private fun cancelStandbyStreamSession(clearSuppress: Boolean) {
+        standbyStreamGen++
+        standbyStreamActive = false
+        synchronized(standbyStreamLock) { standbyStreamPackets.clear() }
+        if (clearSuppress) standbyStreamSuppressUntil = 0L
+    }
+
+    /**
+     * 안경 0x59 스트림(40바이트 Opus 패킷)을 MediaCodec Opus 디코더로 PCM16 16kHz로 풀고,
+     * 오프라인 Vosk로 짧은 문장에서 '사진 찍어'만 찾는다. 일반 대화 원문은 저장하지 않는다.
+     * 스트림이 끝나고(마지막 패킷 뒤 2초) '사진 찍어'가 없었으면 통화 열기로 넘긴다.
+     */
+    private fun runStandbyStreamSession(gen: Int) {
+        val startedAt = System.currentTimeMillis()
+        val decoder = GlassesOpusDecoder()
+        var recognizer: Recognizer? = null
+        var photoHeard: String? = null
+        var packetCount = 0
+        var hadSpeech = false
+        try {
+            val decOk = decoder.start()
+            val model = voskModel
+            if (decOk && model != null) {
+                recognizer = try {
+                    // 화면 꺼짐 Vosk 경로와 같은 문법(호출어+명령+흡수 단어+[unk])으로 받아쓴다 — 강제 디코딩 오탐을 줄인다.
+                    Recognizer(model, SAMPLE_RATE.toFloat(), VOSK_WAKE_GRAMMAR).also { it.setWords(true) }
+                } catch (_: Exception) {
+                    try {
+                        Recognizer(model, SAMPLE_RATE.toFloat()).also { it.setWords(true) }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+            val rec = recognizer
+            if (rec != null) {
+                while (gen == standbyStreamGen && standbyStreamActive) {
+                    val packet = synchronized(standbyStreamLock) {
+                        if (standbyStreamPackets.isEmpty()) null else standbyStreamPackets.removeFirst()
+                    }
+                    if (packet == null) {
+                        val now = System.currentTimeMillis()
+                        val lastAt = standbyStreamLastPacketAt
+                        if (packetCount > 0 && now - lastAt >= STANDBY_STREAM_END_SILENCE_MS) break
+                        if (packetCount == 0 && now - startedAt >= STANDBY_STREAM_END_SILENCE_MS) break
+                        if (now - startedAt >= STANDBY_STREAM_MAX_MS) break
+                        try {
+                            Thread.sleep(15L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    packetCount++
+                    val pcm = try {
+                        decoder.decode(packet)
+                    } catch (_: Exception) {
+                        ByteArray(0)
+                    }
+                    if (pcm.isEmpty()) continue
+                    if (pcmRms(pcm) >= STANDBY_STREAM_SPEECH_RMS) hadSpeech = true
+                    val finishedUtter = try {
+                        rec.acceptWaveForm(pcm, pcm.size)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!finishedUtter) continue
+                    val json = try {
+                        rec.result
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val text = heardText(json, true)
+                    if (text.isNotEmpty()) {
+                        val matched = matchStandbyPhotoCommand(text, json)
+                        if (matched != null) {
+                            photoHeard = matched
+                            break
+                        }
+                    }
+                }
+                // 스트림이 끝났으면 남은 오디오의 최종 결과도 한 번 본다.
+                if (photoHeard == null && gen == standbyStreamGen) {
+                    val json = try {
+                        rec.finalResult
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val text = heardText(json, true)
+                    if (text.isNotEmpty()) {
+                        val matched = matchStandbyPhotoCommand(text, json)
+                        if (matched != null) photoHeard = matched
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                recognizer?.close()
+            } catch (_: Exception) {
+            }
+            decoder.release()
+        }
+        val matched = photoHeard
+        mainHandler.post {
+            if (gen != standbyStreamGen) return@post
+            finishStandbyStreamSession(matched, packetCount, hadSpeech)
+        }
+    }
+
+    /** Vosk 최종 결과가 '사진 찍어' 명령인지 — 공백 뺀 전체 문장 일치 + 신뢰도 [VOSK_WAKE_MIN_CONF] 이상만 인정한다. */
+    private fun matchStandbyPhotoCommand(text: String, json: String?): String? {
+        val compact = text.replace(WHITESPACE_REGEX, "")
+        if (compact.isEmpty() || isVoskUnknownText(text)) return null
+        if (!VOSK_PHOTO_CMD_REGEX.matches(compact)) return null
+        val conf = voskResultConfidence(json)
+        if (conf < VOSK_WAKE_MIN_CONF) return null
+        return text
+    }
+
+    /** PCM16LE 버퍼의 RMS(진단용 말소리 유무 판단). */
+    private fun pcmRms(pcm: ByteArray): Double {
+        val n = pcm.size / 2
+        if (n <= 0) return 0.0
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+            sum += s.toDouble() * s
+            i += 2
+        }
+        return Math.sqrt(sum / n)
+    }
+
+    /** 절전 대기 중 안경 스트림 세션의 결과 처리 — '사진 찍어'면 사진만, 아니면 피클 통화를 연다. */
+    private fun finishStandbyStreamSession(photoHeard: String?, packetCount: Int, hadSpeech: Boolean) {
+        if (!standbyStreamActive) return
+        standbyStreamActive = false
+        synchronized(standbyStreamLock) { standbyStreamPackets.clear() }
+        if (!running || !powerSaveStandby) return
+        val now = System.currentTimeMillis()
+        val stamp = PikraDiag.formatTime(now)
+        if (photoHeard != null) {
+            // 같은 스트림의 남은 0x59 패킷이 통화를 열지 않게 잠시 무시한다.
+            standbyStreamSuppressUntil = now + STANDBY_STREAM_SUPPRESS_MS
+            PikraState.lastGlassesButtonNote = "절전 대기 · '사진 찍어' 인식 → 사진 촬영"
+            PikraState.lastPowerSaveNote =
+                "$stamp · [절전 대기] 안경 스트림 → '사진 찍어' 인식 → 사진 촬영 (패킷 ${packetCount}개)"
+            GlassesManager.appendLog(
+                "${stamp.substringAfter(' ')} [절전 대기] 안경 스트림 → '사진 찍어' 인식 → 사진 촬영 (패킷 ${packetCount}개)"
+            )
+            // 기존 handleGlassesVoiceCommand(PHOTO) 경로·쿨다운·결과 알림 그대로. 통화는 열지 않는다.
+            if (now >= voiceCommandCooldownUntil) {
+                handleGlassesVoiceCommand(GlassesManager.GlassesCommand.PHOTO, "사진 찍어", now)
+            }
+            return
+        }
+        PikraState.lastPowerSaveNote =
+            "$stamp · [절전 대기] 안경 스트림 → 명령 없음 → 통화 열기 (패킷 ${packetCount}개 · 말소리=${if (hadSpeech) "예" else "아니오"})"
+        GlassesManager.appendLog(
+            "${stamp.substringAfter(' ')} [절전 대기] 안경 스트림 → 명령 없음 → 통화 열기 (패킷 ${packetCount}개 · 말소리=${if (hadSpeech) "예" else "아니오"})"
+        )
+        wakeFromStandbyForCall(now)
+    }
+
+    /** 절전 대기에서 피클 통화를 연다 — 마이크 포그라운드(호출어 듣기)를 다시 살린 뒤 통화를 연다. */
+    private fun wakeFromStandbyForCall(now: Long) {
+        if (!running || !powerSaveStandby) return
+        if (now < cooldownUntil || now < pausedUntil || PikraState.isPendingActive(now) || isInCall()) return
+        standbyStreamSuppressUntil = 0L
+        PikraState.lastMatchedText = "안경 신호(0x59)"
+        PikraState.lastMatchedAt = now
+        PikraState.lastGlassesButtonNote = "피클 통화 열기 (절전 대기 해제)"
+        cooldownUntil = now + WAKE_COOLDOWN_MS
+        GlassesManager.appendLog(
+            "${PikraDiag.formatTime(now).substringAfter(' ')} [절전 대기] 안경 신호(0x59) → 통화 열기"
+        )
+        // 절전 대기 해제 — startListening이 FGS를 마이크 타입으로 되돌리고 워크록·호출어 듣기를 다시 살린다.
+        // (마이크 포그라운드 복귀가 막혀도 startListening이 절전 대기를 유지하고 돌아오므로 통화는 아래에서 연다.)
+        startListening(fromStandby = true)
+        triggerPickleCall()
+    }
+
     override fun onDestroy() {
         running = false
         PikraState.isListening = false
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        cancelStandbyStreamSession(clearSuppress = true)
+        try {
+            standbyStreamThread?.join(600L)
+        } catch (_: InterruptedException) {
+        }
+        powerSaveStandby = false
+        PikraState.isPowerSaveStandby = false
         resetCallLatch()
         try {
             unregisterReceiver(screenStateReceiver)
@@ -3807,6 +4287,7 @@ class PikraService : Service() {
         stopCapture()
         destroySpeechRecognizer()
         unmuteRecognizerBeeps()
+        GlassesManager.onGlassesAudioFrame = null
         GlassesManager.onServiceStopped()
         releaseWakeLock()
         try {
@@ -3885,6 +4366,36 @@ class PikraService : Service() {
         const val STATUS_IN_CALL = "통화 중이라 잠시 대기"
         const val STATUS_OPENING_CALL = "피클 통화 여는 중…"
         const val STATUS_AFTER_CALL = "통화 종료 — 잠시 뒤 다시 듣기"
+
+        /** 절전 대기 상태 문구(홈·진단). */
+        const val STATUS_POWER_SAVE = "절전 대기 중 (폰 마이크 꺼짐 · 안경 버튼·'헤이사이언'으로 부르기)"
+
+        /**
+         * 통화 종료 차임이 끝난 뒤 폰 마이크(듣기)를 끄고 절전 대기로 들어가기까지의 시간(ms).
+         * 2026-12-30 영빈님 확정: 종료음이 울리고 10초 뒤. 5초가 낫다 하면 이 값만 바꾸면 된다.
+         */
+        const val POWER_SAVE_STANDBY_DELAY_MS = 10_000L
+
+        /** 절전 대기 진입 판단이 통화 중·호출 대기·통역 등으로 미뤄졌을 때 다시 확인하는 간격(ms). */
+        private const val POWER_SAVE_STANDBY_RECHECK_MS = 5_000L
+
+        /** 절전 대기 중 안경 0x59 스트림: 40바이트 원시 Opus 패킷 한 개 크기(바이트). */
+        private const val STANDBY_STREAM_PACKET_BYTES = 40
+
+        /** 마지막 0x59 패킷 뒤 이만큼(ms) 조용하면 스트림이 끝난 것으로 보고 판단한다(2초). */
+        private const val STANDBY_STREAM_END_SILENCE_MS = 2_000L
+
+        /** 한 스트림 세션의 최대 길이(ms) — 넘으면 지금까지의 인식 결과로 판단한다. */
+        private const val STANDBY_STREAM_MAX_MS = 20_000L
+
+        /** 명령 처리(사진 촬영 등) 직후 같은 스트림의 남은 0x59 패킷을 다시 세지 않는 시간(ms). */
+        private const val STANDBY_STREAM_SUPPRESS_MS = 8_000L
+
+        /** 스트림 세션 큐에 쌓아 둘 최대 패킷 수(20ms x 600 = 12초). */
+        private const val STANDBY_STREAM_MAX_PACKETS = 600
+
+        /** 진단용 '말소리 있었나' 판단 RMS(PCM16 기준). */
+        private const val STANDBY_STREAM_SPEECH_RMS = 120.0
 
         /** 오프라인 Vosk 호출어 경로 표시 이름(상시 대기 / 화면 꺼짐 전용). */
         const val ENGINE_NAME_VOSK_SCREEN_OFF = "Vosk 오프라인(화면 꺼짐 증폭) 호출어"

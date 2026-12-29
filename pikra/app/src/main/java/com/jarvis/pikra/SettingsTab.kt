@@ -20,6 +20,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
     private lateinit var alwaysOfflineRow: LinearLayout
     private lateinit var amplifyRow: LinearLayout
     private lateinit var glassesButtonRow: LinearLayout
+    private lateinit var powerSaveRow: LinearLayout
     private lateinit var glassesDeleteRow: LinearLayout
     private lateinit var autoSyncRow: LinearLayout
     private lateinit var engineAutoRow: LinearLayout
@@ -102,7 +103,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
         val glassesCard = ui.card(padV = 6)
         glassesButtonRow = toggleRow(
             "안경 버튼으로 통화 열기",
-            "켜면 안경 뒤쪽 버튼(0x59 신호)으로 피클 통화를 열어요 · 끄면 안경이 스스로 보내는 신호로는 통화가 열리지 않아요(통화 중 버튼으로 끊기는 건 그대로)"
+            "켜면 안경 뒤쪽 버튼(0x59 신호)으로 피클 통화를 열어요 · 끄면 안경이 스스로 보내는 신호로는 통화가 열리지 않아요(통화 중 버튼으로 끊기는 건 그대로) · 아래 '절전 대기'가 켜져 있으면 절전 대기 중에는 이 설정과 상관없이 0x59로 통화가 열려요"
         ) {
             val next = !PikraState.isGlassesButtonCallEnabled(activity)
             PikraState.setGlassesButtonCallEnabled(activity, next)
@@ -113,6 +114,21 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             refresh()
         }
         glassesCard.addView(glassesButtonRow)
+        glassesCard.addView(ui.divider())
+        powerSaveRow = toggleRow(
+            "절전 대기 (안경 버튼으로만 부르기)",
+            "통화가 끝나고 10초 뒤 폰 마이크를 끄고, 안경 버튼·'헤이사이언'으로 다시 걸어요. 폰 마이크가 꺼져 있어 배터리를 아껴요 · 절전 대기 중에는 위 '안경 버튼으로 통화 열기' 설정과 상관없이 안경 신호로 통화가 열려요 · 끄면 예전처럼 듣기를 끄면 안경도 끊겨요 (기본 켜짐)"
+        ) {
+            val next = !PikraState.isPowerSaveStandbyEnabled(activity)
+            PikraState.setPowerSaveStandbyEnabled(activity, next)
+            activity.toast(
+                if (next) "절전 대기를 켰어요 (통화 종료 10초 뒤 마이크를 끄고 안경으로 불러요)"
+                else "절전 대기를 껐어요 (듣기를 끄면 안경도 끊기는 예전 동작)"
+            )
+            if (PikraState.isListening || PikraState.isPowerSaveStandby) PikraService.reapplyPath(activity)
+            refresh()
+        }
+        glassesCard.addView(powerSaveRow)
         glassesCard.addView(ui.divider())
         glassesDeleteRow = toggleRow(
             "가져온 뒤 안경에서 삭제",
@@ -362,7 +378,7 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             setLineSpacing(ui.dp(3).toFloat(), 1f)
         }
         infoCard.addView(versionView)
-        infoCard.addView(ui.hint("'피크라'라고 부르면 피클 통화를 열고 '통화 시작'을 대신 눌러요. 안경 뒤쪽 버튼(0x59)으로도 열 수 있어요(기본 꺼짐 · 위 '안경 버튼으로 통화 열기'에서 켜기)."))
+        infoCard.addView(ui.hint("'피크라'라고 부르면 피클 통화를 열고 '통화 시작'을 대신 눌러요. 안경 뒤쪽 버튼(0x59)으로도 열 수 있어요(기본 꺼짐 · 위 '안경 버튼으로 통화 열기'에서 켜기). 절전 대기(기본 켜짐) 중에는 안경 버튼·'헤이사이언'으로 부르면 '사진 찍어'는 사진만 찍고 그 밖에는 피클 통화를 열어요."))
         content.addView(infoCard)
 
         content.addView(ui.spacer(24))
@@ -548,6 +564,12 @@ class SettingsTab(private val activity: MainActivity) : PikraTab {
             it.text = if (glassesButton) "켜짐" else "꺼짐"
             it.setTextColor(if (glassesButton) ui.ok else ui.sub)
             it.background = ui.rounded(if (glassesButton) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
+        }
+        val powerSave = PikraState.isPowerSaveStandbyEnabled(activity)
+        (powerSaveRow.tag as? TextView)?.let {
+            it.text = if (powerSave) "켜짐" else "꺼짐"
+            it.setTextColor(if (powerSave) ui.ok else ui.sub)
+            it.background = ui.rounded(if (powerSave) ui.blend(ui.ok, 0.14f) else ui.surface, 10f)
         }
         val deleteAfter = PikraState.isDeleteAfterDownloadEnabled(activity)
         (glassesDeleteRow.tag as? TextView)?.let {

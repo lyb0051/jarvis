@@ -62,8 +62,20 @@ object PikraDiag {
             voskHeardLine(now),
             "마이크 인터락: ${PikraState.micInterlockText.ifBlank { "-" }}",
             "통화 판정: ${PikraState.callStateDiag.ifBlank { "(아직 없음)" }}",
-            "안경 볼륨·모드(0x73 0x12): ${GlassesManager.volumeModeShortText(now)}"
+            "안경 볼륨·모드(0x73 0x12): ${GlassesManager.volumeModeShortText(now)}",
+            "절전 대기: ${powerSaveStateText(context)}"
         )
+    }
+
+    /** 절전 대기 상태 한 줄 — 설정과 현재 상태(폰 마이크 꺼짐·안경 BLE 유지). */
+    private fun powerSaveStateText(context: Context): String {
+        val enabled = PikraState.isPowerSaveStandbyEnabled(context)
+        val sec = PikraService.POWER_SAVE_STANDBY_DELAY_MS / 1000
+        return when {
+            PikraState.isPowerSaveStandby -> "대기 중(폰 마이크 꺼짐 · 안경 BLE 유지 · 0x59/'헤이사이언'으로 통화, '사진 찍어'는 사진만)"
+            !enabled -> "꺼짐(설정 꺼짐 — 예전 동작)"
+            else -> "꺼짐(설정 켜짐 — 통화 종료음 뒤 ${sec}초에 진입)"
+        }
     }
 
     /** 실제로 신호가 들어간 입력 장치(record.routedDevice) + 설정·선호 장치 결과 한 줄. */
@@ -194,6 +206,8 @@ object PikraDiag {
         if (endToneNote.isNotBlank()) lines.add("마지막 종료음: $endToneNote")
         val endToneDiag = PikraState.lastEndToneDiag
         if (endToneDiag.isNotBlank()) lines.add("[통화·종료음] $endToneDiag")
+        val powerSaveNote = PikraState.lastPowerSaveNote
+        if (powerSaveNote.isNotBlank()) lines.add(powerSaveNote)
         val callEndNote = PikraState.lastCallEndNote
         if (callEndNote.isNotBlank()) lines.add("최근 통화 종료 판정: $callEndNote")
         val skipNote = PikraState.lastResumeSkipNote
@@ -241,7 +255,7 @@ object PikraDiag {
         }
         sb.appendLine("앱: 피크라 v$versionName (code $versionCode)")
         sb.appendLine("기기: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-        sb.appendLine("듣기: ${if (PikraState.isListening) "켜짐" else "꺼짐"}")
+        sb.appendLine("듣기: ${if (PikraState.isListening) "켜짐" else if (PikraState.isPowerSaveStandby) "절전 대기(폰 마이크 꺼짐)" else "꺼짐"}")
         sb.appendLine("[실시간 진단]")
         for (line in stateLines(context)) sb.appendLine(line)
         sb.appendLine("[기록]")
@@ -275,6 +289,7 @@ object PikraDiag {
         sb.appendLine("Gemini API 키: ${if (PikraState.hasGeminiApiKey(context)) "설정됨" else "미설정"}")
         sb.appendLine("상시 오프라인 호출어 대기: ${if (PikraState.isAlwaysOfflineWakeEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("안경 버튼(0x59) 통화 열기: ${if (PikraState.isGlassesButtonCallEnabled(context)) "켜짐" else "꺼짐"}")
+        sb.appendLine("절전 대기(안경 버튼으로만 부르기): ${if (PikraState.isPowerSaveStandbyEnabled(context)) "켜짐" else "꺼짐"} · 상태=${if (PikraState.isPowerSaveStandby) "대기 중(폰 마이크 꺼짐 · 안경 BLE 유지)" else "아니오"} · 진입 지연 ${PikraService.POWER_SAVE_STANDBY_DELAY_MS / 1000}초")
         sb.appendLine("화면 꺼짐 호출어 증폭(Vosk 오프라인 감지): ${if (PikraState.isWakeAmplifyEnabled(context)) "켜짐" else "꺼짐"}")
         sb.appendLine("배터리 최적화 예외: ${if (PikraPerms.isIgnoringBatteryOptimizations(context)) "적용됨" else "꺼짐"}")
         sb.appendLine("[안경 (BLE)]")

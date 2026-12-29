@@ -276,7 +276,7 @@ object PikraInterpreter {
         resetStats()
         running = true
         val gen = ++startGeneration
-        val needReleaseWait = PikraState.isListening
+        val needReleaseWait = PikraState.isListening || PikraState.isPowerSaveStandby
         statusText = if (needReleaseWait) "호출어 마이크를 놓는 중…" else "연결 준비 중…"
         appendLog("통역 시작 요청 (호출어 듣기=${if (needReleaseWait) "켜짐 → 마이크 해제 대기" else "꺼짐"})")
 

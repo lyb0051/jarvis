@@ -156,6 +156,13 @@ object GlassesManager {
      */
     @Volatile var onGlassesButton: (() -> Unit)? = null
 
+    /**
+     * 0x59(GPT_UPLOAD) 프레임의 페이로드(6바이트 헤더 뒤 = N x 40바이트 Opus 패킷) — 절전 대기 중
+     * 안경 마이크 스트림에서 '사진 찍어' 같은 음성 명령을 알아듣는 데 쓴다. bleHandler 스레드에서 불리므로
+     * 받는 쪽이 직접 동기화해야 한다. 예전(안경 버튼으로 통화 열기)을 쓰지 않을 때는 null.
+     */
+    @Volatile var onGlassesAudioFrame: ((payload: ByteArray) -> Unit)? = null
+
     /** 마지막으로 안경 버튼(0x59)을 감지한 시각(진단 로그용). */
     @Volatile var lastButtonAt: Long = 0L
     @Volatile var lastButtonHex: String = ""
@@ -1009,6 +1016,11 @@ object GlassesManager {
             val now = System.currentTimeMillis()
             lastButtonAt = now
             lastButtonHex = hex
+            // 절전 대기 중 안경 마이크 스트림 명령 인식용 — 헤더 뒤 Opus 패킷을 빠짐없이 넘긴다.
+            try {
+                onGlassesAudioFrame?.invoke(payload)
+            } catch (_: Exception) {
+            }
             if (now - lastButtonDispatchAt >= BUTTON_DEBOUNCE_MS) {
                 lastButtonDispatchAt = now
                 onGlassesButton?.invoke()

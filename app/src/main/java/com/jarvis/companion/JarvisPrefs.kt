@@ -313,4 +313,38 @@ object JarvisPrefs {
             .putLong(KEY_LAST_INTERACTION_AT, at)
             .apply()
     }
+
+    // ---------- 0.5.2 절전 대기 · 안경 ----------
+
+    private const val KEY_POWER_SAVE_STANDBY = "power_save_standby"
+    private const val KEY_USER_NAME = "user_name"
+
+    /**
+     * 0.5.2 절전 대기(피크라와 같은 구조): 대기 중에는 폰 마이크·호출어 듣기·PARTIAL_WAKE_LOCK을 내리고
+     * 안경 BLE 연결만 유지한다. 안경의 '헤이사이언'·뒤쪽 버튼(0x59 스트림)으로 깨운다. 기본 켜짐.
+     */
+    fun isPowerSaveStandby(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_POWER_SAVE_STANDBY, true)
+
+    fun setPowerSaveStandby(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_POWER_SAVE_STANDBY, on)
+            .apply()
+    }
+
+    /** 절전 대기에서 깨어날 때 인사에 쓰는 이름. 없으면 빈 문자열(이름 없이 인사). */
+    fun getUserName(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_USER_NAME, "영빈")
+            .orEmpty()
+            .trim()
+
+    fun setUserName(context: Context, name: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_USER_NAME, name.trim())
+            .apply()
+    }
 }

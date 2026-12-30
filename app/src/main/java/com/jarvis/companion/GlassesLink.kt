@@ -1,0 +1,785 @@
+package com.jarvis.companion
+
+import android.Manifest
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import java.util.UUID
+
+/**
+ * 0.5.2 자비스가 상시 붙어 있는 안경 BLE 연결 (HeyCyan 계열 + EyeVue 계열).
+ *
+ *  · 절전 대기 중에도 이 연결(BLE)만은 살려 둔다 — 안경의 '헤이사이언'·뒤쪽 버튼(0x59 스트림)을 받으려면 필요하다.
+ *  · 마지막으로 한 번이라도 연결했던 안경(안경 탐색기에서 연결한 기기 포함)을 기억하고 자동으로 다시 붙는다.
+ *  · 끊기면 2→5→10→20→30초 간격으로 다시 붙고, HeyCyan이면 25초마다 하트비트(0x45)를 보낸다.
+ *  · 0x59(GPT_UPLOAD) 프레임의 페이로드(6바이트 헤더 뒤 = N×40바이트 Opus 패킷)를 [onAudioPayload]로 넘긴다.
+ *  · 진단은 JarvisService.appendDiary("[안경] ...")로 쌓인다(앱의 기억·대화 기록 보기에서 그대로 보임).
+ */
+object GlassesLink {
+
+    private const val PREFS = "jarvis_glasses_link"
+    private const val KEY_MAC = "mac"
+    private const val KEY_NAME = "name"
+    private const val KEY_AUTO = "auto"
+
+    private const val UUID_HC_SERVICE = "de5bf728-d711-4e47-af26-65e3012a5dc7"
+    private const val UUID_HC_WRITE = "de5bf72a-d711-4e47-af26-65e3012a5dc7"
+    private const val UUID_HC_NOTIFY = "de5bf729-d711-4e47-af26-65e3012a5dc7"
+    private const val UUID_EV_SERVICE = "0000aa12-0000-1000-8000-00805f9b34fb"
+    private const val UUID_EV_WRITE = "0000aa13-0000-1000-8000-00805f9b34fb"
+    private const val UUID_EV_NOTIFY = "0000aa14-0000-1000-8000-00805f9b34fb"
+    private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+
+    const val FAMILY_HEYCYAN = "heycyan"
+    const val FAMILY_EYEVUE = "eyevue"
+    const val FAMILY_UNKNOWN = "unknown"
+
+    private const val SUPERVISE_INTERVAL_MS = 2_000L
+    private const val OP_TIMEOUT_MS = 4_000L
+    private const val CONNECT_TIMEOUT_MS = 12_000L
+    private const val HEARTBEAT_INTERVAL_MS = 25_000L
+    private val RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
+
+    /** HeyCyan 하트비트(0x45) 프레임. */
+    private val FRAME_HEARTBEAT = byteArrayOf(0xBC.toByte(), 0x45, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())
+
+    // ---- 상태(어느 스레드에서 읽어도 되게 @Volatile) ----
+    /** "disconnected" / "connecting" / "connected" */
+    @Volatile var connectionState: String = "disconnected"
+        private set
+    @Volatile var subscribed: Boolean = false
+        private set
+    @Volatile var family: String = ""
+        private set
+    @Volatile var supportsHeyCyan: Boolean = false
+        private set
+    @Volatile var supportsEyeVue: Boolean = false
+        private set
+    @Volatile var deviceName: String = ""
+        private set
+    @Volatile var deviceMac: String = ""
+        private set
+    @Volatile var statusText: String = "안경 연결 안 됨"
+
+    @Volatile var wifiIp: String = ""
+        private set
+    @Volatile var lastWifiIpAt: Long = 0L
+        private set
+    @Volatile var wifiSsid: String = ""
+        private set
+    @Volatile var wifiPass: String = ""
+        private set
+    @Volatile var lastWifiErrorCode: Int = -1
+        private set
+    @Volatile var lastWifiErrorAt: Long = 0L
+        private set
+
+    @Volatile var lastNotifyAt: Long = 0L
+        private set
+    @Volatile var lastNotifyHex: String = ""
+        private set
+    @Volatile var lastAudioFrameAt: Long = 0L
+        private set
+    @Volatile var lastAudioPayloadBytes: Int = 0
+        private set
+
+    @Volatile var lastTxLabel: String = ""
+        private set
+    @Volatile var lastTxHex: String = ""
+        private set
+    @Volatile var lastTxAt: Long = 0L
+        private set
+
+    /** 0x59 페이로드(6바이트 프레임 헤더 제거 후, N×40바이트 Opus 패킷). bleHandler 스레드에서 불린다. */
+    @Volatile var onAudioPayload: ((payload: ByteArray) -> Unit)? = null
+
+    /** 안경이 BLE로 붙어 명령 채널 구독까지 끝난 순간. */
+    @Volatile var onConnected: (() -> Unit)? = null
+
+    /** 연결이 끊긴 순간(재연결은 이 객체가 알아서 한다). */
+    @Volatile var onDisconnected: (() -> Unit)? = null
+
+    private var appContext: Context? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var bleThread: HandlerThread? = null
+    private var bleHandler: Handler? = null
+
+    // bleHandler 스레드에서만 만진다.
+    private var gatt: BluetoothGatt? = null
+
+    @Volatile private var connected = false
+    @Volatile private var connecting = false
+
+    @Volatile private var serviceActive = false
+    @Volatile private var wantConnected = false
+    private var supervising = false
+    private var retryIndex = 0
+    private var nextRetryAt = 0L
+    private var nextHeartbeatAt = 0L
+    private var connectedAtElapsed = 0L
+
+    @Volatile private var hcWrite: String? = null
+    @Volatile private var hcNotify: String? = null
+    @Volatile private var evWrite: String? = null
+    @Volatile private var evNotify: String? = null
+
+    @Volatile var savedMac: String = ""
+        private set
+    @Volatile var savedName: String = ""
+        private set
+
+    private sealed class Op {
+        data class Write(val charUuid: String, val bytes: ByteArray) : Op()
+        data class Subscribe(val charUuid: String, val indicate: Boolean) : Op()
+    }
+
+    private val opQueue = ArrayDeque<Op>()
+    private var opInFlight: Op? = null
+
+    private val opTimeoutRunnable = Runnable {
+        if (opInFlight != null) {
+            opInFlight = null
+            startNextOp()
+        }
+    }
+
+    private val connectTimeoutRunnable = Runnable {
+        if (connecting && !connected) {
+            log("연결 시간 초과 (${CONNECT_TIMEOUT_MS / 1000}초)")
+            bleHandler?.post { disconnectInternal("연결 시간 초과") }
+        }
+    }
+
+    private fun log(msg: String) {
+        JarvisService.appendDiary("[안경] $msg")
+    }
+
+    fun init(context: Context) {
+        if (appContext == null) {
+            appContext = context.applicationContext
+            val sp = appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            savedMac = sp.getString(KEY_MAC, "").orEmpty()
+            savedName = sp.getString(KEY_NAME, "").orEmpty()
+            bleThread = HandlerThread("jarvis-glasses-link").also { it.start() }
+            bleHandler = Handler(bleThread!!.looper)
+        }
+    }
+
+    fun hasBlePermissions(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun adapter(): android.bluetooth.BluetoothAdapter? {
+        val ctx = appContext ?: return null
+        return (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    }
+
+    fun isBluetoothEnabled(): Boolean = try {
+        adapter()?.isEnabled == true
+    } catch (_: Exception) {
+        false
+    }
+
+    fun isConnected(): Boolean = connected && subscribed && (writeCharForFamily(null) != null)
+
+    fun isBleConnected(): Boolean = connected
+
+    private fun writeCharForFamily(fam: String?): String? = when (fam) {
+        FAMILY_EYEVUE -> evWrite
+        FAMILY_HEYCYAN -> hcWrite
+        else -> hcWrite ?: evWrite
+    }
+
+    fun supports(fam: String): Boolean = when (fam) {
+        FAMILY_HEYCYAN -> supportsHeyCyan
+        FAMILY_EYEVUE -> supportsEyeVue
+        else -> supportsHeyCyan || supportsEyeVue
+    }
+
+    private fun charsFor(fam: String): Pair<String?, String?> = when (fam) {
+        FAMILY_EYEVUE -> evWrite to evNotify
+        else -> hcWrite to hcNotify
+    }
+
+    /** 안경 탐색기에서 연결한 기기를 기억해 둔다(자비스 절전 대기·같이 보기가 자동으로 다시 붙도록). */
+    fun noteKnownDevice(context: Context, mac: String, name: String?) {
+        init(context)
+        if (mac.isBlank()) return
+        val cleanName = name.orEmpty().trim()
+        val sp = appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_MAC, mac).putString(KEY_NAME, cleanName).putBoolean(KEY_AUTO, true).apply()
+        savedMac = mac
+        if (cleanName.isNotBlank()) savedName = cleanName
+        log("마지막 안경 저장: ${cleanName.ifBlank { "?" }} ($mac)")
+        if (serviceActive) {
+            wantConnected = true
+            retryIndex = 0
+            nextRetryAt = 0L
+            ensureSupervisor()
+        }
+    }
+
+    fun onServiceStarted(context: Context) {
+        init(context)
+        serviceActive = true
+        ensureSupervisor()
+        if (savedMac.isNotBlank() && hasBlePermissions(context)) {
+            wantConnected = true
+            retryIndex = 0
+            nextRetryAt = 0L
+            deviceMac = savedMac
+            deviceName = savedName
+        } else if (savedMac.isBlank()) {
+            log("저장된 안경이 없어요 — 안경 탐색기에서 한 번 연결해 주세요")
+        } else {
+            log("블루투스 권한이 없어 안경 자동 연결을 못 해요")
+        }
+    }
+
+    fun onServiceStopped() {
+        serviceActive = false
+        wantConnected = false
+        supervising = false
+        mainHandler.removeCallbacks(superviseRunnable)
+        bleHandler?.post { disconnectInternal("자비스 종료 — 안경 연결 해제") }
+    }
+
+    /** 저장된 마지막 안경에 다시 붙는다(스캔 없이). */
+    fun connectSaved(context: Context): Boolean {
+        init(context)
+        val mac = savedMac.ifBlank { deviceMac }
+        if (mac.isBlank()) return false
+        if (!hasBlePermissions(context) || !isBluetoothEnabled()) return false
+        wantConnected = true
+        retryIndex = 0
+        nextRetryAt = 0L
+        deviceMac = mac
+        if (deviceName.isBlank()) deviceName = savedName
+        ensureSupervisor()
+        bleHandler?.post {
+            disconnectInternal("다시 연결 중…")
+            connectInternal(mac)
+        }
+        return true
+    }
+
+    fun disconnect() {
+        wantConnected = false
+        nextRetryAt = 0L
+        supervising = false
+        mainHandler.removeCallbacks(superviseRunnable)
+        bleHandler?.post { disconnectInternal("연결 해제 (수동)") }
+    }
+
+    private val superviseRunnable = object : Runnable {
+        override fun run() {
+            superviseTick()
+            if (supervising) mainHandler.postDelayed(this, SUPERVISE_INTERVAL_MS)
+        }
+    }
+
+    private fun ensureSupervisor() {
+        if (supervising) return
+        supervising = true
+        mainHandler.removeCallbacks(superviseRunnable)
+        mainHandler.post(superviseRunnable)
+    }
+
+    private fun superviseTick() {
+        val ctx = appContext ?: return
+        if (!serviceActive && !wantConnected) {
+            supervising = false
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (wantConnected && !connected && !connecting && now >= nextRetryAt) {
+            if (!hasBlePermissions(ctx)) {
+                statusText = "블루투스 권한이 필요해요"
+                nextRetryAt = now + 10_000L
+            } else if (!isBluetoothEnabled()) {
+                statusText = "Bluetooth가 꺼져 있어요 — 켜지면 자동 연결"
+                nextRetryAt = now + 5_000L
+            } else {
+                val mac = deviceMac.ifBlank { savedMac }
+                if (mac.isNotBlank()) bleHandler?.post { connectInternal(mac) }
+            }
+        }
+        if (connected && subscribed && family == FAMILY_HEYCYAN && now >= nextHeartbeatAt) {
+            nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
+            val w = hcWrite ?: return
+            enqueueOp(Op.Write(w, FRAME_HEARTBEAT))
+        }
+    }
+
+    private fun scheduleRetry(reason: String) {
+        val delay = RETRY_DELAYS_MS[retryIndex.coerceAtMost(RETRY_DELAYS_MS.size - 1)]
+        if (retryIndex < RETRY_DELAYS_MS.size - 1) retryIndex++
+        nextRetryAt = SystemClock.elapsedRealtime() + delay
+        statusText = "안경 연결 끊김 — ${delay / 1000}초 뒤 재시도 ($reason)"
+    }
+
+    private fun connectInternal(mac: String) {
+        val ctx = appContext ?: return
+        if (connecting || connected) return
+        connecting = true
+        connectionState = "connecting"
+        deviceMac = mac
+        val label = deviceName.ifBlank { savedName.ifBlank { mac } }
+        statusText = "안경 연결 중… ($label)"
+        opQueue.clear()
+        opInFlight = null
+        bleHandler?.removeCallbacks(opTimeoutRunnable)
+        bleHandler?.removeCallbacks(connectTimeoutRunnable)
+        val device = try {
+            adapter()?.getRemoteDevice(mac)
+        } catch (_: Exception) {
+            null
+        }
+        if (device == null) {
+            connecting = false
+            scheduleRetry("기기를 찾을 수 없음")
+            return
+        }
+        try {
+            gatt?.close()
+        } catch (_: Exception) {
+        }
+        gatt = null
+        try {
+            gatt = device.connectGatt(ctx, false, gattCallback, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
+        } catch (_: Exception) {
+            gatt = null
+        }
+        if (gatt == null) {
+            connecting = false
+            scheduleRetry("connectGatt 시작 실패")
+            return
+        }
+        bleHandler?.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+    }
+
+    private fun disconnectInternal(reason: String) {
+        val g = gatt
+        gatt = null
+        bleHandler?.removeCallbacks(connectTimeoutRunnable)
+        bleHandler?.removeCallbacks(opTimeoutRunnable)
+        opQueue.clear()
+        opInFlight = null
+        connecting = false
+        val hadAttempt = connecting || connected || subscribed
+        val wasConnected = connected || subscribed
+        connected = false
+        connecting = false
+        subscribed = false
+        connectedAtElapsed = 0L
+        connectionState = "disconnected"
+        hcWrite = null
+        hcNotify = null
+        evWrite = null
+        evNotify = null
+        supportsHeyCyan = false
+        supportsEyeVue = false
+        family = ""
+        if (wasConnected) statusText = "안경 연결 끊김"
+        try {
+            g?.disconnect()
+        } catch (_: Exception) {
+        }
+        try {
+            g?.close()
+        } catch (_: Exception) {
+        }
+        if (hadAttempt && serviceActive && wantConnected && reason != "다시 연결 중…") {
+            scheduleRetry(reason)
+        }
+        if (wasConnected) {
+            try {
+                onDisconnected?.invoke()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            bleHandler?.post {
+                if (gatt !== g) return@post
+                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    bleHandler?.removeCallbacks(connectTimeoutRunnable)
+                    connected = true
+                    connecting = false
+                    connectedAtElapsed = SystemClock.elapsedRealtime()
+                    connectionState = "connected"
+                    statusText = "안경 연결됨 · 서비스 찾는 중…"
+                    try {
+                        g.discoverServices()
+                    } catch (_: Exception) {
+                        disconnectInternal("서비스 탐색 시작 실패")
+                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                    val wasConnected = connected || subscribed
+                    if (wasConnected) log("연결 끊김 (status=$status)")
+                    disconnectInternal("연결 끊김(status=$status)")
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            bleHandler?.post {
+                if (gatt !== g) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("서비스 탐색 실패 (status=$status)")
+                    disconnectInternal("서비스 탐색 실패")
+                    return@post
+                }
+                val services = g.services.orEmpty()
+                var hw: String? = null
+                var hn: String? = null
+                var ew: String? = null
+                var en: String? = null
+                for (s in services) {
+                    val su = s.uuid.toString().lowercase()
+                    for (c in s.characteristics.orEmpty()) {
+                        val cu = c.uuid.toString().lowercase()
+                        if (su == UUID_HC_SERVICE) {
+                            if (cu == UUID_HC_WRITE) hw = cu
+                            if (cu == UUID_HC_NOTIFY) hn = cu
+                        }
+                        if (su == UUID_EV_SERVICE) {
+                            if (cu == UUID_EV_WRITE) ew = cu
+                            if (cu == UUID_EV_NOTIFY) en = cu
+                        }
+                    }
+                }
+                hcWrite = hw
+                hcNotify = hn
+                evWrite = ew
+                evNotify = en
+                supportsHeyCyan = hw != null && hn != null
+                supportsEyeVue = ew != null && en != null
+                family = when {
+                    supportsHeyCyan && !supportsEyeVue -> FAMILY_HEYCYAN
+                    supportsEyeVue && !supportsHeyCyan -> FAMILY_EYEVUE
+                    supportsHeyCyan && supportsEyeVue -> FAMILY_HEYCYAN
+                    else -> FAMILY_UNKNOWN
+                }
+                log(
+                    "서비스 ${services.size}개 · 계열 ${GlassesProtocols.familyLabel(if (family == FAMILY_UNKNOWN) null else family)}" +
+                        " · HeyCyan=$supportsHeyCyan EyeVue=$supportsEyeVue"
+                )
+                try {
+                    g.requestMtu(517)
+                } catch (_: Exception) {
+                }
+                opQueue.clear()
+                opInFlight = null
+                if (hn != null) enqueueOp(Op.Subscribe(hn, indicate = false))
+                if (en != null) enqueueOp(Op.Subscribe(en, indicate = false))
+                if (hn == null && en == null) {
+                    // 알림 채널이 없으면 명령을 받을 수 없다.
+                    log("알림(notify) 채널이 없어요 — 안경 계열을 알 수 없음")
+                    disconnectInternal("notify 채널 없음")
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleNotify(characteristic, value)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION")
+            handleNotify(characteristic, characteristic.value ?: ByteArray(0))
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            bleHandler?.post {
+                val op = opInFlight
+                if (op is Op.Write && op.charUuid.equals(characteristic.uuid.toString(), true)) {
+                    completeOp()
+                }
+            }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            bleHandler?.post {
+                val op = opInFlight
+                if (op is Op.Subscribe) {
+                    val ok = status == BluetoothGatt.GATT_SUCCESS
+                    if (ok) {
+                        subscribed = true
+                        statusText = "안경 연결됨 (${GlassesProtocols.familyLabel(if (family == FAMILY_UNKNOWN) null else family)})"
+                        log("명령 채널 구독 완료 (${if (op.indicate) "INDICATE" else "NOTIFY"}) — 안경 준비됨")
+                        try {
+                            onConnected?.invoke()
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        log("알림 구독 실패 (status=$status)")
+                    }
+                    completeOp()
+                }
+            }
+        }
+    }
+
+    private fun handleNotify(c: BluetoothGattCharacteristic, value: ByteArray) {
+        val hex = GlassesProtocols.toHex(value)
+        lastNotifyHex = hex
+        lastNotifyAt = System.currentTimeMillis()
+        bleHandler?.post {
+            if (value.isEmpty()) return@post
+            val b0 = value[0].toInt() and 0xFF
+            when {
+                b0 == 0xBC -> parseHeyCyanFrame(value, hex)
+                b0 == 0xAC && value.size >= 2 && (value[1].toInt() and 0xFF) == 0x55 -> parseEyeVueFrame(value, hex)
+            }
+        }
+    }
+
+    /** HeyCyan: [BC][cmd][len LE16][crc LE16][payload] */
+    private fun parseHeyCyanFrame(value: ByteArray, hex: String) {
+        if (value.size < 6) return
+        val cmd = value[1].toInt() and 0xFF
+        val len = (value[2].toInt() and 0xFF) or ((value[3].toInt() and 0xFF) shl 8)
+        val payloadStart = 6
+        val payloadEnd = minOf(value.size, payloadStart + len)
+        val payload = if (payloadEnd > payloadStart) value.copyOfRange(payloadStart, payloadEnd) else ByteArray(0)
+        when (cmd) {
+            0x59 -> {
+                lastAudioFrameAt = System.currentTimeMillis()
+                lastAudioPayloadBytes = payload.size
+                try {
+                    onAudioPayload?.invoke(payload)
+                } catch (_: Exception) {
+                }
+            }
+            0x41 -> {
+                if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x02) {
+                    val dataType = payload[1].toInt() and 0xFF
+                    when (dataType) {
+                        0x01 -> {
+                            if (payload.size >= 4) {
+                                val mode = payload[2].toInt() and 0xFF
+                                val st = payload[3].toInt() and 0xFF
+                                if (mode == 0x04 && st == 0x01 && payload.size >= 8) {
+                                    val ssidLen = (payload[4].toInt() and 0xFF) or ((payload[5].toInt() and 0xFF) shl 8)
+                                    val passLen = (payload[6].toInt() and 0xFF) or ((payload[7].toInt() and 0xFF) shl 8)
+                                    val ssidStart = 8
+                                    val passStart = ssidStart + ssidLen
+                                    if (ssidLen in 1..64 && passLen in 0..64 && payload.size >= passStart + passLen) {
+                                        wifiSsid = String(payload, ssidStart, ssidLen, Charsets.UTF_8)
+                                        wifiPass = String(payload, passStart, passLen, Charsets.UTF_8)
+                                        append("[안경] Wi-Fi 정보(HeyCyan): SSID=$wifiSsid")
+                                    }
+                                } else {
+                                    append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}")
+                                }
+                            }
+                        }
+                        0x03 -> {
+                            if (payload.size >= 6) {
+                                val ip = (2..5).joinToString(".") { (payload[it].toInt() and 0xFF).toString() }
+                                if (ip != "0.0.0.0") {
+                                    wifiIp = ip
+                                    lastWifiIpAt = System.currentTimeMillis()
+                                    append("[안경] Wi-Fi IP(HeyCyan 0x41): $ip")
+                                }
+                            }
+                        }
+                        else -> append("[안경] 0x41 응답 dataType=$dataType: ${hex.take(80)}")
+                    }
+                }
+            }
+            0x42 -> { /* 배터리 응답 — 지금은 사용 안 함 */ }
+            0x73 -> {
+                if (payload.size >= 5 && (payload[0].toInt() and 0xFF) == 0x08) {
+                    val ip = (1..4).joinToString(".") { (payload[it].toInt() and 0xFF).toString() }
+                    if (ip != "0.0.0.0") {
+                        wifiIp = ip
+                        lastWifiIpAt = System.currentTimeMillis()
+                        append("[안경] Wi-Fi IP 알림(0x73 08): $ip")
+                    }
+                } else if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x09) {
+                    lastWifiErrorCode = payload[1].toInt() and 0xFF
+                    lastWifiErrorAt = System.currentTimeMillis()
+                    append("[안경] P2P/Wi-Fi 오류 알림(0x73 09): ${lastWifiErrorCode}")
+                }
+            }
+            else -> {
+                // 알 수 없는 프레임은 마지막 notify 시각만 남긴다.
+            }
+        }
+    }
+
+    /** EyeVue: [AC 55][len BE16][cmd][payload][crc] */
+    private fun parseEyeVueFrame(value: ByteArray, hex: String) {
+        if (value.size < 6) return
+        val len = ((value[2].toInt() and 0xFF) shl 8) or (value[3].toInt() and 0xFF)
+        val cmd = value[4].toInt() and 0xFF
+        val payloadEnd = minOf(value.size - 1, 5 + (len - 2).coerceAtLeast(0))
+        val payload = if (payloadEnd > 5) value.copyOfRange(5, payloadEnd) else ByteArray(0)
+        when (cmd) {
+            0x25 -> {
+                // CMD_RECEIVE_WIFI_INFO: Wi-Fi SSID 문자열
+                val ssid = String(payload, Charsets.UTF_8).trim()
+                if (ssid.isNotEmpty()) {
+                    wifiSsid = ssid
+                    append("[안경] Wi-Fi SSID 알림(EyeVue 0x25): $ssid")
+                }
+            }
+            0x67 -> {
+                val first = payload.firstOrNull()?.toInt()?.and(0xFF) ?: -1
+                append("[안경] 0x67 라이브 응답: payload=${GlassesProtocols.toHex(payload).take(40)}" + if (first == 0) " (거부: 배터리 부족/카메라 사용 중)" else "")
+            }
+            0x39 -> append("[안경] 0x39 Wi-Fi 응답: ${GlassesProtocols.toHex(payload).take(40)}")
+            0x53 -> append("[안경] 배터리 응답(0x53)")
+            else -> {
+                // 그 밖의 응답은 lastNotify만 남긴다.
+            }
+        }
+    }
+
+    private fun append(msg: String) = JarvisService.appendDiary(msg)
+
+    // ---- GATT 작업 큐 ----
+
+    private fun enqueueOp(op: Op) {
+        bleHandler?.post {
+            opQueue.addLast(op)
+            startNextOp()
+        }
+    }
+
+    private fun startNextOp() {
+        if (opInFlight != null) return
+        val op = opQueue.removeFirstOrNull() ?: return
+        val g = gatt
+        if (g == null) {
+            startNextOp()
+            return
+        }
+        opInFlight = op
+        bleHandler?.removeCallbacks(opTimeoutRunnable)
+        bleHandler?.postDelayed(opTimeoutRunnable, OP_TIMEOUT_MS)
+        val ok = when (op) {
+            is Op.Write -> writeCompat(g, op.charUuid, op.bytes)
+            is Op.Subscribe -> subscribeCompat(g, op.charUuid, op.indicate)
+        }
+        if (!ok) completeOp()
+    }
+
+    private fun completeOp() {
+        bleHandler?.removeCallbacks(opTimeoutRunnable)
+        opInFlight = null
+        startNextOp()
+    }
+
+    private fun findChar(g: BluetoothGatt, uuid: String): BluetoothGattCharacteristic? {
+        for (s in g.services.orEmpty()) {
+            for (c in s.characteristics.orEmpty()) {
+                if (c.uuid.toString().equals(uuid, true)) return c
+            }
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun writeCompat(g: BluetoothGatt, charUuid: String, bytes: ByteArray): Boolean {
+        val c = findChar(g, charUuid) ?: return false
+        c.writeType = if (c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        c.value = bytes
+        return g.writeCharacteristic(c)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun subscribeCompat(g: BluetoothGatt, charUuid: String, indicate: Boolean): Boolean {
+        val c = findChar(g, charUuid) ?: return false
+        if (!g.setCharacteristicNotification(c, true)) return false
+        val cccd = c.getDescriptor(UUID.fromString(CCCD_UUID)) ?: return false
+        cccd.value = if (indicate) byteArrayOf(0x02, 0x00) else byteArrayOf(0x01, 0x00)
+        return g.writeDescriptor(cccd)
+    }
+
+    // ---- 명령 보내기 ----
+
+    /** HeyCyan 0x41(glassesControl) 프레임을 보낸다. payload 예: 02 01 14 01 (라이브 시작), 02 01 07 (마이크 스트림 시작). */
+    fun sendHeyCyanControl(payload: ByteArray, label: String): Boolean {
+        val w = hcWrite
+        if (!isConnected() || w == null) {
+            append("[안경] $label 전송 실패 — 안경 연결 없음")
+            return false
+        }
+        val frame = GlassesProtocols.heycyanFrame(0x41, payload)
+        recordTx(label, frame)
+        enqueueOp(Op.Write(w, frame))
+        return true
+    }
+
+    /** EyeVue 명령(cmd + payload) 프레임을 보낸다. 예: 0x57 00 (마이크 스트림 시작), 0x67 30 (라이브). */
+    fun sendEyeVueCommand(cmd: Int, payload: ByteArray, label: String): Boolean {
+        val w = evWrite
+        if (!isConnected() || w == null) {
+            append("[안경] $label 전송 실패 — 안경 연결 없음")
+            return false
+        }
+        val frame = GlassesProtocols.eyevueFrame(cmd, payload)
+        recordTx(label, frame)
+        enqueueOp(Op.Write(w, frame))
+        return true
+    }
+
+    private fun recordTx(label: String, frame: ByteArray) {
+        lastTxLabel = label
+        lastTxHex = GlassesProtocols.toHex(frame)
+        lastTxAt = System.currentTimeMillis()
+    }
+
+    /** 라이브 시작 전에 지난 Wi-Fi 정보를 비운다(이번 시도에서 새로 받았는지 구분하려고). */
+    fun clearWifiInfo() {
+        wifiIp = ""
+        wifiSsid = ""
+        wifiPass = ""
+        lastWifiIpAt = 0L
+        lastWifiErrorCode = -1
+    }
+
+    fun familyLabel(): String = when (family) {
+        FAMILY_HEYCYAN -> "HeyCyan 계열"
+        FAMILY_EYEVUE -> "EyeVue 계열"
+        else -> "계열 미확인"
+    }
+
+    /** 안경 연결 상태 한 줄(설정 화면 표시용). */
+    fun statusSummary(): String = when {
+        isConnected() -> "안경 연결됨 · ${deviceName.ifBlank { deviceMac }} · ${familyLabel()}"
+        connectionState == "connecting" -> "안경 연결 중… (${deviceName.ifBlank { deviceMac }})"
+        savedMac.isNotBlank() -> "안경 연결 대기 중 · 저장된 안경 ${savedName.ifBlank { savedMac }}"
+        else -> "안경 연결 안 됨 (안경 탐색기에서 한 번 연결해 주세요)"
+    }
+}

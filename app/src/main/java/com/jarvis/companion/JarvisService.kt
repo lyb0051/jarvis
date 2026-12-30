@@ -40,7 +40,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 import org.vosk.LibVosk
 import org.vosk.LogLevel
@@ -93,7 +96,10 @@ enum class JarvisState(val label: String) {
     WAKE_LISTENING("듣는 중 · '자비스' 또는 '피크라' 부르면 대답해요"),
     COMMAND_LISTENING("말씀하세요 (듣는 중...)"),
     THINKING("생각 중..."),
-    SPEAKING("말하는 중...")
+    SPEAKING("말하는 중..."),
+
+    /** 0.5.2 절전 대기 — 폰 마이크·호출어 듣기는 꺼져 있고 안경 BLE만 살아 있다. */
+    STANDBY("절전 대기 · '헤이사이언' 또는 안경 버튼으로 불러요")
 }
 
 data class DiaryEntry(
@@ -161,6 +167,42 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     /** 호출어가 들린 그 발화가 아직 확정되지 않았는지(Vosk가 호출어를 다른 단어로 고쳐 적는 경우 대비). */
     private var wakeUtteranceOpen = false
+
+    // ---------- 0.5.2 절전 대기 · 안경 마이크 · 같이 보기 ----------
+
+    /** 절전 대기 중인지 — 폰 마이크·호출어 듣기·PARTIAL_WAKE_LOCK은 내리고 안경 BLE만 유지한다. */
+    @Volatile
+    private var powerSaveStandby = false
+
+    /** 지금 듣기 입력이 안경 마이크(0x59 Opus 스트림)인지 — 이 동안엔 폰 마이크를 켜지 않는다. */
+    @Volatile
+    private var glassesMicActive = false
+
+    /** 마지막으로 안경 0x59 패킷을 받은 시각(ms). 이 시각이 최근이면 안경 마이크 스트림이 살아 있다고 본다. */
+    @Volatile
+    private var glassesStreamLastAt = 0L
+
+    /** 안경 0x59 페이로드에서 잘라 낸 40바이트 Opus 패킷 큐(ble 스레드가 넣고, 캡처 스레드가 꺼낸다). */
+    private val glassesPacketLock = Any()
+    private val glassesPackets = ArrayDeque<Pair<Long, ByteArray>>()
+
+    /** 안경 마이크로 깨어난 턴 — 다음에 듣는 말은 호출어 없이 명령으로 받는다. */
+    @Volatile
+    private var glassesWakeTurnPending = false
+
+    /** 마지막으로 안경 0x59로 절전 대기를 깬 시각(ms) — 같은 스트림의 연속 패킷으로 여러 번 깨지 않게. */
+    private var lastGlassesWakeAt = 0L
+
+    /** 0x57 / 0x41 02 01 07 (안경 마이크 스트림 시작) 시도 기록 — 실기에서 먹는지 진단용. */
+    private var glassesMicStartTriedAt = 0L
+    private var glassesMicStartFamily = ""
+    private var glassesMicStartWaitRunnable: Runnable? = null
+
+    /** 절전 대기 진입 예약 러너블(메인 스레드). */
+    private val powerSaveRunnable = Runnable { checkPowerSaveStandby() }
+
+    /** 같이 보기 상태 구독(서비스가 켜져 있는 동안). */
+    private var shareStateJob: kotlinx.coroutines.Job? = null
 
     /** 다른 앱이 마이크를 쓰는 동안 잠시 물러나 있는 상태. */
     @Volatile
@@ -496,10 +538,24 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 return START_STICKY
             }
             ACTION_REFRESH_TIMING -> {
-                // 민감도/설정이 바뀌었을 때 마이크를 새 설정으로 다시 연다.
-                if (_isRunning.value && !isCommandCapturing && !micYielded) {
+                if (_isRunning.value && powerSaveStandby) {
+                    // 0.5.2: 절전 대기 설정을 껐다 — 곧바로 폰 마이크 듣기로 복귀한다.
+                    if (!JarvisPrefs.isPowerSaveStandby(this)) {
+                        exitPowerSaveStandby("설정에서 절전 대기 끔")
+                        if (!isCommandCapturing && !micYielded) startAmbientListening()
+                    }
+                } else if (_isRunning.value && !isCommandCapturing && !micYielded) {
+                    // 민감도/설정이 바뀌었을 때 마이크를 새 설정으로 다시 연다.
                     startAmbientListening()
                 }
+                return START_STICKY
+            }
+            ACTION_SHARE_STOP -> {
+                if (_isRunning.value) stopShareInternal(byVoice = false)
+                return START_STICKY
+            }
+            ACTION_SHARE_START -> {
+                if (_isRunning.value) startShareInternal()
                 return START_STICKY
             }
             ACTION_PROACTIVE_NOW -> {
@@ -544,6 +600,11 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         acquireWakeLock()
         prefetchFillers()
         registerMicYieldWatcher()
+        // 0.5.2: 안경 BLE 상시 연결(절전 대기·'같이 보자' 공통)과 공유 보기 상태 구독.
+        GlassesLink.onAudioPayload = { payload -> onGlassesAudioPayload(payload) }
+        GlassesLink.onServiceStarted(this)
+        startShareStateObserver()
+        schedulePowerSaveStandby()
         initVoskAndListen()
     }
 
@@ -589,6 +650,14 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         _geminiLiveStatus.value = "꺼짐"
         mainHandler.removeCallbacksAndMessages(null)
         reactionInFlight = false
+        if (GlassesLivePreview.isActive) GlassesLivePreview.stop(this, "자비스 OFF")
+        sendGlassesMicStop("자비스 OFF")
+        powerSaveStandby = false
+        glassesWakeTurnPending = false
+        GlassesLink.onAudioPayload = null
+        GlassesLink.onServiceStopped()
+        shareStateJob?.cancel()
+        shareStateJob = null
         stopWakeWordService()
         stopAllSpeech()
         releaseWakeLock()
@@ -643,23 +712,39 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      */
     private fun startAmbientListening() {
         if (!_isRunning.value || isCommandCapturing || micYielded || isGoogleHandoffActive()) return
+        if (powerSaveStandby) return
 
         stopWakeWordService()
-        if (!hasMicPermission()) {
+        if (!hasMicPermission() && !glassesStreamFresh()) {
             appendDiary("마이크 권한이 없어 듣지 못합니다")
             return
         }
-        if (shouldUseGeminiLive()) {
+        val started = if (shouldUseGeminiLive()) {
             startGeminiLiveListening()
-            return
+        } else {
+            val model = voskModel
+            if (model == null) {
+                // 오프라인 모델이 아직 없으면 풀고, 준비되면 콜백이 다시 부른다.
+                ensureVoskModelLoaded()
+                return
+            }
+            startVoskListening(model)
         }
-        val model = voskModel
-        if (model == null) {
-            // 오프라인 모델이 아직 없으면 풀고, 준비되면 콜백이 다시 부른다.
-            ensureVoskModelLoaded()
-            return
+        if (!started) return
+        if (glassesMicActive) {
+            // 안경 마이크로 깨어난 턴 — 다음 말은 호출어 없이 명령으로 받는다('띵'은 이미 깨움 소리로 냈다).
+            if (glassesWakeTurnPending) {
+                glassesWakeTurnPending = false
+                beginCommandCapture(fromGeminiLive = shouldUseGeminiLive(), playTone = false)
+                wakeUtteranceOpen = false
+            }
+        } else {
+            // 안경 스트림이 끝나 폰 마이크로 폴백한 경우 — 다음 안경 스트림까지 호출어 없이 명령 받기 예약은 버린다.
+            glassesWakeTurnPending = false
+            // 폰 마이크로 듣는 동안에도 안경 마이크 스트림(0x57 / 0x41 02 01 07)을 한 번 켜 달라고 시도한다.
+            maybeRequestGlassesMicStart()
         }
-        startVoskListening(model)
+        schedulePowerSaveStandby()
     }
 
     /** 0.5.1: 지금 Gemini Transcribe Live 1로 들을 수 있는지. */
@@ -685,13 +770,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * (1) AGC가 붙은 VOICE_RECOGNITION 입력을 쓰고, (2) 인식기에 넣기 전에 소리를 키우고(프리게인),
      * (3) 지금 들어오는 음량을 화면에 보여 주기 위해서다.
      */
-    private fun startVoskListening(model: Model) {
+    private fun startVoskListening(model: Model): Boolean {
         val sensitivity = JarvisPrefs.getSensitivity(this)
-        val record = createAudioRecord()
-        if (record == null) {
-            appendDiary("마이크를 열지 못했습니다 — 다른 앱이 쓰고 있으면 끝난 뒤 다시 시도합니다")
-            return
-        }
+        val opened = openVoiceInput(sensitivity) ?: return false
         val recognition = try {
             Recognizer(model, SAMPLE_RATE.toFloat()).also {
                 // 0.4.5: 단어별 확신도(conf)를 받아서, 선풍기·이불 소리 같은 잡음을 말로 착각한 걸 걸러 낸다.
@@ -702,31 +783,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             }
         } catch (e: Exception) {
             try {
-                record.release()
+                opened.input.close()
             } catch (_: Exception) {
             }
+            releaseEffects(opened)
             appendDiary("음성 인식기를 열지 못했습니다: ${e.message}")
-            return
+            return false
         }
-        try {
-            record.startRecording()
-        } catch (e: Exception) {
-            try {
-                record.release()
-            } catch (_: Exception) {
-            }
-            try {
-                recognition.close()
-            } catch (_: Exception) {
-            }
-            appendDiary("마이크를 시작하지 못했습니다: ${e.message}")
-            return
-        }
-        val agcEffect = createAgc(record)
-        // 0.4.8: 차 안처럼 시끄러운 곳 대비 — '멀리'가 아니면 폰의 소음 억제를 켠다.
-        val nsEffect = createNoiseSuppressor(record, enable = sensitivity != MicSensitivity.FAR)
-        val flag = java.util.concurrent.atomic.AtomicBoolean(true)
-        audioRecord = record
+        val flag = AtomicBoolean(true)
+        audioRecord = opened.record
         captureFlag = flag
         _sttEngineLabel.value = voskActiveLabel()
         _geminiLiveStatus.value = if (geminiFallbackReason.isNotBlank()) {
@@ -736,12 +801,304 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
         _phase.value = JarvisState.WAKE_LISTENING
         captureThread = Thread(
-            { captureLoop(recognition, record, sensitivity, agcEffect, nsEffect, flag) },
+            { captureLoop(recognition, opened.input, sensitivity, opened.agc, opened.ns, flag) },
             "jarvis-mic"
         ).apply {
             priority = Thread.NORM_PRIORITY + 2
             start()
         }
+        return true
+    }
+
+    // ==================================================================
+    // 0.5.2 안경 마이크(0x59 Opus 스트림) 입력 — 절전 대기에서 깨운 뒤의 대화는 폰 마이크 대신 이걸로 듣는다
+    // ==================================================================
+
+    /** 마이크 입력 추상화 — 폰 마이크(AudioRecord) 또는 안경 마이크(0x59 Opus 스트림). */
+    private interface PcmInput {
+        /** size 샘플을 읽는다. 0이면 아직 없음, <0이면 끝(안경 스트림 종료 포함). */
+        fun read(frame: ShortArray, size: Int): Int
+        fun close()
+    }
+
+    private class PhonePcmInput(private val record: AudioRecord) : PcmInput {
+        override fun read(frame: ShortArray, size: Int): Int = record.read(frame, 0, size)
+        override fun close() {
+            try {
+                record.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * 안경 0x59 스트림 입력: 40바이트 Opus 패킷을 MediaCodec Opus 디코더([GlassesOpusDecoder])로
+     * 16kHz 모노 PCM16으로 풀어 기존 캡처 루프(Vosk / Gemini Live)에 흘려 넣는다.
+     * 이 입력을 쓰는 동안에는 AudioRecord(폰 마이크)를 아예 열지 않는다.
+     */
+    private inner class GlassesPcmInput : PcmInput {
+        private val decoder = GlassesOpusDecoder()
+        private val ready = decoder.start()
+        private var pcmBytes = ByteArray(0)
+        private var pcmPos = 0
+        @Volatile private var closed = false
+        private var endLogged = false
+
+        fun isReady(): Boolean = ready
+
+        override fun read(frame: ShortArray, size: Int): Int {
+            if (!ready) return -1
+            val needBytes = size * 2
+            while (pcmBytes.size - pcmPos < needBytes) {
+                if (closed || Thread.currentThread().isInterrupted) return -1
+                val pkt = nextPacket(250L)
+                if (pkt == null) {
+                    if (System.currentTimeMillis() - glassesStreamLastAt >= GLASSES_STREAM_IDLE_MS) {
+                        if (!endLogged) {
+                            endLogged = true
+                            mainHandler.post {
+                                appendDiary("[안경 마이크] 0x59 스트림 끊김 — 폰 마이크 듣기로 폴백")
+                            }
+                        }
+                        return if (pcmBytes.size - pcmPos >= 2) copyOut(frame, size) else -1
+                    }
+                    continue
+                }
+                val pcm = try {
+                    decoder.decode(pkt)
+                } catch (_: Exception) {
+                    ByteArray(0)
+                }
+                if (pcm.isNotEmpty()) appendPcm(pcm)
+            }
+            return copyOut(frame, size)
+        }
+
+        private fun nextPacket(waitMs: Long): ByteArray? {
+            val end = System.currentTimeMillis() + waitMs
+            while (true) {
+                synchronized(glassesPacketLock) {
+                    if (glassesPackets.isNotEmpty()) return glassesPackets.removeFirst().second
+                }
+                if (closed) return null
+                if (System.currentTimeMillis() >= end) return null
+                try {
+                    Thread.sleep(8L)
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+        }
+
+        private fun appendPcm(pcm: ByteArray) {
+            val remain = pcmBytes.size - pcmPos
+            val buf = ByteArray(remain + pcm.size)
+            System.arraycopy(pcmBytes, pcmPos, buf, 0, remain)
+            System.arraycopy(pcm, 0, buf, remain, pcm.size)
+            pcmBytes = buf
+            pcmPos = 0
+        }
+
+        private fun copyOut(frame: ShortArray, size: Int): Int {
+            val n = minOf(size, (pcmBytes.size - pcmPos) / 2)
+            for (i in 0 until n) {
+                val lo = pcmBytes[pcmPos + i * 2].toInt() and 0xFF
+                val hi = pcmBytes[pcmPos + i * 2 + 1].toInt()
+                frame[i] = ((hi shl 8) or lo).toShort()
+            }
+            pcmPos += n * 2
+            if (pcmPos >= pcmBytes.size) {
+                pcmBytes = ByteArray(0)
+                pcmPos = 0
+            }
+            return n
+        }
+
+        override fun close() {
+            closed = true
+            try {
+                decoder.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private data class OpenedInput(
+        val input: PcmInput,
+        val record: AudioRecord?,
+        val agc: AutomaticGainControl?,
+        val ns: NoiseSuppressor?
+    )
+
+    private fun releaseEffects(opened: OpenedInput) {
+        try {
+            opened.agc?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            opened.ns?.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 안경 0x59 스트림이 지금 살아 있는지(최근 1.0초 안에 패킷이 왔는지). */
+    private fun glassesStreamFresh(): Boolean =
+        System.currentTimeMillis() - glassesStreamLastAt <= GLASSES_STREAM_ACTIVE_MS
+
+    /**
+     * 듣기 입력을 연다. 안경 0x59 스트림이 살아 있으면 안경 마이크(Opus 디코더)를 쓰고(폰 마이크 안 켬),
+     * 아니면 기존처럼 폰 마이크(AudioRecord + AGC/노이즈억제)를 연다.
+     */
+    private fun openVoiceInput(sensitivity: MicSensitivity): OpenedInput? {
+        if (glassesStreamFresh()) {
+            // 듣기 시작 전에 쌓여 있던 낡은 패킷(인사·TTS 소리 등)은 버리고 지금부터의 소리만 받는다.
+            clearGlassesPackets()
+            val g = GlassesPcmInput()
+            if (g.isReady()) {
+                glassesMicActive = true
+                appendDiary("[안경 마이크] 안경 0x59 스트림으로 듣기 시작 (폰 마이크 끔)")
+                return OpenedInput(g, null, null, null)
+            }
+            appendDiary("[안경 마이크] Opus 디코더를 열지 못해 폰 마이크 듣기로 폴백")
+        }
+        val record = createAudioRecord()
+        if (record == null) {
+            appendDiary("마이크를 열지 못했습니다 — 다른 앱이 쓰고 있으면 끝난 뒤 다시 시도합니다")
+            return null
+        }
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            try {
+                record.release()
+            } catch (_: Exception) {
+            }
+            appendDiary("마이크를 시작하지 못했습니다: ${e.message}")
+            return null
+        }
+        val agc = createAgc(record)
+        // 0.4.8: 차 안처럼 시끄러운 곳 대비 — '멀리'가 아니면 폰의 소음 억제를 켠다.
+        val ns = createNoiseSuppressor(record, enable = sensitivity != MicSensitivity.FAR)
+        return OpenedInput(PhonePcmInput(record), record, agc, ns)
+    }
+
+    /** 안경 마이크 스트림이 끝났는데 명령을 받는 중이면, 같은 상태 그대로 폰 마이크 캡처만 새로 연다. */
+    private fun restartCaptureWithPhoneMicAfterGlassesEnd() {
+        if (!_isRunning.value || powerSaveStandby) return
+        stopWakeWordService()
+        if (!hasMicPermission()) return
+        if (shouldUseGeminiLive()) {
+            startGeminiLiveListening()
+        } else {
+            val model = voskModel ?: return
+            startVoskListening(model)
+        }
+    }
+
+    // ---- 0x57 / 0x41 02 01 07: 앱이 안경 마이크 스트림을 직접 켜 달라고 요청 (M89-S 실기 미확인) ----
+
+    private var glassesMicStartLastAt = 0L
+
+    private fun maybeRequestGlassesMicStart() {
+        if (!GlassesLink.isConnected()) return
+        val now = System.currentTimeMillis()
+        if (now - glassesMicStartLastAt < GLASSES_MIC_START_MIN_GAP_MS) return
+        val fam = GlassesLink.family
+        if (fam != GlassesLink.FAMILY_EYEVUE && fam != GlassesLink.FAMILY_HEYCYAN) return
+        cancelGlassesMicStartWait()
+        glassesMicStartLastAt = now
+        glassesMicStartTriedAt = now
+        glassesMicStartFamily = fam
+        val label = if (fam == GlassesLink.FAMILY_EYEVUE) "EyeVue 0x57" else "HeyCyan 0x41 02 01 07"
+        val sent = if (fam == GlassesLink.FAMILY_EYEVUE) {
+            GlassesLink.sendEyeVueCommand(0x57, byteArrayOf(0x00), "안경 마이크 스트림 시작(EyeVue 0x57)")
+        } else {
+            GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x07), "안경 마이크 스트림 시작(HeyCyan 0x41 07)")
+        }
+        if (!sent) {
+            glassesMicStartTriedAt = 0L
+            return
+        }
+        appendDiary("[안경 마이크] $label 전송 → 0x59 스트림 응답 대기 (${GLASSES_MIC_START_WAIT_MS / 1000}초)")
+        val runnable = Runnable {
+            if (glassesMicStartTriedAt == now) {
+                appendDiary("[안경 마이크] $label 전송 → 응답 없음 (${GLASSES_MIC_START_WAIT_MS / 1000}초 안에 0x59 없음) — 기존 0x59 대기로 폴백")
+                glassesMicStartTriedAt = 0L
+            }
+        }
+        glassesMicStartWaitRunnable = runnable
+        mainHandler.postDelayed(runnable, GLASSES_MIC_START_WAIT_MS)
+    }
+
+    private fun cancelGlassesMicStartWait() {
+        glassesMicStartWaitRunnable?.let { mainHandler.removeCallbacks(it) }
+        glassesMicStartWaitRunnable = null
+    }
+
+    private fun sendGlassesMicStop(reason: String) {
+        cancelGlassesMicStartWait()
+        glassesMicStartTriedAt = 0L
+        if (!GlassesLink.isConnected()) return
+        when (GlassesLink.family) {
+            GlassesLink.FAMILY_EYEVUE ->
+                GlassesLink.sendEyeVueCommand(0x56, byteArrayOf(0x00), "안경 마이크 스트림 정지(EyeVue 0x56)")
+            GlassesLink.FAMILY_HEYCYAN ->
+                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x0B), "안경 마이크 스트림 정지(HeyCyan 0x41 0B)")
+        }
+        appendDiary("[안경 마이크] 정지 명령 전송 ($reason)")
+    }
+
+    /** GlassesLink가 0x59 페이로드(6바이트 프레임 헤더 제거 후 = N×40바이트 Opus 패킷)를 넘겨준다(ble 스레드). */
+    private fun onGlassesAudioPayload(payload: ByteArray) {
+        if (payload.isEmpty()) return
+        val now = System.currentTimeMillis()
+        glassesStreamLastAt = now
+        // 말하는 중(TTS)·생각 중에는 스트림을 쌓지 않는다 — TTS 소리를 안경 마이크가 주워듣고 명령으로 오인식하지 않게.
+        val speaking = _phase.value == JarvisState.SPEAKING || _phase.value == JarvisState.THINKING || replyStreamActive
+        if (speaking) return
+        val packets = ArrayList<ByteArray>()
+        var i = 0
+        while (i + GLASSES_PACKET_BYTES <= payload.size) {
+            packets.add(payload.copyOfRange(i, i + GLASSES_PACKET_BYTES))
+            i += GLASSES_PACKET_BYTES
+        }
+        if (packets.isEmpty()) return
+        synchronized(glassesPacketLock) {
+            for (p in packets) {
+                if (glassesPackets.size >= GLASSES_MAX_QUEUED_PACKETS) glassesPackets.removeFirst()
+                glassesPackets.addLast(now to p)
+            }
+        }
+        // 0x57 / 0x41 07 시도에 대한 응답(0x59 도착) 기록
+        val triedAt = glassesMicStartTriedAt
+        if (triedAt > 0L && now - triedAt <= GLASSES_MIC_START_WAIT_MS + 500L) {
+            val label = if (glassesMicStartFamily == GlassesLink.FAMILY_EYEVUE) "EyeVue 0x57" else "HeyCyan 0x41 02 01 07"
+            appendDiary("[안경 마이크] $label 전송 → 스트림 수신 (0x59, ${now - triedAt}ms 뒤)")
+            cancelGlassesMicStartWait()
+            glassesMicStartTriedAt = 0L
+        }
+        if (powerSaveStandby) {
+            mainHandler.post { if (powerSaveStandby) wakeFromPowerSaveByGlasses(now) }
+        } else if (!glassesMicActive && !isCommandCapturing && _phase.value == JarvisState.WAKE_LISTENING && !micYielded) {
+            // 폰 마이크로 듣던 중 안경 스트림이 열렸다 — 폰 마이크를 끄고 안경 마이크로 바꾼다.
+            mainHandler.post {
+                if (_isRunning.value && !powerSaveStandby && !glassesMicActive && !isCommandCapturing &&
+                    _phase.value == JarvisState.WAKE_LISTENING && glassesStreamFresh()
+                ) {
+                    appendDiary("[안경 마이크] 0x59 스트림 수신 — 폰 마이크 끄고 안경 마이크로 듣기 전환")
+                    stopWakeWordService()
+                    startAmbientListening()
+                }
+            }
+        }
+    }
+
+    private fun clearGlassesPackets() {
+        synchronized(glassesPacketLock) { glassesPackets.clear() }
     }
 
     private fun hasMicPermission(): Boolean =
@@ -800,7 +1157,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      */
     private fun captureLoop(
         recognition: Recognizer,
-        record: AudioRecord,
+        input: PcmInput,
         sensitivity: MicSensitivity,
         agcEffect: AutomaticGainControl?,
         nsEffect: NoiseSuppressor?,
@@ -814,7 +1171,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         var quietFrames = 100
         try {
             while (running.get()) {
-                val read = record.read(samples, 0, samples.size)
+                val read = input.read(samples, samples.size)
                 if (read <= 0) {
                     if (read < 0) break
                     continue
@@ -881,24 +1238,26 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 recognition.close()
             } catch (_: Exception) {
             }
+            val wasGlasses = input is GlassesPcmInput
             try {
-                record.stop()
+                input.close()
             } catch (_: Exception) {
             }
-            try {
-                record.release()
-            } catch (_: Exception) {
-            }
-            if (audioRecord === record) {
+            if (captureFlag === running) {
                 audioRecord = null
                 captureFlag = null
+                if (wasGlasses) glassesMicActive = false
             }
             mainHandler.post { _inputLevel.value = 0f }
-            // 누가 멈추라고 하지 않았는데 끝났으면(오류 등) 1초 뒤 스스로 다시 살아난다.
+            // 누가 멈추라고 하지 않았는데 끝났으면(오류·안경 스트림 종료 등) 1초 뒤 스스로 다시 살아난다.
             if (unexpectedStop && _isRunning.value && !micYielded && !isGoogleHandoffActive()) {
                 mainHandler.postDelayed({
-                    if (_isRunning.value && !isCommandCapturing && !micYielded && !isGoogleHandoffActive()) {
-                        startAmbientListening()
+                    if (_isRunning.value && !micYielded && !isGoogleHandoffActive()) {
+                        if (isCommandCapturing) {
+                            if (wasGlasses) restartCaptureWithPhoneMicAfterGlassesEnd()
+                        } else if (!powerSaveStandby) {
+                            startAmbientListening()
+                        }
                     }
                 }, 1000L)
             }
@@ -918,34 +1277,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     // ==================================================================
 
     /** Gemini Live 경로를 연다. 고정 민감도 값을 쓰는 Vosk와 같은 AGC·소음 억제를 적용한다. */
-    private fun startGeminiLiveListening() {
+    private fun startGeminiLiveListening(): Boolean {
         val key = JarvisPrefs.getApiKey(this)
         if (key.isBlank()) {
             // 키가 사라졌으면 라우터를 다시 통해 오프라인으로 듣는다.
             startAmbientListening()
-            return
+            return false
         }
         val sensitivity = JarvisPrefs.getSensitivity(this)
-        val record = createAudioRecord()
-        if (record == null) {
-            appendDiary("마이크를 열지 못했습니다 — 다른 앱이 쓰고 있으면 끝난 뒤 다시 시도합니다")
-            return
-        }
-        try {
-            record.startRecording()
-        } catch (e: Exception) {
-            try {
-                record.release()
-            } catch (_: Exception) {
-            }
-            appendDiary("마이크를 시작하지 못했습니다: ${e.message}")
-            return
-        }
-        val agcEffect = createAgc(record)
-        // 0.4.8: 차 안처럼 시끄러운 곳 대비 — '멀리'가 아니면 폰의 소음 억제를 켠다.
-        val nsEffect = createNoiseSuppressor(record, enable = sensitivity != MicSensitivity.FAR)
-        val flag = java.util.concurrent.atomic.AtomicBoolean(true)
-        audioRecord = record
+        val opened = openVoiceInput(sensitivity) ?: return false
+        val flag = AtomicBoolean(true)
+        audioRecord = opened.record
         captureFlag = flag
         geminiRunning = true
         geminiReady = false
@@ -957,12 +1299,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         geminiClient = client
         client.start()
         captureThread = Thread(
-            { geminiCaptureLoop(client, record, sensitivity, agcEffect, nsEffect, flag) },
+            { geminiCaptureLoop(client, opened.input, sensitivity, opened.agc, opened.ns, flag) },
             "jarvis-gemini-mic"
         ).apply {
             priority = Thread.NORM_PRIORITY + 2
             start()
         }
+        return true
     }
 
     /** Gemini Live 클라이언트 콜백(메인 스레드). 연결 상태를 갱신하고 인식 결과를 처리한다. */
@@ -1052,7 +1395,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      */
     private fun geminiCaptureLoop(
         client: GeminiLiveSttClient,
-        record: AudioRecord,
+        input: PcmInput,
         sensitivity: MicSensitivity,
         agcEffect: AutomaticGainControl?,
         nsEffect: NoiseSuppressor?,
@@ -1080,7 +1423,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val gate = sensitivity.gateRms
         try {
             while (running.get() && _isRunning.value) {
-                val read = record.read(frame, 0, frame.size)
+                val read = input.read(frame, frame.size)
                 if (read <= 0) {
                     if (read < 0) break
                     continue
@@ -1245,24 +1588,26 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 nsEffect?.release()
             } catch (_: Exception) {
             }
+            val wasGlasses = input is GlassesPcmInput
             try {
-                record.stop()
+                input.close()
             } catch (_: Exception) {
             }
-            try {
-                record.release()
-            } catch (_: Exception) {
-            }
-            if (audioRecord === record) {
+            if (captureFlag === running) {
                 audioRecord = null
                 captureFlag = null
+                if (wasGlasses) glassesMicActive = false
             }
             mainHandler.post { _inputLevel.value = 0f }
-            // 누가 멈추라고 하지 않았는데 끝났으면(오류 등) 1초 뒤 스스로 다시 살아난다.
+            // 누가 멈추라고 하지 않았는데 끝났으면(오류·안경 스트림 종료 등) 1초 뒤 스스로 다시 살아난다.
             if (unexpectedStop && _isRunning.value && !micYielded && !isGoogleHandoffActive()) {
                 mainHandler.postDelayed({
-                    if (_isRunning.value && !isCommandCapturing && !micYielded && !isGoogleHandoffActive()) {
-                        startAmbientListening()
+                    if (_isRunning.value && !micYielded && !isGoogleHandoffActive()) {
+                        if (isCommandCapturing) {
+                            if (wasGlasses) restartCaptureWithPhoneMicAfterGlassesEnd()
+                        } else if (!powerSaveStandby) {
+                            startAmbientListening()
+                        }
                     }
                 }, 1000L)
             }
@@ -1601,7 +1946,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun containsWakeWord(text: String): Boolean = findWakeWord(text) >= 0
 
     /** 호출어만 듣고 명령을 기다리기 시작한다. [COMMAND_TIMEOUT_MS] 동안 말이 없으면 조용히 복귀. */
-    private fun beginCommandCapture(fromGeminiLive: Boolean = false) {
+    private fun beginCommandCapture(fromGeminiLive: Boolean = false, playTone: Boolean = true) {
         if (isCommandCapturing) return
         isCommandCapturing = true
         wakeWordConfirmed = true
@@ -1611,7 +1956,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         // 0.5.1: 이번 턴 말을 Gemini Live가 이미 받아 적었는지 — 그러면 REST 받아쓰기를 한 번 더 하지 않는다.
         turnFromGeminiLive = fromGeminiLive
         // 0.5.0: 호출어를 듣자마자 '띵'이 들리도록 다른 준비보다 먼저 소리를 낸다.
-        playWakeTone()
+        // 0.5.2: 안경 0x59로 깨어난 턴은 이미 깨움 효과음(띵동)을 냈으므로 '띵'을 겹쳐 내지 않는다.
+        if (playTone) playWakeTone()
         // 0.4.8: 이 지점부터의 목소리를 Gemini에게 받아쓰게 하려고 위치를 기억한다(호출어 포함 — 받아쓸 때 뺀다).
         wakeStartSample = voiceRing.utteranceStart.takeIf { it >= 0 && voiceRing.position() - it < SAMPLE_RATE * 6L }
             ?: (voiceRing.position() - SAMPLE_RATE * 2L).coerceAtLeast(0L)
@@ -1695,8 +2041,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     /** 들린 명령을 처리한다. 처리가 끝나면 TTS 완료 시점에 다시 듣기로 돌아온다. */
     private fun submitCommand(text: String, viaWakeWord: Boolean = true) {
-        val command = text.trim()
-        if (command.isEmpty()) return
+        // 0.5.2: 안경 마이크·호출어가 함께 들어온 경우 맨 앞의 "헤이사이언"은 떼어 낸다.
+        val command = stripGlassesWakePhrase(text.trim())
+        if (command.isEmpty()) {
+            if (text.isNotBlank() && isGlassesWakeOnly(text)) clearPendingPartialCommand()
+            return
+        }
         // 호출어 없이 들어온 명령은 '호출어 없이 대답'을 직접 켠 경우에만 실행한다.
         if (viaWakeWord && !wakeWordConfirmed) return
         // 말 끝 대기만큼 조용해져 먼저 실행한 뒤 Vosk가 늦게 보내 오는 확정 결과는 무시한다(같은 말 두 번 방지).
@@ -1705,6 +2055,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacks(commandTimeoutRunnable)
         clearPendingPartialCommand()
         isCommandCapturing = true
+        // 0.5.2 '같이 보자' / '그만 보자' — 일반 대화 경로보다 먼저 처리한다.
+        if (handleShareVoiceCommand(command)) return
         _phase.value = JarvisState.THINKING
         if (viaWakeWord && !turnFromGeminiLive && geminiSttReady()) {
             transcribeAndHandle(command) // 목소리를 먼저 잘라 간 다음
@@ -1901,16 +2253,22 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         val apiKey = JarvisPrefs.getApiKey(this)
         val model = JarvisPrefs.getModel(this)
-        // 카메라가 켜져 있으면 방금 본 화면 한 장을 같이 보낸다. 꺼져 있으면 예전처럼 말만.
-        val visionFrame = VisionFrameStore.latestFrame()
+        // 0.5.2: '같이 보자' 공유 중이면 질문 시점의 가장 최신 안경 프레임을 쓴다(공유 중 0.35초마다 갱신).
+        val liveShare = GlassesLivePreview.status.value.state == ShareState.STREAMING
+        val visionFrame = if (liveShare) {
+            VisionFrameStore.latestFrame(4_000L) ?: VisionFrameStore.latestFrame()
+        } else {
+            VisionFrameStore.latestFrame()
+        }
         if (visionFrame != null) {
-            appendDiary("${visionFrame.source} 화면 한 장 함께 봄")
+            appendDiary("${visionFrame.source} 화면 한 장 함께 봄" + if (liveShare) " (실시간 공유)" else "")
         }
         val sysPrompt = buildSystemPrompt(
             context = this,
             mode = _personality.value,
             hasMemory = memory.isNotEmpty(),
-            canSee = visionFrame != null
+            canSee = visionFrame != null,
+            liveShare = liveShare && visionFrame != null
         ) + fillerNote()
 
         // 0.4.3 순간 기억: 대답과 따로, 지금이 기억할 만한 순간인지 뒤에서 판단해 사진과 함께 저장한다.
@@ -2850,11 +3208,301 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ==================================================================
+    // 0.5.2 '같이 보자' — 안경 실시간 영상 공유 + 실시간 화면 분석
+    //   순서(영빈님 확인): ① 효과음 즉시 → ② 안경 Wi-Fi·스트림 연결(상태 "연결 중") →
+    //   ③ 화면에 안경 실시간 영상 → ④ 제미나이가 최신 프레임을 계속 보고 답한다.
+    // ==================================================================
+
+    private var lastShareState: ShareState? = null
+
+    private fun startShareStateObserver() {
+        shareStateJob?.cancel()
+        shareStateJob = serviceScope.launch {
+            GlassesLivePreview.status.collect { st -> onShareStatusChanged(st) }
+        }
+    }
+
+    private fun onShareStatusChanged(st: ShareStatus) {
+        val prev = lastShareState
+        lastShareState = st.state
+        if (st.state == prev) return
+        when (st.state) {
+            ShareState.STREAMING -> {
+                appendDiary("[같이 보기] 안경 실시간 영상 연결됨 — ${st.source} · ${st.url}")
+            }
+            ShareState.ERROR -> {
+                appendDiary("[같이 보기] 연결 실패 — ${st.error}")
+                // 효과음은 이미 났고 화면 상태로도 보인다. 말로도 알려 준다(다른 대답 중이면 방해하지 않는다).
+                if (_isRunning.value && !replyStreamActive && pendingSpeech == 0 && !fillerHold &&
+                    _phase.value != JarvisState.THINKING && _phase.value != JarvisState.SPEAKING
+                ) {
+                    speakReply("어, 안경 영상이 안 잡혀. 안경이 켜져 있는지 보고 다시 한 번 불러 줘.")
+                }
+            }
+            ShareState.OFF -> {
+                if (prev == ShareState.CONNECTING || prev == ShareState.STREAMING) {
+                    appendDiary("[같이 보기] 공유 보기 꺼짐")
+                }
+            }
+            ShareState.CONNECTING -> {
+                appendDiary("[같이 보기] 연결 중… (${st.stage})")
+            }
+        }
+    }
+
+    /** '같이 보자' 계열 발화 — 일반 제미나이 대화 경로보다 먼저 가로챈다. 처리했으면 true. */
+    private fun handleShareVoiceCommand(command: String): Boolean {
+        val sharing = GlassesLivePreview.isActive
+        if (sharing && isShareStopCommand(command)) {
+            appendDiary("나: $command", DiaryEntry.ROLE_USER)
+            noteInteraction()
+            stopShareInternal(byVoice = true)
+            return true
+        }
+        if (isShareStartCommand(command)) {
+            appendDiary("나: $command", DiaryEntry.ROLE_USER)
+            noteInteraction()
+            startShareInternal()
+            return true
+        }
+        return false
+    }
+
+    /** ① 효과음 즉시(연결을 기다리지 않는다) → 안경 영상 연결 시작 → "어, 같이 보자". */
+    private fun startShareInternal() {
+        if (GlassesLivePreview.isActive) {
+            speakReply("이미 같이 보고 있어.")
+            return
+        }
+        // ① 효과음 먼저 — 안경 Wi-Fi 연결 성공을 기다리지 않는다.
+        GlassesChime.playShareStart()
+        appendDiary("[같이 보기] 시작 — 효과음 재생 → 안경 영상 연결 시작")
+        // ②③④ 연결·스트림·프레임은 GlassesLivePreview가 맡는다(화면 상태는 "연결 중…").
+        GlassesLivePreview.start(this)
+        // 기존 대화 응답도 한마디. 끝나면 듣기로 돌아가고, 그때 (폰 마이크 대신) 안경 마이크도 한 번 켜 본다.
+        speakReply("어, 같이 보자.")
+    }
+
+    private fun stopShareInternal(byVoice: Boolean) {
+        val was = GlassesLivePreview.status.value.state
+        if (was == ShareState.OFF) {
+            if (byVoice) speakReply("지금은 같이 보고 있지 않아.")
+            return
+        }
+        GlassesLivePreview.stop(this, if (byVoice) "음성 명령" else "화면 버튼")
+        GlassesChime.playShareEnd()
+        appendDiary("[같이 보기] 종료 — 종료음 재생 (${if (byVoice) "음성 명령" else "화면 버튼"})")
+        if (byVoice) speakReply("오케이, 그만 보자.")
+    }
+
+    // ---- '같이 보자' / '그만 보자' 발화 인식(너그럽게) ----
+
+    private fun compactCommand(text: String): String =
+        text.replace(Regex("\\s+"), "").trim('.', ',', '!', '?', '~', '…', '"', '\'')
+
+    private fun isShareStopCommand(text: String): Boolean {
+        val t = compactCommand(text)
+        if (t.isEmpty()) return false
+        val stop = t.contains("그만") || t.contains("멈춰") || t.contains("중지") || t.contains("종료") || t.contains("꺼줘")
+        val see = t.contains("보") || t.contains("화면") || t.contains("영상")
+        if (stop && see) return true
+        return t == "그만" || t == "됐어그만"
+    }
+
+    private fun isShareStartCommand(text: String): Boolean {
+        val t = compactCommand(text)
+        if (t.isEmpty() || isShareStopCommand(t)) return false
+        val together = t.contains("같이") || t.contains("함께")
+        val see = t.contains("보자") || t.contains("봐") || t.contains("보여") ||
+            t.contains("볼까") || t.contains("보세") || t.contains("보기")
+        if (together && see) return true
+        return t.contains("같이보")
+    }
+
+    // ---- 안경 호출어("헤이사이언") — 안경 마이크로 들어오는 발화 맨 앞에 붙어 온다 ----
+
+    private fun stripGlassesWakePhrase(text: String): String =
+        GLASSES_WAKE_REGEX.replace(text, " ")
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+            .trim(',', '.', '!', '?', '~')
+
+    private fun isGlassesWakeOnly(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val stripped = stripGlassesWakePhrase(clean).replace(WHITESPACE_REGEX, "")
+        return stripped.isEmpty() && GLASSES_WAKE_REGEX.containsMatchIn(clean)
+    }
+
+    // ==================================================================
+    // 0.5.2 절전 대기 — 피크라 모듈의 절전 대기 구조를 자비스(:app)에 옮김
+    //   · 대기 중: 폰 마이크·호출어 듣기·PARTIAL_WAKE_LOCK 내림, 상주 알림은 connectedDevice(비마이크) 타입,
+    //     안경 BLE 연결은 살려 둠.
+    //   · 안경 '헤이사이언'·뒤쪽 버튼(0x59 스트림)이 오면: 깨움 효과음(띵동) → 짧은 인사 →
+    //     안경 마이크(0x59 Opus)로 대화 듣기(폰 마이크 안 켬). 스트림이 끊길 때만 폰 마이크로 폴백.
+    // ==================================================================
+
+    private var standbyHoldLogged = false
+
+    private fun schedulePowerSaveStandby() {
+        if (!_isRunning.value || powerSaveStandby) return
+        if (!JarvisPrefs.isPowerSaveStandby(this)) return
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        mainHandler.postDelayed(powerSaveRunnable, POWER_SAVE_STANDBY_DELAY_MS)
+    }
+
+    private fun checkPowerSaveStandby() {
+        if (!_isRunning.value || powerSaveStandby) return
+        if (!JarvisPrefs.isPowerSaveStandby(this)) return
+        val busy = isCommandCapturing ||
+            _phase.value == JarvisState.COMMAND_LISTENING ||
+            _phase.value == JarvisState.THINKING ||
+            _phase.value == JarvisState.SPEAKING ||
+            replyStreamActive || pendingSpeech > 0 || fillerHold ||
+            micYielded || isGoogleHandoffActive() ||
+            GlassesLivePreview.isActive ||
+            System.currentTimeMillis() - lastInteractionMs() < POWER_SAVE_STANDBY_DELAY_MS
+        if (busy) {
+            mainHandler.postDelayed(powerSaveRunnable, POWER_SAVE_RECHECK_MS)
+            return
+        }
+        // 안경 BLE가 붙어 있을 때만 절전 대기로 들어간다 — 안경이 없으면 '헤이사이언'으로 깨울 수 없어
+        // 폰 마이크 듣기('자비스' 호출어)를 그대로 유지한다.
+        if (!GlassesLink.isConnected()) {
+            if (!standbyHoldLogged) {
+                standbyHoldLogged = true
+                appendDiary("[절전 대기] 안경 BLE 연결이 없어 대기 진입 보류 — 폰 마이크 듣기 유지")
+            }
+            mainHandler.postDelayed(powerSaveRunnable, 15_000L)
+            return
+        }
+        enterPowerSaveStandby()
+    }
+
+    private fun enterPowerSaveStandby() {
+        if (!_isRunning.value || powerSaveStandby) return
+        standbyHoldLogged = false
+        powerSaveStandby = true
+        glassesWakeTurnPending = false
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        clearPendingPartialCommand()
+        // 폰 마이크·호출어 듣기(Gemini Live WebSocket / Vosk)·안경 마이크 캡처를 모두 내린다.
+        stopWakeWordService()
+        clearGlassesPackets()
+        // PARTIAL_WAKE_LOCK 해제 — 폰 마이크를 쓰지 않으니 CPU가 덜 깨어 배터리를 아낀다.
+        releaseWakeLock()
+        _inputLevel.value = 0f
+        _phase.value = JarvisState.STANDBY
+        appendDiary("[절전 대기] 듣기 끔 — 폰 마이크·호출어·CPU 워크록 내림 · 안경 BLE 유지 ('헤이사이언'·뒤쪽 버튼으로 깨움)")
+        sendGlassesMicStop("절전 대기 진입")
+        // 포그라운드 유지 — 마이크 타입이 아닌 connectedDevice 타입으로 내린다.
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildStandbyNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } catch (e: Exception) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, buildStandbyNotification())
+            } catch (_: Exception) {
+            }
+            appendDiary("[절전 대기] 알림 타입 전환 실패(${e.javaClass.simpleName}) — 알림 문구만 절전 대기로")
+        }
+    }
+
+    private fun buildStandbyNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = Intent(this, JarvisService::class.java).apply { action = ACTION_STOP }
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("자비스 절전 대기 중")
+            .setContentText("폰 마이크는 꺼져 있어요 · 안경에 대고 '헤이사이언' 하거나 안경 뒤쪽 버튼을 눌러 불러요")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .addAction(0, "끄기", stopPending)
+            .build()
+    }
+
+    /** 절전 대기 해제 — 마이크 포그라운드 타입과 PARTIAL_WAKE_LOCK을 되살린다(듣기 시작은 부르는 쪽이 한다). */
+    private fun exitPowerSaveStandby(reason: String) {
+        if (!powerSaveStandby) return
+        powerSaveStandby = false
+        mainHandler.removeCallbacks(powerSaveRunnable)
+        appendDiary("[절전 대기] 해제 — 듣기 재개 ($reason)")
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } catch (e: Exception) {
+            // Android 14+ 백그라운드에서는 마이크 포그라운드로 바로 못 돌아갈 수 있다.
+            // 그래도 안경 마이크(0x59 BLE 스트림) 듣기는 계속 시도한다.
+            appendDiary("[절전 대기] 마이크 포그라운드 복귀 실패(${e.javaClass.simpleName}) — 안경 마이크 듣기는 계속 시도")
+        }
+        acquireWakeLock()
+    }
+
+    /** 절전 대기 중 0x59 스트림이 들어왔다 = 안경의 '헤이사이언' 또는 뒤쪽 버튼. 깨움 효과음 → 인사. */
+    private fun wakeFromPowerSaveByGlasses(now: Long) {
+        if (!powerSaveStandby || !_isRunning.value) return
+        if (now - lastGlassesWakeAt < GLASSES_WAKE_MIN_GAP_MS) return
+        lastGlassesWakeAt = now
+        exitPowerSaveStandby("안경 0x59 스트림('헤이사이언' 또는 뒤쪽 버튼)")
+        // (1) 깨움 효과음 "띵동" — 기존 '띵' 호출음과 구분되는 두 음.
+        GlassesChime.playWakeDingDong()
+        appendDiary("[깨움] 안경 0x59 스트림 감지 — 깨움 효과음(띵동) 재생")
+        // (2) 짧은 인사(시간대 + 저장된 이름). 끝나면 안경 마이크로 듣기 시작(호출어 없이 명령 받기).
+        val greeting = buildWakeGreeting()
+        appendDiary("[깨움] 인사 재생: $greeting")
+        glassesWakeTurnPending = true
+        speakReply(greeting)
+    }
+
+    private fun buildWakeGreeting(): String {
+        val name = JarvisPrefs.getUserName(this)
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val hello = when (hour) {
+            in 5..10 -> "좋은 아침이에요"
+            in 11..17 -> "안녕하세요"
+            in 18..22 -> "좋은 저녁이에요"
+            else -> "안녕하세요"
+        }
+        return if (name.isNotEmpty()) "$hello, ${name}님" else hello
+    }
+
     override fun onDestroy() {
         _isRunning.value = false
         VisionFrameStore.sceneChangeListener = null
         unregisterMicYieldWatcher()
         mainHandler.removeCallbacksAndMessages(null)
+        if (GlassesLivePreview.isActive) GlassesLivePreview.stop(this, "서비스 종료")
+        powerSaveStandby = false
+        glassesWakeTurnPending = false
+        GlassesLink.onAudioPayload = null
+        GlassesLink.onServiceStopped()
+        shareStateJob?.cancel()
+        shareStateJob = null
         stopWakeWordService()
         voskModel?.close()
         voskModel = null
@@ -2885,7 +3533,29 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SET_SPEECH_SPEED = "com.jarvis.companion.action.SET_SPEECH_SPEED"
         const val ACTION_REFRESH_TIMING = "com.jarvis.companion.action.REFRESH_TIMING"
         const val ACTION_PROACTIVE_NOW = "com.jarvis.companion.action.PROACTIVE_NOW"
+        const val ACTION_SHARE_STOP = "com.jarvis.companion.action.SHARE_STOP"
+        const val ACTION_SHARE_START = "com.jarvis.companion.action.SHARE_START"
         const val EXTRA_PERSONALITY = "extra_personality"
+
+        // ---------- 0.5.2 절전 대기 · 안경 마이크 · 같이 보기 ----------
+        /** 듣기가 끝난 뒤 이만큼(ms) 조용하면 절전 대기로 들어간다(피크라와 같이 10초). */
+        const val POWER_SAVE_STANDBY_DELAY_MS = 10_000L
+        const val POWER_SAVE_RECHECK_MS = 5_000L
+        /** 안경 0x59 스트림: 40바이트 Opus 패킷 한 개 크기. */
+        private const val GLASSES_PACKET_BYTES = 40
+        private const val GLASSES_MAX_QUEUED_PACKETS = 100
+        /** 0x59 패킷이 이만큼(ms) 안 오면 스트림이 끝난 것으로 보고 폰 마이크로 폴백한다. */
+        private const val GLASSES_STREAM_IDLE_MS = 1_500L
+        /** 최근 이 시간(ms) 안에 0x59가 왔으면 안경 마이크 스트림이 살아 있다고 본다. */
+        private const val GLASSES_STREAM_ACTIVE_MS = 1_000L
+        /** 안경 0x57 / 0x41 02 01 07 전송 뒤 0x59 응답을 기다려 보는 시간. */
+        private const val GLASSES_MIC_START_WAIT_MS = 4_000L
+        private const val GLASSES_MIC_START_MIN_GAP_MS = 12_000L
+        private const val GLASSES_WAKE_MIN_GAP_MS = 4_000L
+        /** 안경 호출어 "헤이사이언" — 안경 마이크로 들어오는 발화 맨 앞에 붙어 온다(오인식 몇 가지 포함). */
+        private val GLASSES_WAKE_REGEX = Regex(
+            "(헤이\\s*사이언|헤이\\s*사이언즈|헤이\\s*씨언|헤이\\s*씨안|헤이\\s*시아|헤이\\s*샤인|헤이\\s*사이온|에이\\s*사이언|해이\\s*사이언)"
+        )
 
         /**
          * Gemini에 넘길 지난 대화 수와 한 발화 최대 길이(토큰 한도 고려).
@@ -3114,7 +3784,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             context: Context,
             mode: JarvisPersonality,
             hasMemory: Boolean = false,
-            canSee: Boolean = false
+            canSee: Boolean = false,
+            liveShare: Boolean = false
         ): String {
             val cfg = JarvisPrefs.getRemoteConfig(context)
             LongTermMemory.init(context)
@@ -3157,13 +3828,24 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 if (clips.isNotBlank()) sections.add(clips)
             }
             if (canSee) {
-                sections.add(
-                    """
-                    [지금 보이는 것]
-                    방금 사용자 카메라에 보인 화면 한 장이 같이 왔다. 옆에서 같이 보고 있는 사람처럼 말해.
-                    "사진을 보니" 같은 말은 하지 말고, 눈앞에 있는 것부터 짚어. 질문과 상관없으면 굳이 화면 얘기는 안 해도 돼.
-                    """.trimIndent()
-                )
+                if (liveShare) {
+                    sections.add(
+                        """
+                        [지금 보이는 것 — 같이 보고 있는 실시간 안경 화면]
+                        지금 사용자가 쓴 안경 카메라가 보내는 실시간 화면 한 장이 같이 왔다. 너는 사용자와 함께 이 화면을 실시간으로 보고 있다.
+                        "사진을 보니" 같은 말은 하지 말고, 지금 눈앞에 흐르는 화면에서 바로 보이는 것부터 짚어 줘. 글자가 보이면 그대로 읽어 줘.
+                        질문과 상관없으면 굳이 화면 얘기는 안 해도 돼.
+                        """.trimIndent()
+                    )
+                } else {
+                    sections.add(
+                        """
+                        [지금 보이는 것]
+                        방금 사용자 카메라에 보인 화면 한 장이 같이 왔다. 옆에서 같이 보고 있는 사람처럼 말해.
+                        "사진을 보니" 같은 말은 하지 말고, 눈앞에 있는 것부터 짚어. 질문과 상관없으면 굳이 화면 얘기는 안 해도 돼.
+                        """.trimIndent()
+                    )
+                }
             }
             if (hasMemory) {
                 sections.add(
@@ -3293,6 +3975,28 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
 
         /** 테스트용: 조건과 상관없이 지금 바로 먼저 말을 걸게 한다. */
+        /** 화면 버튼으로 '같이 보기'를 시작한다. 서비스가 꺼져 있으면 효과음 + 안경 영상 미리보기만 연다. */
+        fun startShare(context: Context) {
+            if (_isRunning.value) {
+                val intent = Intent(context, JarvisService::class.java).apply {
+                    action = ACTION_SHARE_START
+                }
+                context.startService(intent)
+            } else if (!GlassesLivePreview.isActive) {
+                GlassesChime.playShareStart()
+                GlassesLivePreview.start(context)
+            }
+        }
+
+        /** '같이 보자' 공유 보기를 화면 버튼으로 끈다(종료 효과음 + 안경 스트림·Wi-Fi 정리). */
+        fun stopShare(context: Context) {
+            if (!_isRunning.value) return
+            val intent = Intent(context, JarvisService::class.java).apply {
+                action = ACTION_SHARE_STOP
+            }
+            context.startService(intent)
+        }
+
         fun proactiveNow(context: Context) {
             if (!_isRunning.value) return
             val intent = Intent(context, JarvisService::class.java).apply {

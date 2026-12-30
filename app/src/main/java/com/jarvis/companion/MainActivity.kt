@@ -69,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -1111,6 +1112,44 @@ fun SettingsPanel(
         )
 
         Spacer(modifier = Modifier.height(12.dp))
+        var powerSaveStandby by remember { mutableStateOf(JarvisPrefs.isPowerSaveStandby(context)) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("절전 대기 (평상시 폰 마이크 끄기)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint(
+                    "자비스 ON 상태에서 10초쯤 조용하면 폰 마이크·호출어 듣기·CPU 워크록을 내려요. 안경 블루투스 연결은 유지하고, " +
+                        "안경에 대고 '헤이사이언'을 부르거나 안경 뒤쪽 버튼을 누르면 띵동 소리와 인사로 깨워 안경 마이크로 대화해요. " +
+                        "안경이 연결돼 있지 않으면 절전 대기로 들어가지 않아요"
+                )
+            }
+            Switch(
+                checked = powerSaveStandby,
+                onCheckedChange = {
+                    powerSaveStandby = it
+                    JarvisPrefs.setPowerSaveStandby(context, it)
+                    JarvisService.refreshTiming(context)
+                }
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        var glassesStatus by remember { mutableStateOf(GlassesLink.statusSummary()) }
+        Text("안경: $glassesStatus", color = Stark.TextDim, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                GlassesLink.connectSaved(context)
+                glassesStatus = GlassesLink.statusSummary()
+            }) {
+                Text("안경 다시 연결", fontSize = 12.sp)
+            }
+            OutlinedButton(onClick = { glassesStatus = GlassesLink.statusSummary() }) {
+                Text("상태 새로고침", fontSize = 12.sp)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
         var pauseMedia by remember { mutableStateOf(JarvisPrefs.isPauseDuringMedia(context)) }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1266,10 +1305,10 @@ private fun SettingHint(text: String) {
 }
 
 /**
- * 실시간 카메라 미리보기 카드.
+ * 실시간 카메라 미리보기 카드 (0.5.2: 폰 카메라 ↔ 안경 실시간 영상 전환).
  *
- * 켜 두면 자비스가 1.5초마다 화면 한 장을 조용히 봐 두고, 호출어로 말을 걸면 그 장면을 함께 본다.
- * 나중에 안경 스트림을 붙일 때도 이 카드의 영상 소스만 바꾸면 된다([JarvisVisionSource]).
+ *  · 폰 카메라: 켜 두면 자비스가 1.5초마다 화면 한 장을 조용히 봐 두고, 호출어로 말을 걸면 그 장면을 함께 본다.
+ *  · 안경: '같이 보자'로 시작된 안경 실시간 영상을 그대로 띄운다(연결 중·실패 상태도 카드에 표시).
  */
 @Composable
 fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
@@ -1280,13 +1319,37 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
         }
     }
     val controller = remember { PhoneCameraController(context, lifecycleOwner) }
+    val shareStatus by GlassesLivePreview.status.collectAsState()
+    val shareFrame by GlassesLivePreview.frame.collectAsState()
 
     var cameraOn by remember { mutableStateOf(false) }
     var facing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
     var statusText by remember { mutableStateOf("꺼짐 · 켜면 자비스가 이 화면을 같이 봐요") }
+    // 0.5.2: false = 폰 카메라, true = 안경 실시간 영상
+    var showGlasses by remember { mutableStateOf(false) }
+
+    val shareActive = shareStatus.isActive
+
+    // '같이 보자'가 시작되면 카드가 자동으로 안경 영상으로 바뀐다. 폰 카메라가 켜져 있었으면 끈다.
+    LaunchedEffect(shareActive) {
+        if (shareActive) {
+            showGlasses = true
+            if (cameraOn) {
+                controller.unbind()
+                cameraOn = false
+                statusText = "꺼짐 · 켜면 자비스가 이 화면을 같이 봐요"
+            }
+        }
+    }
 
     fun lensLabel(target: Int): String =
         if (target == CameraSelector.LENS_FACING_FRONT) "켜짐 · 앞면" else "켜짐 · 뒷면"
+
+    fun stopPhoneCamera() {
+        controller.unbind()
+        cameraOn = false
+        statusText = "꺼짐 · 켜면 자비스가 이 화면을 같이 봐요"
+    }
 
     fun openCamera(target: Int) {
         controller.bind(previewView.surfaceProvider, target) { error ->
@@ -1315,6 +1378,13 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
         onDispose { controller.release() }
     }
 
+    val glassesLine = when (shareStatus.state) {
+        ShareState.CONNECTING -> "안경 연결 중… ${shareStatus.stage}"
+        ShareState.STREAMING -> "안경 화면 보는 중 · 실시간 공유 · ${shareStatus.source}"
+        ShareState.ERROR -> "안경 연결 실패 · ${shareStatus.error}"
+        ShareState.OFF -> "안경 영상 꺼짐"
+    }
+
     HudPanel(title = "VISION") {
         Column {
             Row(
@@ -1324,56 +1394,78 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "카메라 · 자비스의 눈",
+                        text = if (showGlasses || shareActive) "안경 · 자비스의 눈" else "카메라 · 자비스의 눈",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = statusText,
+                        text = if (showGlasses || shareActive) glassesLine else statusText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (showGlasses && shareStatus.state == ShareState.ERROR) Stark.Gold
+                        else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(
-                        onClick = {
-                            if (cameraOn) {
-                                controller.unbind()
-                                cameraOn = false
-                                statusText = "꺼짐 · 켜면 자비스가 이 화면을 같이 봐요"
-                            } else {
-                                val granted = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.CAMERA
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (granted) {
-                                    openCamera(facing)
-                                } else {
-                                    permissionLauncher.launch(Manifest.permission.CAMERA)
-                                }
-                            }
+                    if (shareActive) {
+                        TextButton(onClick = { JarvisService.stopShare(context) }) {
+                            Text("그만 보기")
                         }
-                    ) {
-                        Text(if (cameraOn) "끄기" else "켜기")
-                    }
-                    TextButton(
-                        enabled = cameraOn,
-                        onClick = {
-                            controller.switchLens { error ->
-                                if (error == null) {
-                                    facing = if (facing == CameraSelector.LENS_FACING_BACK) {
-                                        CameraSelector.LENS_FACING_FRONT
+                    } else if (showGlasses) {
+                        TextButton(onClick = { JarvisService.startShare(context) }) {
+                            Text("안경 보기 시작")
+                        }
+                        TextButton(onClick = { showGlasses = false }) {
+                            Text("폰 카메라")
+                        }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                if (cameraOn) {
+                                    stopPhoneCamera()
+                                } else {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        openCamera(facing)
                                     } else {
-                                        CameraSelector.LENS_FACING_BACK
+                                        permissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
-                                    statusText = lensLabel(facing)
-                                } else {
-                                    statusText = "카메라를 전환할 수 없어요: $error"
                                 }
                             }
+                        ) {
+                            Text(if (cameraOn) "끄기" else "켜기")
                         }
-                    ) {
-                        Text("전환")
+                        TextButton(
+                            enabled = cameraOn,
+                            onClick = {
+                                controller.switchLens { error ->
+                                    if (error == null) {
+                                        facing = if (facing == CameraSelector.LENS_FACING_BACK) {
+                                            CameraSelector.LENS_FACING_FRONT
+                                        } else {
+                                            CameraSelector.LENS_FACING_BACK
+                                        }
+                                        statusText = lensLabel(facing)
+                                    } else {
+                                        statusText = "카메라를 전환할 수 없어요: $error"
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("전환")
+                        }
+                        TextButton(
+                            onClick = {
+                                // 안경 실시간 영상으로 전환 — 꺼져 있으면 '같이 보기'를 시작한다.
+                                if (cameraOn) stopPhoneCamera()
+                                showGlasses = true
+                                JarvisService.startShare(context)
+                            }
+                        ) {
+                            Text("안경")
+                        }
                     }
                 }
             }
@@ -1385,16 +1477,73 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
                     .clip(RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    factory = { previewView },
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (!cameraOn) {
-                    Text(
-                        text = "카메라 꺼짐",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                if (showGlasses || shareActive) {
+                    val frame = shareFrame
+                    if (frame != null) {
+                        Image(
+                            bitmap = frame.asImageBitmap(),
+                            contentDescription = "안경 실시간 영상",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    if (frame == null) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = when (shareStatus.state) {
+                                    ShareState.CONNECTING -> "안경 영상 연결 중…"
+                                    ShareState.ERROR -> "안경 영상 연결 실패"
+                                    else -> "안경 영상 꺼짐"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (shareStatus.state == ShareState.ERROR) Stark.Gold
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (shareStatus.state == ShareState.CONNECTING && shareStatus.stage.isNotBlank()) {
+                                Text(
+                                    text = shareStatus.stage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (shareStatus.state == ShareState.ERROR && shareStatus.error.isNotBlank()) {
+                                Text(
+                                    text = shareStatus.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Stark.Gold,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                    if (shareStatus.state == ShareState.STREAMING) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Stark.Night.copy(alpha = 0.72f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "● 안경 화면 보는 중 · ${shareStatus.source}",
+                                color = Stark.Arc,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                } else {
+                    AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier.fillMaxSize()
                     )
+                    if (!cameraOn) {
+                        Text(
+                            text = "카메라 꺼짐",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

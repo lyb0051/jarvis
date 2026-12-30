@@ -41,7 +41,13 @@ object VisionFrameStore {
     @Volatile
     private var enabled = false
 
+    /** 0.5.2: '같이 보자'처럼 특정 출처(안경)만 자비스의 눈으로 쓰는 동안 다른 출처(폰 카메라) 프레임을 막는다. null이면 제한 없음. */
+    @Volatile
+    private var preferredSource: String? = null
+
     fun setEnabled(value: Boolean) {
+        // 안경 공유 중에는 폰 카메라가 꺼지며 enabled=false를 불러도 안경 프레임 저장소는 살려 둔다.
+        if (!value && preferredSource != null) return
         enabled = value
         if (!value) {
             latest.set(null)
@@ -51,12 +57,25 @@ object VisionFrameStore {
 
     fun isEnabled(): Boolean = enabled
 
+    /** 안경 공유 중에는 "안경"만 이 저장소에 프레임을 올릴 수 있다. null로 풀면 원래대로. */
+    fun setPreferredSource(source: String?) {
+        preferredSource = source
+        if (source != null) {
+            enabled = true
+            previousThumb = null
+        }
+    }
+
+    fun preferredSource(): String? = preferredSource
+
     /**
      * 새 프레임을 올리고, 지난 프레임과 비교해 장면이 눈에 띄게 바뀌었으면 리스너를 부른다.
      * thumbnail을 주지 않으면(안경 스트림 등) 변화 감지는 건너뛴다.
      */
     fun update(jpeg: ByteArray, source: String, thumbnail: IntArray? = null): Boolean {
         if (!enabled) return false
+        val pref = preferredSource
+        if (pref != null && source != pref) return false
         latest.set(Frame(jpeg = jpeg, capturedAt = System.currentTimeMillis(), source = source))
         val thumb = thumbnail ?: return false
         val previous = previousThumb
@@ -68,6 +87,7 @@ object VisionFrameStore {
     }
 
     fun clear() {
+        if (preferredSource != null) return
         latest.set(null)
     }
 

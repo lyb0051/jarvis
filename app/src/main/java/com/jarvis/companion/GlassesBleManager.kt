@@ -322,6 +322,11 @@ object GlassesBleManager {
                                 advertisedServiceUuids = known?.advertisedServiceUuids ?: emptyList()
                             )
                             GlassesExplorerStore.startSession(info)
+                            // 0.5.2: 안경 탐색기에서 연결한 안경을 기억해 자비스 절전 대기·'같이 보자'가 자동으로 다시 붙게 한다.
+                            try {
+                                appContext?.let { GlassesLink.noteKnownDevice(it, info.mac, info.name) }
+                            } catch (_: Exception) {
+                            }
                             GlassesExplorerStore.setConnectionState("CONNECTED", "연결됨 · 서비스 찾는 중…")
                             opQueue.clear()
                             handler?.removeCallbacks(opTimeout)

@@ -360,8 +360,25 @@ object GlassesLivePreview {
                 return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 실패 — ${hs.error}"
             }
             GlassesLink.videoBleHold = false
-            val errs = ArrayList<String>()
+            // 후보 IP가 여럿이라 먼저 TCP로 응답하는 IP만 골라내 불필요한 12초 대기를 줄인다.
+            val reachable = ArrayList<String>()
             for (ip in hs.ips) {
+                if (cancelled(gen)) return "취소됨"
+                var okPort = 0
+                for (port in intArrayOf(8554, 554)) {
+                    if (tcpProbeOn(hs.net, ip, port, 1_200)) {
+                        okPort = port
+                        break
+                    }
+                }
+                log("HeyCyan(핫스폿): TCP 확인 $ip:8554/554 → ${if (okPort != 0) "응답(포트 $okPort)" else "무응답"}")
+                if (okPort != 0) reachable.add(ip)
+            }
+            if (reachable.isEmpty()) {
+                return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 연결됨(${hs.ips.joinToString(",")})이지만 RTSP 포트 무응답"
+            }
+            val errs = ArrayList<String>()
+            for (ip in reachable) {
                 if (cancelled(gen)) return "취소됨"
                 val urls = listOf("rtsp://$ip:8554/ch0", "rtsp://$ip:554/testH264VideoStreamer")
                 val err = playUrls(ctx, gen, "HeyCyan(핫스폿)", urls, rotationDeg = 0, net = hs.net)
@@ -448,6 +465,11 @@ object GlassesLivePreview {
         if (net == null) return NetPhase(null, "", "Wi-Fi Direct 그룹 실패 — ${p.lastError.ifBlank { "그룹이 형성되지 않음" }}")
         synchronized(lock) { p2pNet = net }
         log("HeyCyan: P2P 네트워크 연결됨 · 안경 IP=$ip")
+        for (port in intArrayOf(8554, 554)) {
+            val ok = tcpProbeOn(net, ip, port, 1_200)
+            log("[안경 영상] TCP 확인 $ip:$port → ${if (ok) "응답" else "무응답"}")
+            if (ok) break
+        }
         return NetPhase(net, ip, "")
     }
 
@@ -498,6 +520,24 @@ object GlassesLivePreview {
         for (fallback in listOf("192.168.4.1", "192.168.43.1", "192.168.169.1")) if (!candidates.contains(fallback)) candidates.add(fallback)
         log("HeyCyan: 핫스폿 연결됨 (SSID=$ssid) · 안경 IP 후보=${candidates.joinToString(",")} (게이트웨이=$gw)")
         return NetPhase(net, "", candidates, "")
+    }
+
+    private fun tcpProbeOn(net: Network, ip: String, port: Int, timeoutMs: Int): Boolean {
+        if (ip.isBlank()) return false
+        return try {
+            val s = net.socketFactory.createSocket() as java.net.Socket
+            try {
+                s.connect(java.net.InetSocketAddress(ip, port), timeoutMs)
+                true
+            } finally {
+                try {
+                    s.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun gatewayIp(ctx: Context, net: Network): String = try {

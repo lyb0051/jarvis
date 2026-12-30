@@ -525,7 +525,9 @@ object GlassesLivePreview {
         var nextIpPoll = 0L
         val ipTick = {
             val now = System.currentTimeMillis()
-            if (now >= nextIpPoll) {
+            val gotIp = GlassesLink.lastWifiIpAt >= t0 && GlassesLink.wifiIp.isNotBlank()
+            // IP를 이미 받았으면 더 폴하지 않는다(0x41 응답 2줄이 매번 쌓여 로그를 덮지 않게).
+            if (!gotIp && now >= nextIpPoll) {
                 nextIpPoll = now + 1_500L
                 GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)", videoCommand = true, logTx = false)
             }

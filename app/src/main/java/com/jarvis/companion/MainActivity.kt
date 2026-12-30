@@ -51,10 +51,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -463,12 +466,16 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     val phase by JarvisService.phase.collectAsState()
     val personality by JarvisService.personality.collectAsState()
     val diaryList by JarvisService.diaryList.collectAsState()
+    val micLevel by JarvisService.inputLevel.collectAsState()
+    val hasApiKey = JarvisPrefs.getApiKey(context).isNotBlank()
+    val appVersion = remember { appVersionText(context) }
 
+    // 0.6.2: 하단 메뉴 3칸 — 홈 / 안경 / 설정. (기록 보기는 홈의 MEMORY 버튼 그대로)
+    var tab by rememberSaveable { mutableStateOf(0) }
     var showDiaryDialog by remember { mutableStateOf(false) }
     var showKeyDialog by remember { mutableStateOf(false) }
     var showBatteryGuide by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
     var personaTick by remember { mutableStateOf(0) }
     var isBatteryUnrestricted by remember {
         mutableStateOf(checkBatteryUnrestricted(context))
@@ -477,8 +484,6 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     var speechSpeed by remember { mutableStateOf(JarvisPrefs.getSpeechSpeed(context)) }
     var sensitivity by remember { mutableStateOf(JarvisPrefs.getSensitivity(context)) }
     var wakeWordRequired by remember { mutableStateOf(JarvisPrefs.isWakeWordRequired(context)) }
-    val micLevel by JarvisService.inputLevel.collectAsState()
-    val hasApiKey = JarvisPrefs.getApiKey(context).isNotBlank()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -494,6 +499,30 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     val personaCopyLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { personaTick++ }
+
+    // 0.6.2: '같이 보기' 시작 전에 근처 Wi-Fi 기기 권한을 실제로 요청한다.
+    // (0.6.1 실기에서 이 권한이 없어 P2P 피어 검색이 조용히 실패했다.)
+    val wifiPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (GlassesLivePreview.hasWifiPermissions(context)) {
+            JarvisService.startShare(context)
+        } else {
+            Toast.makeText(
+                context,
+                "근처 Wi-Fi 기기 권한을 허용해야 안경 영상이 연결돼요",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun startShareWithPermission() {
+        if (GlassesLivePreview.hasWifiPermissions(context)) {
+            JarvisService.startShare(context)
+        } else {
+            wifiPermLauncher.launch(GlassesLivePreview.requiredWifiPermissions())
+        }
+    }
 
     fun toggleJarvis() {
         if (isRunning) {
@@ -521,6 +550,20 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
+    fun selectPersona(mode: JarvisPersonality) {
+        if (mode == JarvisPersonality.CLONED && PersonaCopyStore.active(context) == null) {
+            // 아직 복제 성격이 없으면 카드를 눌렀을 때 바로 '성격 카피' 만들기 화면으로
+            personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+        } else {
+            JarvisService.setPersonality(context, mode)
+            Toast.makeText(
+                context,
+                "지금부터 ${JarvisService.personalityLabel(mode)} 말투로 말할게",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -532,179 +575,68 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                 )
             )
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // 머리말
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "J.A.R.V.I.S.",
-                        color = Stark.Text,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 24.sp,
-                        letterSpacing = 4.sp
+        Column(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (tab) {
+                    0 -> HomeTab(
+                        isRunning = isRunning,
+                        phase = phase,
+                        personality = personality,
+                        diaryList = diaryList,
+                        micLevel = micLevel,
+                        hasApiKey = hasApiKey,
+                        personaTick = personaTick,
+                        lifecycleOwner = lifecycleOwner,
+                        onToggle = { toggleJarvis() },
+                        onOpenSettings = { tab = 2 },
+                        onOpenApiKey = { showKeyDialog = true },
+                        onOpenDiary = { showDiaryDialog = true },
+                        onOpenPersonaCopy = {
+                            personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+                        },
+                        onSelectPersona = { selectPersona(it) },
+                        onStartShare = { startShareWithPermission() }
                     )
-                    Text(
-                        text = "${JarvisService.personalityLabel(personality)} · ${if (isRunning) phase.label else "꺼져 있어요"}",
-                        color = if (isRunning) Stark.Arc else Stark.TextDim,
-                        fontSize = 13.sp
+                    1 -> GlassesTab(
+                        onOpenExplorer = {
+                            context.startActivity(Intent(context, GlassesExplorerActivity::class.java))
+                        },
+                        onStartShare = { startShareWithPermission() }
+                    )
+                    else -> SettingsTab(
+                        isRunning = isRunning,
+                        speechSpeed = speechSpeed,
+                        onSpeechSpeed = {
+                            speechSpeed = it
+                            JarvisService.setSpeechSpeed(context, it)
+                        },
+                        reaction = reaction,
+                        onReaction = {
+                            reaction = it
+                            JarvisPrefs.setReaction(context, it)
+                        },
+                        sensitivity = sensitivity,
+                        onSensitivity = {
+                            sensitivity = it
+                            JarvisService.setSensitivity(context, it)
+                        },
+                        micLevel = micLevel,
+                        wakeWordRequired = wakeWordRequired,
+                        onWakeWordRequired = {
+                            wakeWordRequired = it
+                            JarvisPrefs.setWakeWordRequired(context, it)
+                        },
+                        onBattery = { showBatteryGuide = true },
+                        onApiKey = { showKeyDialog = true },
+                        onRemote = { showRemoteDialog = true },
+                        onOpenPersonaCopy = {
+                            personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+                        },
+                        appVersion = appVersion
                     )
                 }
-                TextButton(onClick = { showSettings = !showSettings }) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "설정",
-                        tint = Stark.TextDim
-                    )
-                }
             }
-
-            if (!hasApiKey) {
-                HudPanel {
-                    Text(
-                        text = "먼저 Gemini API 키를 넣어 주세요. 키가 없으면 불러도 대답을 못 해요.",
-                        color = Stark.Gold,
-                        fontSize = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = { showKeyDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Stark.Gold, contentColor = Stark.Night)
-                    ) {
-                        Text("API 키 넣기")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-            ArcReactorButton(
-                isRunning = isRunning,
-                phase = phase,
-                micLevel = micLevel,
-                onClick = { toggleJarvis() }
-            )
-            Text(
-                text = if (isRunning) "\"자비스\" 또는 \"피크라\"라고 부르면 '띵' 하고 들어요" else "켜 두면 화면이 꺼져도 곁에 있어요",
-                color = Stark.TextDim,
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center
-            )
-
-            SubtitlePanel(diaryList)
-
-            PersonaSelector(
-                selected = personality,
-                refresh = diaryList.size + personaTick,
-                onOpenCopy = {
-                    personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
-                }
-            ) { mode ->
-                if (mode == JarvisPersonality.CLONED && PersonaCopyStore.active(context) == null) {
-                    // 아직 복제 성격이 없으면 카드를 눌렀을 때 바로 '성격 카피' 만들기 화면으로
-                    personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
-                } else {
-                    JarvisService.setPersonality(context, mode)
-                    Toast.makeText(
-                        context,
-                        "지금부터 ${JarvisService.personalityLabel(mode)} 말투로 말할게",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-
-            CameraPreviewCard(lifecycleOwner = lifecycleOwner)
-
-            HudPanel(title = "MEMORY") {
-                val facts = LongTermMemory.facts()
-                val momentCount = MomentMemory.list().size
-                Text(
-                    text = if (facts.isEmpty() && momentCount == 0) {
-                        "대화하다 보면 자비스가 알아서 기억할 순간과 영빈에 대한 것들을 여기 모아요."
-                    } else {
-                        "기억하는 것 ${facts.size}가지 · 순간 ${momentCount}장 · 대화 ${diaryList.count { it.role != DiaryEntry.ROLE_SYSTEM }}줄"
-                    },
-                    color = Stark.TextDim,
-                    fontSize = 13.sp
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = { showDiaryDialog = true },
-                    modifier = Modifier.fillMaxWidth(),
-                    border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
-                ) {
-                    Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = Stark.Arc)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("기억 · 대화 기록 보기", color = Stark.Arc)
-                }
-            }
-
-            if (showSettings) {
-                SettingsPanel(
-                    isRunning = isRunning,
-                    speechSpeed = speechSpeed,
-                    onSpeechSpeed = {
-                        speechSpeed = it
-                        JarvisService.setSpeechSpeed(context, it)
-                    },
-                    reaction = reaction,
-                    onReaction = {
-                        reaction = it
-                        JarvisPrefs.setReaction(context, it)
-                    },
-                    sensitivity = sensitivity,
-                    onSensitivity = {
-                        sensitivity = it
-                        JarvisService.setSensitivity(context, it)
-                    },
-                    micLevel = micLevel,
-                    wakeWordRequired = wakeWordRequired,
-                    onWakeWordRequired = {
-                        wakeWordRequired = it
-                        JarvisPrefs.setWakeWordRequired(context, it)
-                    },
-                    onBattery = { showBatteryGuide = true },
-                    onApiKey = { showKeyDialog = true },
-                    onRemote = { showRemoteDialog = true },
-                    onOpenPersonaCopy = {
-                        personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
-                    }
-                )
-            } else {
-                TextButton(onClick = { showSettings = true }) {
-                    Text("설정 열기 (말 속도 · 먼저 말 걸기 · 마이크 · API 키)", color = Stark.TextDim, fontSize = 13.sp)
-                }
-            }
-
-            // 0.6.1: 홈 화면 맨 아래 단독 '진단 로그 복사' — 다른 화면에 들어가지 않고 한 번에 복사
-            Spacer(modifier = Modifier.height(24.dp))
-            OutlinedButton(
-                onClick = {
-                    Toast.makeText(context, DiagnosticsLog.copy(context), Toast.LENGTH_SHORT).show()
-                },
-                modifier = Modifier.fillMaxWidth(),
-                border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = null,
-                    tint = Stark.Arc,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("진단 로그 복사", color = Stark.Arc)
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
+            JarvisBottomBar(selected = tab, onSelect = { tab = it })
         }
     }
 
@@ -1002,7 +934,421 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     }
 }
 
-/** 설정 묶음. 평소엔 접혀 있고, 톱니바퀴나 '설정 열기'로 연다. */
+/** 0.6.2 하단 메뉴 바 — 홈 / 안경 / 설정 3칸. */
+@Composable
+private fun JarvisBottomBar(selected: Int, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        Triple(0, "홈", Icons.Default.Home),
+        Triple(1, "안경", Icons.Default.Visibility),
+        Triple(2, "설정", Icons.Default.Settings)
+    )
+    Surface(color = Stark.Deep, tonalElevation = 0.dp) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Stark.Line)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items.forEach { (index, label, icon) ->
+                    val on = selected == index
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (on) Stark.Arc.copy(alpha = 0.10f) else Color.Transparent)
+                            .clickable { onSelect(index) }
+                            .padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = label,
+                            tint = if (on) Stark.Arc else Stark.TextDim,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = label,
+                            color = if (on) Stark.Arc else Stark.TextDim,
+                            fontSize = 11.sp,
+                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 홈 탭: 전원(아크 리액터)·자막·성격·같이 보기(카메라/안경 미리보기)·기억. */
+@Composable
+private fun HomeTab(
+    isRunning: Boolean,
+    phase: JarvisState,
+    personality: JarvisPersonality,
+    diaryList: List<DiaryEntry>,
+    micLevel: Float,
+    hasApiKey: Boolean,
+    personaTick: Int,
+    lifecycleOwner: LifecycleOwner,
+    onToggle: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenApiKey: () -> Unit,
+    onOpenDiary: () -> Unit,
+    onOpenPersonaCopy: () -> Unit,
+    onSelectPersona: (JarvisPersonality) -> Unit,
+    onStartShare: () -> Unit
+) {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // 머리말
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "J.A.R.V.I.S.",
+                    color = Stark.Text,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 24.sp,
+                    letterSpacing = 4.sp
+                )
+                Text(
+                    text = "${JarvisService.personalityLabel(personality)} · ${if (isRunning) phase.label else "꺼져 있어요"}",
+                    color = if (isRunning) Stark.Arc else Stark.TextDim,
+                    fontSize = 13.sp
+                )
+            }
+            TextButton(onClick = onOpenSettings) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "설정 화면으로",
+                    tint = Stark.TextDim
+                )
+            }
+        }
+
+        if (!hasApiKey) {
+            HudPanel {
+                Text(
+                    text = "먼저 Gemini API 키를 넣어 주세요. 키가 없으면 불러도 대답을 못 해요.",
+                    color = Stark.Gold,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onOpenApiKey,
+                    colors = ButtonDefaults.buttonColors(containerColor = Stark.Gold, contentColor = Stark.Night)
+                ) {
+                    Text("API 키 넣기")
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        ArcReactorButton(
+            isRunning = isRunning,
+            phase = phase,
+            micLevel = micLevel,
+            onClick = onToggle
+        )
+        Text(
+            text = if (isRunning) "\"자비스\" 또는 \"피크라\"라고 부르면 '띵' 하고 들어요" else "켜 두면 화면이 꺼져도 곁에 있어요",
+            color = Stark.TextDim,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center
+        )
+
+        SubtitlePanel(diaryList)
+
+        PersonaSelector(
+            selected = personality,
+            refresh = diaryList.size + personaTick,
+            onOpenCopy = onOpenPersonaCopy,
+            onSelect = onSelectPersona
+        )
+
+        CameraPreviewCard(lifecycleOwner = lifecycleOwner, onStartGlasses = onStartShare)
+
+        HudPanel(title = "MEMORY") {
+            val facts = LongTermMemory.facts()
+            val momentCount = MomentMemory.list().size
+            Text(
+                text = if (facts.isEmpty() && momentCount == 0) {
+                    "대화하다 보면 자비스가 알아서 기억할 순간과 영빈에 대한 것들을 여기 모아요."
+                } else {
+                    "기억하는 것 ${facts.size}가지 · 순간 ${momentCount}장 · 대화 ${diaryList.count { it.role != DiaryEntry.ROLE_SYSTEM }}줄"
+                },
+                color = Stark.TextDim,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenDiary,
+                modifier = Modifier.fillMaxWidth(),
+                border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+            ) {
+                Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = Stark.Arc)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("기억 · 대화 기록 보기", color = Stark.Arc)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+/** 안경 탭: 안경 연결 상태 · 탐색기 · 같이 보기(실시간 영상) 상태와 시작/종료. */
+@Composable
+private fun GlassesTab(
+    onOpenExplorer: () -> Unit,
+    onStartShare: () -> Unit
+) {
+    val context = LocalContext.current
+    val shareStatus by GlassesLivePreview.status.collectAsState()
+    var tick by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1500L)
+            tick++
+        }
+    }
+    val glassesSummary = remember(tick) { GlassesLink.statusSummary() }
+    val glassesConnected = remember(tick) { GlassesLink.isConnected() }
+    val savedMac = remember(tick) { GlassesLink.savedMac }
+    val wifiPermGranted = remember(tick) { GlassesLivePreview.hasWifiPermissions(context) }
+    val phoneWifiOn = remember(tick) { GlassesLivePreview.isPhoneWifiEnabled(context) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "안경",
+                color = Stark.Text,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 24.sp,
+                letterSpacing = 4.sp
+            )
+            Text(
+                text = if (glassesConnected) "안경 연결됨" else "안경 연결 안 됨",
+                color = if (glassesConnected) Stark.Arc else Stark.TextDim,
+                fontSize = 13.sp
+            )
+        }
+
+        HudPanel(title = "GLASSES") {
+            Text(
+                text = if (glassesConnected) "연결됨" else "끊김",
+                color = if (glassesConnected) Stark.Arc else Stark.TextDim,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(text = glassesSummary, color = Stark.Text, fontSize = 13.sp)
+            if (savedMac.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(text = "저장된 안경 MAC: …${savedMac.takeLast(5)}", color = Stark.TextDim, fontSize = 11.sp)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        GlassesLink.connectSaved(context)
+                        tick++
+                    },
+                    enabled = savedMac.isNotBlank()
+                ) {
+                    Text("다시 연결", fontSize = 12.sp)
+                }
+                OutlinedButton(onClick = { tick++ }) {
+                    Text("새로고침", fontSize = 12.sp)
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenExplorer,
+                modifier = Modifier.fillMaxWidth(),
+                border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+            ) {
+                Text("안경 탐색기 열기 (BLE · Wi-Fi 신호 확인)", color = Stark.Arc)
+            }
+        }
+
+        HudPanel(title = "같이 보기 · 실시간 영상") {
+            val shareLine = when (shareStatus.state) {
+                ShareState.CONNECTING -> "연결 중… ${shareStatus.stage}"
+                ShareState.STREAMING -> "보는 중 · ${shareStatus.source} · 프레임 ${shareStatus.frames}"
+                ShareState.ERROR -> "연결 실패"
+                ShareState.OFF -> "꺼져 있음"
+            }
+            Text(
+                text = shareLine,
+                color = when (shareStatus.state) {
+                    ShareState.STREAMING -> Stark.Arc
+                    ShareState.ERROR -> Stark.Gold
+                    else -> Stark.Text
+                },
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp
+            )
+            if (shareStatus.state == ShareState.ERROR && shareStatus.error.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(text = shareStatus.error, color = Stark.Gold, fontSize = 12.sp)
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "폰 Wi-Fi: ${if (phoneWifiOn) "켜짐" else "꺼짐 — Wi-Fi를 켜야 연결돼요"}",
+                color = if (phoneWifiOn) Stark.TextDim else Stark.Gold,
+                fontSize = 12.sp
+            )
+            Text(
+                text = "근처 Wi-Fi 기기 권한: ${if (wifiPermGranted) "허용됨" else "필요 — 같이 보기를 누르면 물어봐요"}",
+                color = if (wifiPermGranted) Stark.TextDim else Stark.Gold,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            if (shareStatus.isActive) {
+                OutlinedButton(
+                    onClick = { JarvisService.stopShare(context) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("그만 보기")
+                }
+            } else {
+                Button(
+                    onClick = onStartShare,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Stark.Arc, contentColor = Stark.Night)
+                ) {
+                    Text("같이 보기 시작 (안경 실시간 영상)")
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "'같이 보자'라고 말해도 시작돼요. 실시간 영상 화면은 [홈] 탭의 VISION 카드에 나와요.",
+                color = Stark.TextDim,
+                fontSize = 11.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+/** 설정 탭: 설정 전부 + 버전 + 맨 아래 진단 로그 복사(0.6.1 동작 그대로). */
+@Composable
+private fun SettingsTab(
+    isRunning: Boolean,
+    speechSpeed: SpeechSpeed,
+    onSpeechSpeed: (SpeechSpeed) -> Unit,
+    reaction: AmbientReaction,
+    onReaction: (AmbientReaction) -> Unit,
+    sensitivity: MicSensitivity,
+    onSensitivity: (MicSensitivity) -> Unit,
+    micLevel: Float,
+    wakeWordRequired: Boolean,
+    onWakeWordRequired: (Boolean) -> Unit,
+    onBattery: () -> Unit,
+    onApiKey: () -> Unit,
+    onRemote: () -> Unit,
+    onOpenPersonaCopy: () -> Unit,
+    appVersion: String
+) {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "설정",
+                color = Stark.Text,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 24.sp,
+                letterSpacing = 4.sp
+            )
+            Text(text = "자비스 $appVersion", color = Stark.TextDim, fontSize = 13.sp)
+        }
+
+        SettingsPanel(
+            isRunning = isRunning,
+            speechSpeed = speechSpeed,
+            onSpeechSpeed = onSpeechSpeed,
+            reaction = reaction,
+            onReaction = onReaction,
+            sensitivity = sensitivity,
+            onSensitivity = onSensitivity,
+            micLevel = micLevel,
+            wakeWordRequired = wakeWordRequired,
+            onWakeWordRequired = onWakeWordRequired,
+            onBattery = onBattery,
+            onApiKey = onApiKey,
+            onRemote = onRemote,
+            onOpenPersonaCopy = onOpenPersonaCopy
+        )
+
+        // 0.6.1: 맨 아래 단독 '진단 로그 복사' — 다른 화면에 들어가지 않고 한 번에 복사(0.6.2에서 설정 탭 맨 아래로 옮김)
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                Toast.makeText(context, DiagnosticsLog.copy(context), Toast.LENGTH_SHORT).show()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+        ) {
+            Icon(
+                imageVector = Icons.Default.ContentCopy,
+                contentDescription = null,
+                tint = Stark.Arc,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("진단 로그 복사", color = Stark.Arc)
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+private fun appVersionText(context: Context): String = try {
+    val info = context.packageManager.getPackageInfo(context.packageName, 0)
+    val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.longVersionCode
+    } else {
+        @Suppress("DEPRECATION")
+        info.versionCode.toLong()
+    }
+    "${info.versionName ?: "?"} ($code)"
+} catch (_: Exception) {
+    "?"
+}
+
+/** 설정 묶음 — 0.6.2부터 설정 탭 화면 전체에 들어간다. */
 @Composable
 fun SettingsPanel(
     isRunning: Boolean,
@@ -1407,7 +1753,7 @@ private fun SettingHint(text: String) {
  *  · 안경: '같이 보자'로 시작된 안경 실시간 영상을 그대로 띄운다(연결 중·실패 상태도 카드에 표시).
  */
 @Composable
-fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
+fun CameraPreviewCard(lifecycleOwner: LifecycleOwner, onStartGlasses: () -> Unit = {}) {
     val context = LocalContext.current
     val previewView = remember {
         PreviewView(context).apply {
@@ -1507,7 +1853,7 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
                             Text("그만 보기")
                         }
                     } else if (showGlasses) {
-                        TextButton(onClick = { JarvisService.startShare(context) }) {
+                        TextButton(onClick = { onStartGlasses() }) {
                             Text("안경 보기 시작")
                         }
                         TextButton(onClick = { showGlasses = false }) {
@@ -1557,7 +1903,7 @@ fun CameraPreviewCard(lifecycleOwner: LifecycleOwner) {
                                 // 안경 실시간 영상으로 전환 — 꺼져 있으면 '같이 보기'를 시작한다.
                                 if (cameraOn) stopPhoneCamera()
                                 showGlasses = true
-                                JarvisService.startShare(context)
+                                onStartGlasses()
                             }
                         ) {
                             Text("안경")

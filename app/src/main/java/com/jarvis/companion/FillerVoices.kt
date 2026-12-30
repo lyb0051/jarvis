@@ -68,7 +68,16 @@ object FillerVoices {
         }
     }
 
-    /** 이 성격의 맞장구 중 아직 없는 것만 만들어 저장한다(백그라운드에서). */
+    /** 0.6.2: 처음 합성한 맞장구 PCM을 저장한다(다음부터는 요청 없이 캐시로 재생). */
+    fun save(context: Context, mode: JarvisPersonality, text: String, pcm: ByteArray) {
+        if (pcm.isEmpty()) return
+        try {
+            file(context, mode, text).writeBytes(pcm)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 이 성격의 맞장구 중 아직 없는 것만 만들어 저장한다(백그라운드에서). 0.6.2부터는 시작 시 자동으로 부르지 않는다 — TTS 무료 한도 보호. */
     fun prefetch(context: Context, mode: JarvisPersonality, synth: (String) -> ByteArray?) {
         val map = TEXTS[mode] ?: TEXTS[JarvisPersonality.FRIEND]
         val all = map?.values?.flatten().orEmpty()

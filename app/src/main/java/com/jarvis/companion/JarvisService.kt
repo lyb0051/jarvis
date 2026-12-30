@@ -526,7 +526,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                     val changed = _personality.value != mode || lastPersonaTtsMode != mode || force
                     _personality.value = mode
                     JarvisPrefs.setPersonality(this, mode)
-                    prefetchFillers()
+                    // 0.6.2: 맞장구 미리 합성(prefetchFillers)은 뺐다 — 시작하자마자 Gemini TTS 무료 한도를
+                    // 여러 번 써 버려 첫 대답부터 429로 폰 목소리로 바뀌던 원인. 이제 맞장구는 처음 쓸 때 한 번만 합성해 저장한다.
                     // 성격이 바뀌면 그 자리에서 목소리(피치·속도·보이스)부터 바꾼다.
                     val applied = tts?.let { applyPersonaTts(it, mode) }
                     val announcedFirst = lastPersonaTtsMode == null
@@ -612,7 +613,6 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         // 0.4.6: 화면이 꺼져도 CPU가 잠들어 마이크 스레드가 멈추지 않게 붙잡아 둔다.
         acquireWakeLock()
-        prefetchFillers()
         registerMicYieldWatcher()
         // 0.5.2: 안경 BLE 상시 연결(절전 대기·'같이 보자' 공통)과 공유 보기 상태 구독.
         GlassesLink.onAudioPayload = { payload -> onGlassesAudioPayload(payload) }
@@ -2146,29 +2146,32 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         lastFillerText = text
         mainHandler.removeCallbacks(fillerHoldTimeout)
         mainHandler.postDelayed(fillerHoldTimeout, 20_000L)
-        val pcm = if (useNaturalVoice()) FillerVoices.cached(this, _personality.value, kind) else null
-        val queued = if (pcm != null) {
-            tts?.stop()
-            naturalVoice().speakPcm(pcm, id, flush = true)
-            true
-        } else {
-            speakOut(text, true, id)
+        val natural = useNaturalVoice()
+        val pcm = if (natural) FillerVoices.cached(this, _personality.value, kind) else null
+        val queued = when {
+            pcm != null -> {
+                tts?.stop()
+                naturalVoice().speakPcm(pcm, id, flush = true)
+                true
+            }
+            natural -> {
+                // 0.6.2: 맞장구도 처음 한 번은 Gemini 목소리로 합성해 저장한다(다음부터는 요청 0회로 캐시 재생).
+                tts?.stop()
+                val mode = _personality.value
+                naturalVoice().speak(
+                    JarvisPrefs.getApiKey(this),
+                    text,
+                    NaturalVoice.styleFor(mode),
+                    id,
+                    true,
+                    onPcm = { bytes -> FillerVoices.save(this, mode, text, bytes) },
+                    quick = true
+                )
+                true
+            }
+            else -> speakOut(text, true, id)
         }
         if (queued) noteSpeechQueued(text) else fillerHold = false
-    }
-
-    /** 맞장구 목소리를 성격별로 한 번만 만들어 저장해 둔다(그다음부턴 즉시 재생). */
-    private fun prefetchFillers() {
-        if (!JarvisPrefs.isNaturalVoice(this) || !JarvisPrefs.isFillers(this)) return
-        val apiKey = JarvisPrefs.getApiKey(this)
-        if (apiKey.isBlank()) return
-        val mode = _personality.value
-        val voice = naturalVoice()
-        serviceScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            FillerVoices.prefetch(this@JarvisService, mode) { text ->
-                voice.synthesizeNow(apiKey, text, NaturalVoice.styleFor(mode))
-            }
-        }
     }
 
     // ---------- 0.4.8 Gemini 받아쓰기 ----------
@@ -2351,6 +2354,11 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** 이번 답에서 첫 문장을 이미 큐에 넣었는지(첫 문장만 QUEUE_FLUSH로 큐를 비우고 시작). */
     private var replySpeechStarted = false
 
+    /** 0.6.2: 자연 목소리 문장 묶음 — 문장마다 Gemini TTS를 부르면 무료 한도가 금세 바닥나서, 모아서 1~2번 요청으로 보낸다. */
+    private val naturalBatch = StringBuilder()
+    private var naturalBatchFlushScheduled = false
+    private val naturalFlushRunnable = Runnable { flushNaturalBatch() }
+
     /** TTS 큐에 들어가 아직 끝나지 않은 발화 수. */
     private var pendingSpeech = 0
 
@@ -2372,6 +2380,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         replyStreamActive = true
         replyFullText.setLength(0)
         replySentenceBuffer.setLength(0)
+        clearNaturalBatch()
+        // 0.6.2: 이번 말(턴)에서는 한도로 건너뛰었던 것과 상관없이 다시 자연 목소리를 시도한다.
+        naturalVoiceInstance?.beginTurn()
         // 0.4.9: 맞장구("응", "음~")가 먼저 나가 있으면, 대답 첫 문장이 그걸 끊지 않고 뒤에 이어 붙는다.
         replySpeechStarted = fillerHold
         fillerHold = false
@@ -2434,6 +2445,22 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         val clean = cleanReplyText(rawSentence)
         if (clean.isBlank()) return
         if (!canSpeak()) return
+        if (useNaturalVoice()) {
+            // 0.6.2: 문장마다 Gemini TTS를 부르면 무료 한도(소문으로 하루 10회 수준)가 대답 한두 번에 찬다.
+            // 그래서 첫 문장은 잠깐(0.9초) 기다렸다가, 짧은 대답이면 전체를 한 번에 보내고,
+            // 길어서 대답이 더 오면 앞부분을 먼저 보낸 뒤 나머지를 다시 모아 한 번에 보낸다.
+            if (naturalBatch.isNotEmpty()) naturalBatch.append(' ')
+            naturalBatch.append(clean)
+            if (naturalBatch.length >= NATURAL_BATCH_MAX_CHARS) {
+                flushNaturalBatch()
+            } else if (!naturalBatchFlushScheduled) {
+                naturalBatchFlushScheduled = true
+                val holdMs = if (replySpeechStarted) NATURAL_NEXT_HOLD_MS else NATURAL_FIRST_HOLD_MS
+                mainHandler.postDelayed(naturalFlushRunnable, holdMs)
+            }
+            return
+        }
+        // 폰 기본 목소리(설정 꺼짐·한도 대기·폰 TTS만 가능): 문장 하나씩 바로바로 말한다.
         val flush = !replySpeechStarted
         if (!replySpeechStarted) {
             // 첫 문장: 자비스 목소리를 다시 주워듣지 않도록 마이크를 끄고 곧바로 말한다.
@@ -2450,9 +2477,40 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /** 모아 둔 문장을 한 번에 내보낸다(자연 목소리, 한도 대기 중이면 speakOut이 폰 목소리로 대신한다). */
+    private fun flushNaturalBatch() {
+        mainHandler.removeCallbacks(naturalFlushRunnable)
+        naturalBatchFlushScheduled = false
+        val text = naturalBatch.toString().trim()
+        naturalBatch.setLength(0)
+        if (text.isEmpty()) return
+        if (!_isRunning.value) return
+        if (!canSpeak()) return
+        val flush = !replySpeechStarted
+        if (!replySpeechStarted) {
+            replySpeechStarted = true
+            mainHandler.removeCallbacks(commandTimeoutRunnable)
+            stopWakeWordService()
+            isCommandCapturing = true
+            _phase.value = JarvisState.SPEAKING
+        }
+        val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
+        lastUtteranceId = utteranceId
+        if (speakOut(text, flush, utteranceId)) {
+            noteSpeechQueued(text)
+        }
+    }
+
+    private fun clearNaturalBatch() {
+        naturalBatch.setLength(0)
+        naturalBatchFlushScheduled = false
+        mainHandler.removeCallbacks(naturalFlushRunnable)
+    }
+
     // ---------- 0.4.2 자연스러운 목소리(Gemini TTS) ----------
 
     private var naturalVoiceInstance: NaturalVoice? = null
+    private var lastNaturalSkipLogAt = 0L
 
     private fun naturalVoice(): NaturalVoice = naturalVoiceInstance ?: NaturalVoice(object : NaturalVoice.Listener {
         override fun onStart(utteranceId: String) {
@@ -2464,24 +2522,29 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
 
         override fun onFailed(utteranceId: String, text: String) {
-            // 자연 음성을 못 만들면 그 문장만 폰 기본 목소리로 대신 말한다.
+            // 0.6.2 영빈님 확정: 폰 기본 TTS(기계 목소리)로 넘어가지 않는다.
+            // 자연 목소리를 못 만들면 그 문장(답)은 건너뛰고, 다음 말에서 다시 시도한다.
             mainHandler.post {
-                val engine = tts
-                if (_isRunning.value && ttsReady && engine != null) {
-                    val r = engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
-                    if (r != TextToSpeech.SUCCESS) onSpeechFinished(utteranceId)
-                } else {
-                    onSpeechFinished(utteranceId)
+                val now = System.currentTimeMillis()
+                if (_isRunning.value && now - lastNaturalSkipLogAt > 10_000L) {
+                    lastNaturalSkipLogAt = now
+                    appendDiary(
+                        "[자연 목소리] 소리 없이 건너뜀 — 폰 목소리로 대신하지 않음" +
+                            (if (text.isNotBlank()) " (\"${text.take(18)}…\")" else "")
+                    )
                 }
+                onSpeechFinished(utteranceId)
             }
         }
     }).also { naturalVoiceInstance = it }
 
-    /** 지금 자연 음성(Gemini TTS)으로 말할지. 설정이 켜져 있고, 키가 있고, 한도 초과로 쉬는 중이 아닐 때. */
+    /**
+     * 지금 자연 음성(Gemini TTS)으로 말할지. 설정이 켜져 있고 키가 있으면 항상 자연 음성이다
+     * (0.6.2: 한도에 걸렸다고 폰 기본 목소리로 바꾸지 않는다 — 그 문장을 건너뛰고 다음 말에서 다시 시도).
+     */
     private fun useNaturalVoice(): Boolean =
         JarvisPrefs.isNaturalVoice(this) &&
-            JarvisPrefs.getApiKey(this).isNotBlank() &&
-            naturalVoice().isAvailable()
+            JarvisPrefs.getApiKey(this).isNotBlank()
 
     /** 어떤 목소리로든 말할 수 있는지. */
     private fun canSpeak(): Boolean = useNaturalVoice() || (ttsReady && tts != null)
@@ -2508,6 +2571,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     /** 말하던 걸 모두 멈춘다(두 목소리 모두). */
     private fun stopAllSpeech() {
+        clearNaturalBatch()
         tts?.stop()
         naturalVoiceInstance?.stop()
     }
@@ -2522,6 +2586,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     /** 큐 상태를 비운다(다시 듣기로 돌아갈 때, 새 답을 시작할 때). */
     private fun dropSpeechQueue() {
+        clearNaturalBatch()
         pendingSpeech = 0
         speechEtaMs = 0L
         lastUtteranceId = ""
@@ -2633,6 +2698,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (!_isRunning.value) return
         replyStreamActive = false
         flushReadySentences(force = true)
+        // 0.6.2: 대답이 끝났으면 모아 둔 문장을 기다리지 않고 바로 한 번에 보낸다.
+        flushNaturalBatch()
         val complete = replyFullText.toString().ifBlank { fullReply }
         val clean = cleanReplyText(complete)
         if (clean.isBlank() && PASS_TAG_REGEX.containsMatchIn(complete)) {
@@ -2672,6 +2739,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             return
         }
         flushReadySentences(force = true)
+        flushNaturalBatch()
         appendDiary("자비스: $partial", DiaryEntry.ROLE_JARVIS)
         resumeIfSpeechDone()
     }
@@ -3173,6 +3241,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         stopWakeWordService()
         _phase.value = JarvisState.SPEAKING
         dropSpeechQueue()
+        naturalVoiceInstance?.beginTurn()
         val utteranceId = newUtteranceId(UTTERANCE_REPLY_PREFIX)
         lastUtteranceId = utteranceId
         if (speakOut(text, true, utteranceId)) {
@@ -3751,6 +3820,13 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         /** 이보다 짧은 조각(3자 미만)은 문장으로 치지 않고 다음 문장과 합쳐서 말한다. */
         const val MIN_SENTENCE_CHARS = 3
+
+        /** 0.6.2: 자연 목소리로 보낼 문장 묶음 — 첫 문장은 이만큼 기다려 짧은 대답은 1회 요청으로 끝낸다. */
+        private const val NATURAL_FIRST_HOLD_MS = 900L
+        /** 대답이 이어질 때 다음 묶음을 보내기까지 기다리는 시간. */
+        private const val NATURAL_NEXT_HOLD_MS = 500L
+        /** 문장 묶음이 이 길이를 넘으면 기다리지 않고 바로 보낸다(한 요청 오디오 길이 안전선). */
+        private const val NATURAL_BATCH_MAX_CHARS = 320
 
         /** TTS 발화 ID 앞부분(마지막 발화인지 구분하는 데 쓴다). */
         private const val UTTERANCE_REPLY_PREFIX = "jarvis_reply_"

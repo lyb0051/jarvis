@@ -62,6 +62,12 @@
             android:name=".GlassesExplorerActivity"
             android:exported="false" />
 
+        <!-- 0.6.1: 통화 녹음으로 성격 카피 만들기 화면 -->
+        <activity
+            android:name=".PersonaCopyActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

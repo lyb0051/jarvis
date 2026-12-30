@@ -65,6 +65,11 @@ class GlassesExplorerActivity : ComponentActivity() {
     override fun onDestroy() {
         GlassesBleManager.disconnect()
         GlassesWifiProbe.disconnect(applicationContext, silent = true)
+        // 0.6.1: 탐색기 화면이 닫히면 자비스가 저장된 안경 연결을 이어받는다(탐색기 연결 중 양보했던 것).
+        try {
+            GlassesLink.onExplorerClosed()
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 }

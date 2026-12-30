@@ -40,15 +40,21 @@ object FillerVoices {
 
     /** 이번에 쓸 맞장구 글자. 바로 전과 같은 말은 피한다. */
     fun text(mode: JarvisPersonality, kind: String): String {
-        val options = TEXTS[mode]?.get(kind) ?: listOf("응")
+        // 0.6.1: 복제 성격('성격 카피')은 다정한 친구의 맞장구를 쓴다(목소리는 복제 성격의 목소리로 합성된다).
+        val map = TEXTS[mode] ?: TEXTS[JarvisPersonality.FRIEND]
+        val options = map?.get(kind) ?: listOf("응")
         val pick = options.filter { it != lastText }.randomOrNull() ?: options.first()
         lastText = pick
         return pick
     }
 
+    /** 복제 성격은 복제 성격마다(활성 id) 맞장구를 따로 저장한다. */
+    private fun variantKey(mode: JarvisPersonality): String =
+        if (mode == JarvisPersonality.CLONED) "CLONED_${PersonaCopyStore.activeCacheKey()}" else mode.name
+
     private fun file(context: Context, mode: JarvisPersonality, text: String): File {
         val safe = text.hashCode().toUInt().toString(16)
-        return File(File(context.filesDir, "fillers").apply { mkdirs() }, "${mode.name}_$safe.pcm")
+        return File(File(context.filesDir, "fillers").apply { mkdirs() }, "${variantKey(mode)}_$safe.pcm")
     }
 
     /** [text]로 고른 맞장구의 저장된 목소리(없으면 null → 그 자리에서 합성). */
@@ -64,7 +70,8 @@ object FillerVoices {
 
     /** 이 성격의 맞장구 중 아직 없는 것만 만들어 저장한다(백그라운드에서). */
     fun prefetch(context: Context, mode: JarvisPersonality, synth: (String) -> ByteArray?) {
-        val all = TEXTS[mode]?.values?.flatten().orEmpty()
+        val map = TEXTS[mode] ?: TEXTS[JarvisPersonality.FRIEND]
+        val all = map?.values?.flatten().orEmpty()
         for (t in all) {
             val f = file(context, mode, t)
             if (f.exists() && f.length() > 0) continue

@@ -368,6 +368,11 @@ class NaturalVoice(private val listener: Listener) {
                 "Algieba",
                 "믿음직한 선배처럼 차분하고 낮게, 여유 있고 따뜻하게"
             )
+            // 0.6.1: 통화 녹음에서 복제한 성격 — 저장된 프리셋 목소리와 말투 지시문을 쓴다.
+            JarvisPersonality.CLONED -> PersonaCopyStore.activeVoiceStyle() ?: VoiceStyle(
+                "Sulafat",
+                "오래된 친구에게 말하듯 따뜻하고 다정하게, 편안한 반말 구어체로, 미소 띤 목소리로 자연스럽게"
+            )
         }
     }
 }

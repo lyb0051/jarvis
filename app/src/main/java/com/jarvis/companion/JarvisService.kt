@@ -58,7 +58,10 @@ import java.util.Locale
 enum class JarvisPersonality(val label: String, val desc: String) {
     FRIEND("다정한 친구", "따뜻하고 차분하게 공감해 주는 곁의 친구"),
     PRANK("장난꾸러기", "부산 사투리 · 상황 맞춤 유머로 같이 웃다가 진지할 땐 진지한 모드"),
-    SENIOR("든든한 선배", "말수 적고 핵심과 현실적인 다음 한 걸음을 짚어주는 모드")
+    SENIOR("든든한 선배", "말수 적고 핵심과 현실적인 다음 한 걸음을 짚어주는 모드"),
+
+    /** 0.6.1: 통화 녹음에서 복제한 성격(이름·지시문·목소리는 PersonaCopyStore가 가진다). */
+    CLONED("성격 카피", "통화 녹음에서 복제한 말투·성격·목소리")
 }
 
 /**
@@ -270,6 +273,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         super.onCreate()
         // 앱을 0.3.4로 업데이트한 직후 한 번, 예전 말투로 오간 대화를 Gemini history에서 끊는다.
         JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(this)
+        PersonaCopyStore.init(this)
         _personality.value = JarvisPrefs.getPersonality(this)
         loadPersistedMemory(this)
         LongTermMemory.init(this)
@@ -329,6 +333,14 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             0.97f,
             listOf("ko-kr-x-kod", "ko-kr-x-koc"),
             "지금부터 선배 말투로 말할게."
+        )
+        // 0.6.1: 복제 성격 — 목소리 자체는 Gemini TTS 프리셋(NaturalVoice.styleFor)이 맡고,
+        // 폰 기본 TTS로 떨어질 때만 평범한 피치·속도를 쓴다.
+        JarvisPersonality.CLONED -> PersonaTtsProfile(
+            1.0f,
+            1.0f,
+            listOf("ko-kr-x-kob", "ko-kr-x-ism", "ko-kr-x-kod"),
+            PersonaCopyStore.activeName()?.let { "지금부터 $it 성격으로 말할게." } ?: "지금부터 새 성격으로 말할게."
         )
     }
 
@@ -414,7 +426,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             // 성격마다 다른 피치·속도·보이스도 함께 맞춘다.
             val applied = applyPersonaTts(engine, _personality.value)
             lastPersonaTtsMode = _personality.value
-            appendDiary("TTS 성격 프로필: ${_personality.value.label} — $applied")
+            appendDiary("TTS 성격 프로필: ${personalityLabel(_personality.value)} — $applied")
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post { _phase.value = JarvisState.SPEAKING }
@@ -510,7 +522,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             ACTION_SET_PERSONALITY -> {
                 val name = intent.getStringExtra(EXTRA_PERSONALITY)
                 JarvisPersonality.entries.find { it.name == name }?.let { mode ->
-                    val changed = _personality.value != mode || lastPersonaTtsMode != mode
+                    val force = intent.getBooleanExtra(EXTRA_PERSONA_FORCE, false)
+                    val changed = _personality.value != mode || lastPersonaTtsMode != mode || force
                     _personality.value = mode
                     JarvisPrefs.setPersonality(this, mode)
                     prefetchFillers()
@@ -520,8 +533,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                     lastPersonaTtsMode = mode
                     if (changed) {
                         // 바뀐 게 화면에서도 보이게 일기에 남긴다(일기장 화면에 그대로 뜬다).
+                        val label = personalityLabel(mode)
                         appendDiary(
-                            "성격 변경 → ${mode.label}: 지금부터 ${mode.label} 말투로 말합니다" +
+                            "성격 변경 → $label: 지금부터 $label 말투로 말합니다" +
                                 (applied?.let { " ($it)" } ?: "")
                         )
                         // 방금 바뀐 목소리로 그대로 한 마디 읽어 준다(서비스가 켜져 있을 때만).
@@ -572,7 +586,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun startJarvis() {
         _isRunning.value = true
         _phase.value = JarvisState.WAKE_LISTENING
-        appendDiary("자비스 ON (${_personality.value.label})")
+        appendDiary("자비스 ON (${personalityLabel(_personality.value)})")
         if (lastInteractionAt <= 0L) {
             lastInteractionAt = System.currentTimeMillis()
         }
@@ -3186,7 +3200,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("자비스 듣는 중")
-            .setContentText("${_personality.value.label} · ${_phase.value.label}")
+            .setContentText("${personalityLabel(_personality.value)} · ${_phase.value.label}")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -3536,6 +3550,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SHARE_STOP = "com.jarvis.companion.action.SHARE_STOP"
         const val ACTION_SHARE_START = "com.jarvis.companion.action.SHARE_START"
         const val EXTRA_PERSONALITY = "extra_personality"
+        const val EXTRA_PERSONA_FORCE = "extra_persona_force"
+
+        /** 화면·로그에 보여 줄 성격 이름. 0.6.1: 복제 성격이면 그 이름, 아니면 내장 이름. */
+        fun personalityLabel(mode: JarvisPersonality): String =
+            if (mode == JarvisPersonality.CLONED) {
+                PersonaCopyStore.activeName() ?: mode.label
+            } else {
+                mode.label
+            }
 
         // ---------- 0.5.2 절전 대기 · 안경 마이크 · 같이 보기 ----------
         /** 듣기가 끝난 뒤 이만큼(ms) 조용하면 절전 대기로 들어간다(피크라와 같이 10초). */
@@ -3778,6 +3801,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             JarvisPersonality.FRIEND -> cfg.friendPrompt
             JarvisPersonality.PRANK -> cfg.prankPrompt
             JarvisPersonality.SENIOR -> cfg.seniorPrompt
+            // 0.6.1: 통화 녹음에서 복제한 성격 지시문(없으면 다정한 친구로 안전하게)
+            JarvisPersonality.CLONED -> PersonaCopyStore.activePrompt().ifBlank { cfg.friendPrompt }
         }
 
         fun buildSystemPrompt(
@@ -3788,13 +3813,14 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             liveShare: Boolean = false
         ): String {
             val cfg = JarvisPrefs.getRemoteConfig(context)
+            val label = personalityLabel(mode)
             LongTermMemory.init(context)
             val sections = mutableListOf(
                 cfg.commonRules.trim(),
                 personaGuide(cfg, mode).trim(),
                 """
-                [지금 성격은 '${mode.label}']
-                지난 대화에 다른 말투가 섞여 있어도 따라 하지 말고, 위 '${mode.label}' 말투와 공통 원칙으로만 말해.
+                [지금 성격은 '$label']
+                지난 대화에 다른 말투가 섞여 있어도 따라 하지 말고, 위 '$label' 말투와 공통 원칙으로만 말해.
                 """.trimIndent(),
                 """
                 [지금]
@@ -4031,6 +4057,32 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 putExtra(EXTRA_PERSONALITY, mode.name)
             }
             if (_isRunning.value) {
+                context.startService(intent)
+            }
+        }
+
+        /**
+         * 0.6.1: 통화 녹음에서 만든 복제 성격을 활성으로 올리고, 지금 성격을 '성격 카피'(CLONED)로 바꾼다.
+         * 서비스가 켜져 있으면 새 지시문·목소리를 그 자리에서 다시 맞춘다.
+         */
+        fun setClonedPersonaActive(context: Context, id: String) {
+            PersonaCopyStore.init(context)
+            PersonaCopyStore.setActive(context, id)
+            applyClonedPersona(context)
+        }
+
+        /** 활성 복제 성격이 바뀌었을 때(저장·삭제·이름 변경 포함) 서비스의 말투·목소리를 다시 맞춘다. */
+        fun applyClonedPersona(context: Context) {
+            PersonaCopyStore.init(context)
+            _personality.value = JarvisPersonality.CLONED
+            JarvisPrefs.setPersonality(context, JarvisPersonality.CLONED)
+            JarvisPrefs.markPersonalityChangedNow(context)
+            if (_isRunning.value) {
+                val intent = Intent(context, JarvisService::class.java).apply {
+                    action = ACTION_SET_PERSONALITY
+                    putExtra(EXTRA_PERSONALITY, JarvisPersonality.CLONED.name)
+                    putExtra(EXTRA_PERSONA_FORCE, true)
+                }
                 context.startService(intent)
             }
         }

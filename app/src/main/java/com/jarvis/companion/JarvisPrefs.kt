@@ -105,6 +105,17 @@ object JarvisPrefs {
             .getLong(KEY_PERSONALITY_CHANGED_AT, 0L)
 
     /**
+     * 0.6.1: 복제한 성격('성격 카피')을 새로 저장하거나 다른 복제 성격으로 바꿨을 때,
+     * 예전 성격의 말투가 Gemini history에 묻어 나오지 않도록 기준 시각을 지금으로 옮긴다.
+     */
+    fun markPersonalityChangedNow(context: Context) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_PERSONALITY_CHANGED_AT, System.currentTimeMillis())
+            .apply()
+    }
+
+    /**
      * 0.3.4부터: 내장 성격 프롬프트(특히 장난꾸러기 말투)를 크게 고쳤다.
      * 업데이트 직후 한 번만 성격 전환 시각을 지금으로 옮겨, 예전 말투로 오간 대화가
      * Gemini history에 섞여 새 말투까지 잡아먹지 않게 한다. (일기/기억 목록은 그대로 남는다.)

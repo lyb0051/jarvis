@@ -216,8 +216,18 @@ object GlassesLink {
         else -> hcWrite to hcNotify
     }
 
+    /** 안경 탐색기 화면이 같은 안경을 연결/연결 중인지. 0.6.1: 이때는 중복 connectGatt를 하지 않고 양보한다. */
+    private fun explorerBusy(): Boolean {
+        val cs = try {
+            GlassesExplorerStore.state.value.connectionState
+        } catch (_: Exception) {
+            ""
+        }
+        return cs == "CONNECTING" || cs == "CONNECTED"
+    }
+
     /** 안경 탐색기에서 연결한 기기를 기억해 둔다(자비스 절전 대기·같이 보기가 자동으로 다시 붙도록). */
-    fun noteKnownDevice(context: Context, mac: String, name: String?) {
+    fun noteKnownDevice(context: Context, mac: String, name: String?, fromExplorer: Boolean = false) {
         init(context)
         if (mac.isBlank()) return
         val cleanName = name.orEmpty().trim()
@@ -225,13 +235,35 @@ object GlassesLink {
         sp.edit().putString(KEY_MAC, mac).putString(KEY_NAME, cleanName).putBoolean(KEY_AUTO, true).apply()
         savedMac = mac
         if (cleanName.isNotBlank()) savedName = cleanName
-        log("마지막 안경 저장: ${cleanName.ifBlank { "?" }} ($mac)")
+        val yielding = fromExplorer || explorerBusy()
+        log(
+            "마지막 안경 저장: ${cleanName.ifBlank { "?" }} ($mac)" +
+                if (yielding) " (안경 탐색기 연결 중 — 자동 연결은 탐색기가 끝난 뒤에)" else ""
+        )
+        if (yielding) {
+            // 0.6.1: 안경 탐색기가 같은 안경을 붙잡고 있는 동안에는 중복 connectGatt를 날리지 않는다.
+            // 탐색기를 닫거나 연결을 끊어 DISCONNECTED가 되면 슈퍼바이저가 자연스럽게 이어받는다.
+            if (serviceActive) {
+                wantConnected = true
+                ensureSupervisor()
+            }
+            return
+        }
         if (serviceActive) {
             wantConnected = true
             retryIndex = 0
             nextRetryAt = 0L
             ensureSupervisor()
         }
+    }
+
+    /** 안경 탐색기 화면이 닫힐 때 호출 — 탐색기 GATT가 정리되면 자비스가 저장된 안경에 다시 붙게 한다. */
+    fun onExplorerClosed() {
+        if (!serviceActive) return
+        wantConnected = true
+        retryIndex = 0
+        nextRetryAt = SystemClock.elapsedRealtime() + 1_500L
+        ensureSupervisor()
     }
 
     fun onServiceStarted(context: Context) {
@@ -265,6 +297,12 @@ object GlassesLink {
         val mac = savedMac.ifBlank { deviceMac }
         if (mac.isBlank()) return false
         if (!hasBlePermissions(context) || !isBluetoothEnabled()) return false
+        if (explorerBusy()) {
+            // 안경 탐색기가 연결 중이면 지금 connectGatt를 겹쳐 보내지 않고, 탐색기가 끝난 뒤 슈퍼바이저가 잇는다.
+            wantConnected = true
+            ensureSupervisor()
+            return true
+        }
         wantConnected = true
         retryIndex = 0
         nextRetryAt = 0L
@@ -307,6 +345,11 @@ object GlassesLink {
             return
         }
         val now = SystemClock.elapsedRealtime()
+        if (explorerBusy()) {
+            // 0.6.1: 안경 탐색기가 같은 안경을 연결/연결 중이면 양보한다(같은 안경에 connectGatt가 겹쳐 영영 CONNECTING에 갇히던 문제).
+            statusText = "안경 탐색기가 연결 중 — 탐색기를 닫으면 이어서 연결해요"
+            return
+        }
         if (wantConnected && !connected && !connecting && now >= nextRetryAt) {
             if (!hasBlePermissions(ctx)) {
                 statusText = "블루투스 권한이 필요해요"
@@ -336,6 +379,7 @@ object GlassesLink {
     private fun connectInternal(mac: String) {
         val ctx = appContext ?: return
         if (connecting || connected) return
+        if (explorerBusy()) return
         connecting = true
         connectionState = "connecting"
         deviceMac = mac

@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // 서비스가 아직 안 떴어도 화면을 여는 순간 업데이트 직후 정리가 되도록 여기서도 한 번 확인한다.
         JarvisPrefs.applyPersonaPromptUpgradeIfNeeded(applicationContext)
+        PersonaCopyStore.init(applicationContext)
         JarvisService.loadPersistedMemory(applicationContext)
         LongTermMemory.init(applicationContext)
         MomentMemory.init(applicationContext)
@@ -343,11 +345,21 @@ fun SubtitlePanel(diaryList: List<DiaryEntry>) {
     }
 }
 
-/** 성격 고르기: 카드 3장. 고른 카드는 금색 테두리. */
+/** 성격 고르기: 내장 3장 + 통화 녹음에서 복제한 '성격 카피' 1장. 고른 카드는 금색 테두리. */
 @Composable
-fun PersonaSelector(selected: JarvisPersonality, refresh: Int = 0, onSelect: (JarvisPersonality) -> Unit) {
+fun PersonaSelector(
+    selected: JarvisPersonality,
+    refresh: Int = 0,
+    onOpenCopy: () -> Unit = {},
+    onSelect: (JarvisPersonality) -> Unit
+) {
+    val context = LocalContext.current
+    val activeCloned = remember(refresh) {
+        PersonaCopyStore.init(context)
+        PersonaCopyStore.active()
+    }
     HudPanel(title = "PERSONALITY") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             JarvisPersonality.entries.forEach { mode ->
                 val isOn = mode == selected
                 Column(
@@ -360,24 +372,55 @@ fun PersonaSelector(selected: JarvisPersonality, refresh: Int = 0, onSelect: (Ja
                             RoundedCornerShape(14.dp)
                         )
                         .clickable { onSelect(mode) }
-                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
                         text = mode.label,
                         color = if (isOn) Stark.Gold else Stark.Text,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         textAlign = TextAlign.Center
                     )
+                    if (mode == JarvisPersonality.CLONED) {
+                        Text(
+                            text = activeCloned?.name ?: "녹음으로 만들기",
+                            color = if (isOn) Stark.Gold else Stark.TextDim,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
-        Text(text = selected.desc, color = Stark.TextDim, fontSize = 13.sp)
+        val descText = if (selected == JarvisPersonality.CLONED && activeCloned != null) {
+            "${activeCloned.name} · ${activeCloned.summary.ifBlank { selected.desc }}"
+        } else {
+            selected.desc
+        }
+        Text(text = descText, color = Stark.TextDim, fontSize = 13.sp)
+
+        // 0.6.1 통화 녹음으로 성격 카피 만들기
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onOpenCopy,
+            modifier = Modifier.fillMaxWidth(),
+            border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+        ) {
+            Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = Stark.Arc)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("통화 녹음으로 성격 만들기", color = Stark.Arc, fontSize = 13.sp)
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            "통화 녹음에서 말투·성격·목소리를 뽑아 새 성격으로 저장해요",
+            color = Stark.TextDim,
+            fontSize = 11.sp
+        )
 
         // 0.4.7 우리 사이(친밀도)
-        val context = LocalContext.current
         val stage = remember(refresh) { Intimacy.stage(context) }
         val progress = remember(refresh) { Intimacy.progress(context) }
         Spacer(modifier = Modifier.height(14.dp))
@@ -426,6 +469,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
     var showBatteryGuide by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var personaTick by remember { mutableStateOf(0) }
     var isBatteryUnrestricted by remember {
         mutableStateOf(checkBatteryUnrestricted(context))
     }
@@ -446,6 +490,10 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             JarvisService.startService(context)
         }
     }
+
+    val personaCopyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { personaTick++ }
 
     fun toggleJarvis() {
         if (isRunning) {
@@ -507,7 +555,7 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                         letterSpacing = 4.sp
                     )
                     Text(
-                        text = "${personality.label} · ${if (isRunning) phase.label else "꺼져 있어요"}",
+                        text = "${JarvisService.personalityLabel(personality)} · ${if (isRunning) phase.label else "꺼져 있어요"}",
                         color = if (isRunning) Stark.Arc else Stark.TextDim,
                         fontSize = 13.sp
                     )
@@ -554,9 +602,24 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
 
             SubtitlePanel(diaryList)
 
-            PersonaSelector(selected = personality, refresh = diaryList.size) { mode ->
-                JarvisService.setPersonality(context, mode)
-                Toast.makeText(context, "지금부터 ${mode.label} 말투로 말할게", Toast.LENGTH_SHORT).show()
+            PersonaSelector(
+                selected = personality,
+                refresh = diaryList.size + personaTick,
+                onOpenCopy = {
+                    personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+                }
+            ) { mode ->
+                if (mode == JarvisPersonality.CLONED && PersonaCopyStore.active(context) == null) {
+                    // 아직 복제 성격이 없으면 카드를 눌렀을 때 바로 '성격 카피' 만들기 화면으로
+                    personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+                } else {
+                    JarvisService.setPersonality(context, mode)
+                    Toast.makeText(
+                        context,
+                        "지금부터 ${JarvisService.personalityLabel(mode)} 말투로 말할게",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
 
             CameraPreviewCard(lifecycleOwner = lifecycleOwner)
@@ -611,12 +674,34 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
                     },
                     onBattery = { showBatteryGuide = true },
                     onApiKey = { showKeyDialog = true },
-                    onRemote = { showRemoteDialog = true }
+                    onRemote = { showRemoteDialog = true },
+                    onOpenPersonaCopy = {
+                        personaCopyLauncher.launch(Intent(context, PersonaCopyActivity::class.java))
+                    }
                 )
             } else {
                 TextButton(onClick = { showSettings = true }) {
                     Text("설정 열기 (말 속도 · 먼저 말 걸기 · 마이크 · API 키)", color = Stark.TextDim, fontSize = 13.sp)
                 }
+            }
+
+            // 0.6.1: 홈 화면 맨 아래 단독 '진단 로그 복사' — 다른 화면에 들어가지 않고 한 번에 복사
+            Spacer(modifier = Modifier.height(24.dp))
+            OutlinedButton(
+                onClick = {
+                    Toast.makeText(context, DiagnosticsLog.copy(context), Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                border = BorderStroke(1.dp, Stark.Arc.copy(alpha = 0.5f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = Stark.Arc,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("진단 로그 복사", color = Stark.Arc)
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -932,7 +1017,8 @@ fun SettingsPanel(
     onWakeWordRequired: (Boolean) -> Unit,
     onBattery: () -> Unit,
     onApiKey: () -> Unit,
-    onRemote: () -> Unit
+    onRemote: () -> Unit,
+    onOpenPersonaCopy: () -> Unit = {}
 ) {
     val context = LocalContext.current
     HudPanel(title = "SETTINGS") {
@@ -1280,6 +1366,16 @@ fun SettingsPanel(
             ) {
                 Text("다른 앱 위에 표시 허용 (어시스턴트 바로 띄우기)")
             }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onOpenPersonaCopy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = Stark.Arc)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("통화 녹음으로 성격 카피 만들기", color = Stark.Arc)
         }
 
         Spacer(modifier = Modifier.height(10.dp))

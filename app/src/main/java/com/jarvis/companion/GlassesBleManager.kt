@@ -30,6 +30,7 @@ object GlassesBleManager {
     private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
     private const val SCAN_DURATION_MS = 10_000L
     private const val OP_TIMEOUT_MS = 5_000L
+    private const val CONNECT_TIMEOUT_MS = 12_000L
 
     private var appContext: Context? = null
     private var bleThread: HandlerThread? = null
@@ -72,6 +73,33 @@ object GlassesBleManager {
     }
 
     private val scanStopRunnable = Runnable { stopScanInternal() }
+
+    /** 0.6.1: CONNECTING에서 12초 넘게 아무 응답이 없으면 멈춘 것으로 보고 정리한다(다른 앱이 안경을 잡은 경우 등). */
+    private val connectTimeout = Runnable {
+        try {
+            if (GlassesExplorerStore.state.value.connectionState == "CONNECTING") {
+                val msg = "연결 시간 초과 — 피크라 등 다른 앱이 안경을 잡고 있는지 확인하고 다시 눌러 주세요"
+                GlassesExplorerStore.addSystem("연결 시간 초과(12초) — 연결을 정리하고 다시 시도할 수 있게 함")
+                GlassesExplorerStore.markDisconnected(msg)
+                opQueue.clear()
+                handler?.removeCallbacks(opTimeout)
+                currentOp = null
+                currentWriteLogId = null
+                val g = gatt
+                gatt = null
+                everConnectedForCurrent = false
+                try {
+                    g?.disconnect()
+                } catch (_: Exception) {
+                }
+                try {
+                    g?.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     fun init(context: Context) {
         if (appContext == null) {
@@ -263,6 +291,7 @@ object GlassesBleManager {
         val ctx = appContext ?: return
         opQueue.clear()
         handler?.removeCallbacks(opTimeout)
+        handler?.removeCallbacks(connectTimeout)
         currentOp = null
         currentWriteLogId = null
         everConnectedForCurrent = false
@@ -278,6 +307,8 @@ object GlassesBleManager {
             gatt = device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
                 GlassesExplorerStore.setConnectionState("DISCONNECTED", "연결 시작 실패")
+            } else {
+                handler?.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
             }
         } catch (e: SecurityException) {
             GlassesExplorerStore.setConnectionState("DISCONNECTED", "블루투스 권한이 필요해요")
@@ -292,6 +323,7 @@ object GlassesBleManager {
             val h = ensureHandler()
             h.post {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    handler?.removeCallbacks(connectTimeout)
                     gatt = g
                     if (gatt != null) {
                         val dev = currentDevice ?: g.device
@@ -323,8 +355,9 @@ object GlassesBleManager {
                             )
                             GlassesExplorerStore.startSession(info)
                             // 0.5.2: 안경 탐색기에서 연결한 안경을 기억해 자비스 절전 대기·'같이 보자'가 자동으로 다시 붙게 한다.
+                            // 0.6.1: 탐색기가 연결 중일 때는 GlassesLink가 중복 connectGatt를 날리지 않도록 fromExplorer=true로 알린다.
                             try {
-                                appContext?.let { GlassesLink.noteKnownDevice(it, info.mac, info.name) }
+                                appContext?.let { GlassesLink.noteKnownDevice(it, info.mac, info.name, fromExplorer = true) }
                             } catch (_: Exception) {
                             }
                             GlassesExplorerStore.setConnectionState("CONNECTED", "연결됨 · 서비스 찾는 중…")
@@ -335,6 +368,7 @@ object GlassesBleManager {
                         }
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    handler?.removeCallbacks(connectTimeout)
                     val ctx = appContext
                     if (everConnectedForCurrent) {
                         GlassesExplorerStore.addSystem("연결 해제 (status=$status)")
@@ -714,6 +748,7 @@ object GlassesBleManager {
         val h = ensureHandler()
         h.post {
             stopScanInternal()
+            handler?.removeCallbacks(connectTimeout)
             val g = gatt
             if (g == null) {
                 GlassesExplorerStore.markDisconnected("연결 해제됨")

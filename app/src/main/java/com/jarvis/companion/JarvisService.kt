@@ -1335,6 +1335,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             geminiReconnectCount = reconnectCount
             resetGeminiInterimWake()
             _geminiLiveStatus.value = "연결됨" + (if (resumed) " (세션 재개)" else "") + " · 재연결 ${reconnectCount}회"
+            if (sttDegraded) {
+                sttDegraded = false
+                appendDiary("[받아쓰기] 정상 복귀 — Gemini Transcribe Live 1 연결됨 (재연결 ${reconnectCount}회)")
+            }
         }
 
         override fun onGoAway(timeLeft: String?) {
@@ -1353,16 +1357,23 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         override fun onFailure(reason: String, retryInMs: Long?, reconnectCount: Int) {
             geminiReady = false
             geminiReconnectCount = reconnectCount
-            val safe = GeminiLiveSttClient.maskKey(reason).take(100)
+            val safe = GeminiLiveSttClient.maskKey(reason).take(140)
             _geminiLiveStatus.value = "연결 오류: $safe (#$reconnectCount/${GeminiLiveSttClient.MAX_CONSECUTIVE_FAILURES}" +
                 (if (retryInMs != null) ", ${retryInMs / 1000}초 뒤 재시도" else "") + ")"
+            logSttFailure(
+                "연결 실패 #$reconnectCount — $safe" +
+                    (if (retryInMs != null) " · ${retryInMs / 1000}초 뒤 재시도" else "")
+            )
         }
 
         override fun onGivingUp(reason: String, reconnectCount: Int) {
-            val safe = GeminiLiveSttClient.maskKey(reason).take(100)
+            val safe = GeminiLiveSttClient.maskKey(reason).take(140)
             geminiFallbackReason = safe
             geminiFallbackUntil = System.currentTimeMillis() + GEMINI_FALLBACK_RETRY_MS
-            appendDiary("Gemini Live 연결 실패 — 오프라인 Vosk로 전환 (60초 뒤 다시 시도)")
+            logSttFailure(
+                "Gemini Live 연결 실패 — 오프라인 Vosk로 전환 (${GEMINI_FALLBACK_RETRY_MS / 1000}초 뒤 다시 시도) · $safe",
+                immediate = true
+            )
             _geminiLiveStatus.value = "오프라인 폴백 (연결 실패: $safe)"
             // 캐처 루프를 내리고 300ms 뒤 라우터로 다시 듣는다(지금은 Vosk 폴백).
             stopWakeWordService()
@@ -1376,8 +1387,33 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         }
 
         override fun onNote(note: String) {
-            _geminiLiveStatus.value = GeminiLiveSttClient.maskKey(note).take(120)
+            val safe = GeminiLiveSttClient.maskKey(note).take(120)
+            _geminiLiveStatus.value = safe
+            if (safe.contains("실패") || safe.contains("오류")) {
+                logSttFailure("참고 — $safe")
+            }
         }
+    }
+
+    // ---- 0.6.2: 받아쓰기(Gemini Transcribe Live 1) 실패·한도 로그 — 진단 로그 복사에 포함된다 ----
+    private var sttDegraded = false
+    private var lastSttFailLogAt = 0L
+    private var lastSttFailLogReason = ""
+    private var sttFailLogSuppressed = 0
+
+    /** 실패 사유(HTTP 코드·429·서버 오류 코드·사유)를 "[받아쓰기]"로 시스템 기록에 남긴다(같은 사유 20초에 1줄). */
+    private fun logSttFailure(message: String, immediate: Boolean = false) {
+        sttDegraded = true
+        val now = System.currentTimeMillis()
+        if (!immediate && lastSttFailLogReason == message && now - lastSttFailLogAt < 20_000L) {
+            sttFailLogSuppressed++
+            return
+        }
+        val extra = if (sttFailLogSuppressed > 0) " · 그동안 ${sttFailLogSuppressed}회 더 실패" else ""
+        sttFailLogSuppressed = 0
+        lastSttFailLogAt = now
+        lastSttFailLogReason = message
+        appendDiary("[받아쓰기] 실패: $message$extra")
     }
 
     /** 60초 뒤 Gemini Live를 다시 시도한다(그동안은 오프라인 Vosk로 듣는다). */

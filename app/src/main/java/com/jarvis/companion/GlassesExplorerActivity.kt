@@ -65,7 +65,13 @@ class GlassesExplorerActivity : ComponentActivity() {
     override fun onDestroy() {
         GlassesBleManager.disconnect()
         GlassesWifiProbe.disconnect(applicationContext, silent = true)
+        // 0.6.4: 탐색기 연결 상태를 바로 내려 GlassesLink가 새 연결을 맺을 수 있게 한다(콜백이 늦게 오거나 안 오는 경우 대비).
+        try {
+            GlassesExplorerStore.markDisconnected("탐색기 닫힘")
+        } catch (_: Exception) {
+        }
         // 0.6.1: 탐색기 화면이 닫히면 자비스가 저장된 안경 연결을 이어받는다(탐색기 연결 중 양보했던 것).
+        // 0.6.4: GlassesLink가 남아 있던 GATT를 내리고 새 GATT 연결을 맺는다(인계 버그 수정).
         try {
             GlassesLink.onExplorerClosed()
         } catch (_: Exception) {

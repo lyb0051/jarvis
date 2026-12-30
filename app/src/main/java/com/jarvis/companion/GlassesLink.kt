@@ -48,10 +48,15 @@ object GlassesLink {
     private const val OP_TIMEOUT_MS = 4_000L
     private const val CONNECT_TIMEOUT_MS = 12_000L
     private const val HEARTBEAT_INTERVAL_MS = 25_000L
+    /** 0.6.4: 라이브(같이 보기) 중 0x45 [04 01] 하트비트 간격 — heycyan-ref LivePreviewManager 와 같다. */
+    private const val LIVE_HEARTBEAT_INTERVAL_MS = 5_000L
     private val RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
 
-    /** HeyCyan 하트비트(0x45) 프레임. */
+    /** HeyCyan 대기 하트비트(0x45) 프레임(빈 페이로드). */
     private val FRAME_HEARTBEAT = byteArrayOf(0xBC.toByte(), 0x45, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())
+
+    /** 0.6.4: 라이브 하트비트 페이로드 [04 01] — Wi-Fi/라이브 모드(4) 유지용. */
+    private val HEARTBEAT_PAYLOAD_LIVE = byteArrayOf(0x04, 0x01)
 
     // ---- 상태(어느 스레드에서 읽어도 되게 @Volatile) ----
     /** "disconnected" / "connecting" / "connected" */
@@ -85,6 +90,24 @@ object GlassesLink {
         private set
     @Volatile var lastWifiErrorAt: Long = 0L
         private set
+
+    /** 0.6.4: 마지막 0x41 dataType 1(모드) 응답 — mode(workType)와 status(errorCode). 0x01 = 수락. */
+    @Volatile var lastControlMode: Int = -1
+        private set
+    @Volatile var lastControlStatus: Int = -1
+        private set
+    @Volatile var lastControlReplyAt: Long = 0L
+        private set
+
+    /** 0.6.4: 라이브(같이 보기) 중 5초마다 0x45 [04 01] 하트비트를 보낼지. */
+    @Volatile private var liveHeartbeatActive: Boolean = false
+    private var nextLiveHeartbeatAt: Long = 0L
+    private var liveHeartbeatCount: Int = 0
+    /** 0x73 0x0B(Wi-Fi 칩 온도, 3초마다) 원문 로그 제한 시각. */
+    private var lastTempLogAt: Long = 0L
+
+    private fun stamp(): String =
+        java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.KOREA).format(java.util.Date())
 
     @Volatile var lastNotifyAt: Long = 0L
         private set
@@ -141,7 +164,7 @@ object GlassesLink {
         private set
 
     private sealed class Op {
-        data class Write(val charUuid: String, val bytes: ByteArray) : Op()
+        data class Write(val charUuid: String, val bytes: ByteArray, val label: String = "") : Op()
         data class Subscribe(val charUuid: String, val indicate: Boolean) : Op()
     }
 
@@ -149,7 +172,11 @@ object GlassesLink {
     private var opInFlight: Op? = null
 
     private val opTimeoutRunnable = Runnable {
-        if (opInFlight != null) {
+        val op = opInFlight
+        if (op != null) {
+            if (op is Op.Write) {
+                append("[안경] GATT 쓰기 응답 시간 초과(${OP_TIMEOUT_MS / 1000}초): ${op.label.ifBlank { GlassesProtocols.toHex(op.bytes).take(40) }}")
+            }
             opInFlight = null
             startNextOp()
         }
@@ -244,10 +271,15 @@ object GlassesLink {
         )
         if (yielding) {
             // 0.6.1: 안경 탐색기가 같은 안경을 붙잡고 있는 동안에는 중복 connectGatt를 날리지 않는다.
-            // 탐색기를 닫거나 연결을 끊어 DISCONNECTED가 되면 슈퍼바이저가 자연스럽게 이어받는다.
+            // 0.6.4: 탐색기가 같은 안경의 BLE 연결을 가져가는 동안 GlassesLink의 GATT 클라이언트는 내려 둔다.
+            //   (0.6.3 실기 19:15:21: 탐색기 연결이 끊긴 뒤에도 GlassesLink만 '연결됨'으로 남아
+            //    0x41 명령이 전송은 되는데 응답이 한 줄도 오지 않았다 — 두 GATT 클라이언트 충돌로 본다.)
+            //   탐색기가 끝나면 onExplorerClosed()가 새 GATT 연결을 맺는다.
             if (serviceActive) {
                 wantConnected = true
                 ensureSupervisor()
+                bleHandler?.post { disconnectInternal("다시 연결 중…") }
+                log("안경 탐색기에 BLE 연결을 넘김 — 탐색기가 끝나면 새로 연결")
             }
             return
         }
@@ -259,13 +291,20 @@ object GlassesLink {
         }
     }
 
-    /** 안경 탐색기 화면이 닫힐 때 호출 — 탐색기 GATT가 정리되면 자비스가 저장된 안경에 다시 붙게 한다. */
+    /** 안경 탐색기 화면이 닫힐 때 호출 — 탐색기 GATT를 재사용하지 않고 자비스가 저장된 안경에 새로 붙는다. */
     fun onExplorerClosed() {
         if (!serviceActive) return
         wantConnected = true
         retryIndex = 0
         nextRetryAt = SystemClock.elapsedRealtime() + 1_500L
+        // 0.6.4: 남아 있던 GlassesLink GATT가 있으면 내리고(상태만 '연결됨'으로 남는 것 방지) 잠시 뒤 새 GATT 연결을 맺는다.
+        bleHandler?.post {
+            if (connected || connecting || gatt != null) {
+                disconnectInternal("다시 연결 중…")
+            }
+        }
         ensureSupervisor()
+        log("안경 탐색기 종료 — 저장된 안경에 BLE 연결을 새로 맺습니다 (${savedName.ifBlank { savedMac }})")
     }
 
     fun onServiceStarted(context: Context) {
@@ -364,10 +403,39 @@ object GlassesLink {
                 if (mac.isNotBlank()) bleHandler?.post { connectInternal(mac) }
             }
         }
-        if (connected && subscribed && family == FAMILY_HEYCYAN && now >= nextHeartbeatAt) {
-            nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
-            val w = hcWrite ?: return
-            enqueueOp(Op.Write(w, FRAME_HEARTBEAT))
+        if (connected && subscribed && family == FAMILY_HEYCYAN) {
+            if (liveHeartbeatActive) {
+                // 0.6.4: 라이브 중 5초마다 0x45 [04 01]. (0.6.3 까지는 빈 0x45 를 25초마다 보냈다.)
+                if (now >= nextLiveHeartbeatAt) {
+                    nextLiveHeartbeatAt = now + LIVE_HEARTBEAT_INTERVAL_MS
+                    val w = hcWrite ?: return
+                    val frame = GlassesProtocols.heycyanFrame(0x45, HEARTBEAT_PAYLOAD_LIVE)
+                    liveHeartbeatCount++
+                    recordTx("라이브 하트비트(0x45 04 01)", frame)
+                    if (liveHeartbeatCount == 1 || liveHeartbeatCount % 6 == 1) {
+                        append("[안경] TX 0x45 라이브 하트비트 #$liveHeartbeatCount @${stamp()} · ${GlassesProtocols.toHex(frame)}")
+                    }
+                    enqueueOp(Op.Write(w, frame, "하트비트 0x45 04 01 #$liveHeartbeatCount"))
+                }
+            } else if (now >= nextHeartbeatAt) {
+                nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
+                val w = hcWrite ?: return
+                enqueueOp(Op.Write(w, FRAME_HEARTBEAT, "하트비트 0x45(대기)"))
+            }
+        }
+    }
+
+    /** 0.6.4: 라이브(같이 보기) 동안 5초마다 0x45 [04 01] 하트비트를 보낸다. */
+    fun setLiveHeartbeat(active: Boolean) {
+        if (liveHeartbeatActive == active) return
+        liveHeartbeatActive = active
+        if (active) {
+            liveHeartbeatCount = 0
+            nextLiveHeartbeatAt = SystemClock.elapsedRealtime() + LIVE_HEARTBEAT_INTERVAL_MS
+            log("라이브 하트비트 0x45 [04 01] 시작 — 5초마다 전송")
+        } else {
+            nextLiveHeartbeatAt = 0L
+            log("라이브 하트비트 0x45 [04 01] 정지 — ${liveHeartbeatCount}회 전송")
         }
     }
 
@@ -563,6 +631,9 @@ object GlassesLink {
             bleHandler?.post {
                 val op = opInFlight
                 if (op is Op.Write && op.charUuid.equals(characteristic.uuid.toString(), true)) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        append("[안경] GATT 쓰기 실패(status=$status): ${op.label.ifBlank { GlassesProtocols.toHex(op.bytes).take(40) }}")
+                    }
                     completeOp()
                 }
             }
@@ -622,6 +693,8 @@ object GlassesLink {
                 }
             }
             0x41 -> {
+                // 0.6.4: 0x41 수신 원문을 hex로 그대로 남긴다(다음 원인을 로그로 잡기 위해).
+                append("[안경] 수신 0x41 @${stamp()} hex=${hex.take(300)}")
                 if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x02) {
                     val dataType = payload[1].toInt() and 0xFF
                     when (dataType) {
@@ -629,9 +702,19 @@ object GlassesLink {
                             if (payload.size >= 4) {
                                 val mode = payload[2].toInt() and 0xFF
                                 val st = payload[3].toInt() and 0xFF
+                                lastControlMode = mode
+                                lastControlStatus = st
+                                lastControlReplyAt = System.currentTimeMillis()
+                                // heycyan-ref: 02 01 <workType> <errorCode> … — errorCode 1(0x01) = 수락.
+                                val stText = when (st) {
+                                    0x01 -> "수락"
+                                    0x00 -> "거부(작업 중)"
+                                    0xFF -> "거절/무응답"
+                                    else -> "기타"
+                                }
                                 // 0x04(전송 모드) · 0x14(라이브) 응답에 SSID/비번이 길이 앞에 붙어 오는 형식
+                                //  (W630 실기 0x04: BC 41 22 00 C1 8C | 02 01 04 01 11 00 09 00 <SSID 17바이트> <비번 9바이트>)
                                 //  02 01 <mode> <status> <ssidLen LE16> <passLen LE16> <ssid> <pass>
-                                // (0.6.3: 핫스폿 라이브 0x41 02 01 14 02 응답 = 02 01 14 ... 같은 형식 — heycyan-ref 확인)
                                 var parsedHotspot = false
                                 if ((mode == 0x04 || mode == 0x14) && payload.size >= 8) {
                                     val ssidLen = (payload[4].toInt() and 0xFF) or ((payload[5].toInt() and 0xFF) shl 8)
@@ -646,12 +729,12 @@ object GlassesLink {
                                             wifiPass = pass
                                             lastWifiSsidAt = System.currentTimeMillis()
                                             parsedHotspot = true
-                                            append("[안경] Wi-Fi 정보(HeyCyan mode=0x${"%02X".format(mode)}): SSID=$wifiSsid · 비번 ${if (wifiPass.isBlank()) "없음" else "받음"}")
+                                            append("[안경] Wi-Fi 정보(HeyCyan mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}($stText)): SSID=$wifiSsid · 비번 ${if (wifiPass.isBlank()) "없음" else "받음"}")
                                         }
                                     }
                                 }
                                 if (!parsedHotspot) {
-                                    append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}")
+                                    append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}($stText)")
                                 }
                             }
                         }
@@ -670,15 +753,30 @@ object GlassesLink {
                 }
             }
             0x42 -> { /* 배터리 응답 — 지금은 사용 안 함 */ }
+            0x45 -> {
+                // 0.6.4: 하트비트 응답 원문
+                append("[안경] 수신 0x45 @${stamp()} hex=${hex.take(120)}")
+            }
             0x73 -> {
-                if (payload.size >= 5 && (payload[0].toInt() and 0xFF) == 0x08) {
+                val type = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else -1
+                val notifyNow = System.currentTimeMillis()
+                if (type == 0x0B) {
+                    // 0x0B = Wi-Fi 칩 온도(3초마다). 그대로 다 찍으면 150줄 기록을 덮으므로 10초에 한 번만 원문을 남긴다.
+                    if (notifyNow - lastTempLogAt >= 10_000L) {
+                        lastTempLogAt = notifyNow
+                        append("[안경] 수신 0x73 0x0B(온도) @${stamp()} hex=${hex.take(120)}")
+                    }
+                } else {
+                    append("[안경] 수신 0x73${if (type >= 0) " 0x" + "%02X".format(type) else ""} @${stamp()} hex=${hex.take(140)}")
+                }
+                if (payload.size >= 5 && type == 0x08) {
                     val ip = (1..4).joinToString(".") { (payload[it].toInt() and 0xFF).toString() }
                     if (ip != "0.0.0.0") {
                         wifiIp = ip
                         lastWifiIpAt = System.currentTimeMillis()
                         append("[안경] Wi-Fi IP 알림(0x73 08): $ip")
                     }
-                } else if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x09) {
+                } else if (payload.size >= 2 && type == 0x09) {
                     lastWifiErrorCode = payload[1].toInt() and 0xFF
                     lastWifiErrorAt = System.currentTimeMillis()
                     append("[안경] P2P/Wi-Fi 오류 알림(0x73 09): ${lastWifiErrorCode}")
@@ -744,7 +842,12 @@ object GlassesLink {
             is Op.Write -> writeCompat(g, op.charUuid, op.bytes)
             is Op.Subscribe -> subscribeCompat(g, op.charUuid, op.indicate)
         }
-        if (!ok) completeOp()
+        if (!ok) {
+            if (op is Op.Write) {
+                append("[안경] GATT 쓰기 시작 실패(writeCharacteristic=false): ${op.label.ifBlank { GlassesProtocols.toHex(op.bytes).take(40) }}")
+            }
+            completeOp()
+        }
     }
 
     private fun completeOp() {
@@ -793,7 +896,7 @@ object GlassesLink {
      * HeyCyan 0x41(glassesControl) 프레임을 보낸다. payload 예: 02 01 14 01 (라이브 시작), 02 01 07 (마이크 스트림 시작).
      * [videoCommand]=true 는 영상 연결 자체가 보내는 명령(라이브 시작·정지·P2P 재설정·IP 폴).
      */
-    fun sendHeyCyanControl(payload: ByteArray, label: String, videoCommand: Boolean = false): Boolean {
+    fun sendHeyCyanControl(payload: ByteArray, label: String, videoCommand: Boolean = false, logTx: Boolean = true): Boolean {
         val w = hcWrite
         if (!isConnected() || w == null) {
             append("[안경] $label 전송 실패 — 안경 연결 없음")
@@ -809,7 +912,10 @@ object GlassesLink {
         }
         val frame = GlassesProtocols.heycyanFrame(0x41, payload)
         recordTx(label, frame)
-        enqueueOp(Op.Write(w, frame))
+        if (logTx) {
+            append("[안경] TX 0x41 [${GlassesProtocols.toHex(payload)}] ($label) @${stamp()}")
+        }
+        enqueueOp(Op.Write(w, frame, "0x41 $label"))
         return true
     }
 
@@ -822,7 +928,7 @@ object GlassesLink {
         }
         val frame = GlassesProtocols.eyevueFrame(cmd, payload)
         recordTx(label, frame)
-        enqueueOp(Op.Write(w, frame))
+        enqueueOp(Op.Write(w, frame, "EyeVue 0x${"%02X".format(cmd)} $label"))
         return true
     }
 

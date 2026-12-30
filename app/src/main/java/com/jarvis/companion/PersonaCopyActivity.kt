@@ -580,7 +580,7 @@ private fun PersonaCopyScreen(onClose: () -> Unit) {
                             .height(230.dp)
                     )
                     Spacer(Modifier.height(10.dp))
-                    Text("목소리 (Gemini TTS 프리셋)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("목소리 (참고용 · 실제 재생 목소리는 설정 > 목소리에서 고른 엣지 목소리)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     Spacer(Modifier.height(4.dp))
                     Row(
                         modifier = Modifier
@@ -819,18 +819,24 @@ private class ClipPlayer(private val context: Context, private val onState: (Str
     fun release() = stop()
 }
 
-/** Gemini TTS로 짧은 미리 듣기 문장을 한 번 합성한다(24kHz 모노 16bit PCM). */
+/**
+ * 0.6.3: 미리 듣기도 엣지 무료 목소리로 합성한다(24kHz 모노 16bit PCM).
+ * 목소리는 성격과 별개로 설정에서 고른 엣지 목소리를 쓴다.
+ */
 private suspend fun synthVoiceSample(context: Context, voice: String, style: String): ByteArray? =
     withContext(Dispatchers.IO) {
-        val apiKey = JarvisPrefs.getApiKey(context)
-        if (apiKey.isBlank()) return@withContext null
         val nv = NaturalVoice(object : NaturalVoice.Listener {
             override fun onStart(utteranceId: String) {}
             override fun onDone(utteranceId: String) {}
             override fun onFailed(utteranceId: String, text: String) {}
         })
         try {
-            nv.synthesizeNow(apiKey, "안녕, 나야. 오늘 하루는 어땠어?", NaturalVoice.VoiceStyle(voice, style))
+            val edgeVoice = JarvisPrefs.getEdgeVoice(context).id
+            nv.synthesizeNow(
+                JarvisPrefs.getApiKey(context),
+                "안녕, 나야. 오늘 하루는 어땠어?",
+                NaturalVoice.VoiceStyle(voice, style, edgeVoice = edgeVoice, rate = "+5%", pitch = "+0Hz")
+            )
         } catch (_: Exception) {
             null
         } finally {

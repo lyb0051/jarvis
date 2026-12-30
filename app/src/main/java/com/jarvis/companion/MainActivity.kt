@@ -1405,8 +1405,8 @@ fun SettingsPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("자연스러운 목소리 (Gemini)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                SettingHint("사람 같은 AI 목소리로 말해요. 성격마다 목소리도 달라요. 끄면 폰 기본 목소리. 안 되면 자동으로 기본 목소리로 바뀌어요")
+                Text("자연스러운 목소리 (엣지 무료)", color = Stark.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                SettingHint("사람 같은 AI 목소리로 말해요. 인터넷으로 엣지(Edge) 무료 목소리를 받아 재생해요 — 한도·API 키 없이 써요. 끄면 폰 기본 목소리")
             }
             Switch(
                 checked = naturalVoice,
@@ -1416,6 +1416,26 @@ fun SettingsPanel(
                 }
             )
         }
+
+        // 0.6.3: 목소리 선택 — 성격(3종·성격 카피)과 완전히 별개. 성격을 바꿔도 여기서 고른 목소리는 그대로다.
+        SettingTitle("목소리")
+        var edgeVoice by remember { mutableStateOf(JarvisPrefs.getEdgeVoice(context)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            EdgeVoice.entries.forEach { v ->
+                FilterChip(
+                    selected = edgeVoice == v,
+                    onClick = {
+                        edgeVoice = v
+                        JarvisPrefs.setEdgeVoice(context, v)
+                    },
+                    label = { Text(v.label, fontSize = 12.sp) }
+                )
+            }
+        }
+        SettingHint(
+            "${edgeVoice.desc} · 성격을 바꿔도 이 목소리는 바뀌지 않아요" +
+                if (edgeVoice == EdgeVoice.HYUNSU) " · Hyunsu는 서버 상태에 따라 가끔 연결이 끊겨 그 문장을 건너뛸 수 있어요" else ""
+        )
 
         SettingTitle("음성 인식 엔진")
         var sttEngine by remember { mutableStateOf(JarvisPrefs.getSttEngine(context)) }

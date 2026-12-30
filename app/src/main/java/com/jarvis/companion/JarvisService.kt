@@ -1017,8 +1017,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private var glassesMicStartLastAt = 0L
 
+    private val glassesMicDeferredRunnable = Runnable { maybeRequestGlassesMicStart() }
+
     private fun maybeRequestGlassesMicStart() {
         if (!GlassesLink.isConnected()) return
+        // 0.6.3: '같이 보자' 영상 연결(피어 검색·P2P 재설정·핫스폿 시도) 중에는 안경 마이크 명령(0x41 02 01 07)을 보류한다.
+        // 0.6.2 실기에서 영상 피어 검색 도중 이 명령이 끼어들어 안경이 영상 모드에서 빠지는 문제가 있었다.
+        if (GlassesLivePreview.isConnecting()) {
+            mainHandler.removeCallbacks(glassesMicDeferredRunnable)
+            mainHandler.postDelayed(glassesMicDeferredRunnable, 1_500L)
+            return
+        }
         val now = System.currentTimeMillis()
         if (now - glassesMicStartLastAt < GLASSES_MIC_START_MIN_GAP_MS) return
         val fam = GlassesLink.family
@@ -2197,7 +2206,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                 naturalVoice().speak(
                     JarvisPrefs.getApiKey(this),
                     text,
-                    NaturalVoice.styleFor(mode),
+                    naturalStyle(mode),
                     id,
                     true,
                     onPcm = { bytes -> FillerVoices.save(this, mode, text, bytes) },
@@ -2578,9 +2587,23 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * 지금 자연 음성(Gemini TTS)으로 말할지. 설정이 켜져 있고 키가 있으면 항상 자연 음성이다
      * (0.6.2: 한도에 걸렸다고 폰 기본 목소리로 바꾸지 않는다 — 그 문장을 건너뛰고 다음 말에서 다시 시도).
      */
-    private fun useNaturalVoice(): Boolean =
-        JarvisPrefs.isNaturalVoice(this) &&
-            JarvisPrefs.getApiKey(this).isNotBlank()
+    private fun useNaturalVoice(): Boolean {
+        if (!JarvisPrefs.isNaturalVoice(this)) return false
+        // 0.6.3: 엣지 무료 목소리는 API 키 없이 돈다. 키가 필요한 엔진일 때만 키를 본다.
+        val e = naturalVoice().engine
+        return !e.needsApiKey || JarvisPrefs.getApiKey(this).isNotBlank()
+    }
+
+    /**
+     * 0.6.3: 자연 목소리 스타일. 설정에서 고른 엣지 목소리(SunHi/InJoon/Hyunsu)는 성격과 무관하게 고정이고,
+     * 성격은 말투·프롬프트로만 쓰인다. 말 속도 설정만 엣지 rate(%)로 옮긴다.
+     */
+    private fun naturalStyle(mode: JarvisPersonality, tone: String? = null): NaturalVoice.VoiceStyle {
+        val base = NaturalVoice.styleFor(mode, tone)
+        val pct = (Math.round((JarvisPrefs.getSpeechSpeed(this).rate - 1f) * 100f / 5f) * 5).coerceIn(-20, 45)
+        val rate = (if (pct >= 0) "+" else "") + "$pct%"
+        return base.copy(edgeVoice = JarvisPrefs.getEdgeVoice(this).id, rate = rate, pitch = "+0Hz")
+    }
 
     /** 어떤 목소리로든 말할 수 있는지. */
     private fun canSpeak(): Boolean = useNaturalVoice() || (ttsReady && tts != null)
@@ -2592,7 +2615,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             naturalVoice().speak(
                 JarvisPrefs.getApiKey(this),
                 text,
-                NaturalVoice.styleFor(_personality.value, currentReplyTone),
+                naturalStyle(_personality.value, currentReplyTone),
                 utteranceId,
                 flush
             )

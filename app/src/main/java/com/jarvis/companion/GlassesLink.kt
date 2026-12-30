@@ -74,6 +74,8 @@ object GlassesLink {
     @Volatile var wifiIp: String = ""
         private set
     @Volatile var lastWifiIpAt: Long = 0L
+    /** 0x41 응답에 SSID/비번이 실려 온 시각(핫스폿 라이브 등). */
+    @Volatile var lastWifiSsidAt: Long = 0L
         private set
     @Volatile var wifiSsid: String = ""
         private set
@@ -627,17 +629,28 @@ object GlassesLink {
                             if (payload.size >= 4) {
                                 val mode = payload[2].toInt() and 0xFF
                                 val st = payload[3].toInt() and 0xFF
-                                if (mode == 0x04 && st == 0x01 && payload.size >= 8) {
+                                // 0x04(전송 모드) · 0x14(라이브) 응답에 SSID/비번이 길이 앞에 붙어 오는 형식
+                                //  02 01 <mode> <status> <ssidLen LE16> <passLen LE16> <ssid> <pass>
+                                // (0.6.3: 핫스폿 라이브 0x41 02 01 14 02 응답 = 02 01 14 ... 같은 형식 — heycyan-ref 확인)
+                                var parsedHotspot = false
+                                if ((mode == 0x04 || mode == 0x14) && payload.size >= 8) {
                                     val ssidLen = (payload[4].toInt() and 0xFF) or ((payload[5].toInt() and 0xFF) shl 8)
                                     val passLen = (payload[6].toInt() and 0xFF) or ((payload[7].toInt() and 0xFF) shl 8)
                                     val ssidStart = 8
                                     val passStart = ssidStart + ssidLen
                                     if (ssidLen in 1..64 && passLen in 0..64 && payload.size >= passStart + passLen) {
-                                        wifiSsid = String(payload, ssidStart, ssidLen, Charsets.UTF_8)
-                                        wifiPass = String(payload, passStart, passLen, Charsets.UTF_8)
-                                        append("[안경] Wi-Fi 정보(HeyCyan): SSID=$wifiSsid")
+                                        val ssid = String(payload, ssidStart, ssidLen, Charsets.UTF_8).trimEnd('\u0000')
+                                        val pass = String(payload, passStart, passLen, Charsets.UTF_8).trimEnd('\u0000')
+                                        if (ssid.isNotBlank()) {
+                                            wifiSsid = ssid
+                                            wifiPass = pass
+                                            lastWifiSsidAt = System.currentTimeMillis()
+                                            parsedHotspot = true
+                                            append("[안경] Wi-Fi 정보(HeyCyan mode=0x${"%02X".format(mode)}): SSID=$wifiSsid · 비번 ${if (wifiPass.isBlank()) "없음" else "받음"}")
+                                        }
                                     }
-                                } else {
+                                }
+                                if (!parsedHotspot) {
                                     append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}")
                                 }
                             }
@@ -772,12 +785,27 @@ object GlassesLink {
 
     // ---- 명령 보내기 ----
 
-    /** HeyCyan 0x41(glassesControl) 프레임을 보낸다. payload 예: 02 01 14 01 (라이브 시작), 02 01 07 (마이크 스트림 시작). */
-    fun sendHeyCyanControl(payload: ByteArray, label: String): Boolean {
+    /** 0.6.3: 영상 연결(피어 검색·P2P 재설정·핫스폿 시도) 중에는 다른 BLE 명령(안경 마이크 등)이 끼어들지 않게 막는 잠금. */
+    @Volatile
+    var videoBleHold: Boolean = false
+
+    /**
+     * HeyCyan 0x41(glassesControl) 프레임을 보낸다. payload 예: 02 01 14 01 (라이브 시작), 02 01 07 (마이크 스트림 시작).
+     * [videoCommand]=true 는 영상 연결 자체가 보내는 명령(라이브 시작·정지·P2P 재설정·IP 폴).
+     */
+    fun sendHeyCyanControl(payload: ByteArray, label: String, videoCommand: Boolean = false): Boolean {
         val w = hcWrite
         if (!isConnected() || w == null) {
             append("[안경] $label 전송 실패 — 안경 연결 없음")
             return false
+        }
+        if (videoBleHold && !videoCommand) {
+            // 0.6.2 실기: 영상 피어 검색 도중 안경 마이크 0x41 02 01 07 이 끼어들었다. 영상 연결이 끝날 때까지 보류.
+            val isMicStop = payload.size >= 3 && payload[2].toInt() == 0x0B
+            if (!isMicStop) {
+                append("[안경] $label 보류 — 영상 연결 중 BLE 명령 충돌 방지")
+                return false
+            }
         }
         val frame = GlassesProtocols.heycyanFrame(0x41, payload)
         recordTx(label, frame)
@@ -810,6 +838,7 @@ object GlassesLink {
         wifiSsid = ""
         wifiPass = ""
         lastWifiIpAt = 0L
+        lastWifiSsidAt = 0L
         lastWifiErrorCode = -1
     }
 

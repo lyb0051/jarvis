@@ -41,8 +41,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *  · 실패 원인(HTTP 코드·429·타임아웃/네트워크·파싱 실패·어느 변형이 실패했는지)을
  *    시스템 기록에 "[자연 목소리] ..."로 남긴다(진단 로그 복사에 포함).
  *
- * 0.6.2 구조: 실제 합성은 [NaturalTtsEngine] 경계 뒤에 있다(지금은 [GeminiTtsEngine] 하나).
- * 다른 무료 자연 목소리 엔진(일레븐랩스·타입캐스트 등)은 결정이 나면 이 인터페이스만 구현해 바꿔 끼운다.
+ * 0.6.3 — Gemini TTS 호출 경로 제거(한도가 너무 작아 영빈님이 뺐다). 기본이자 유일한 엔진은
+ * 무료 엣지(Edge) 목소리 [EdgeTtsEngine] 다(한도·API 키 없음). 합성은 [NaturalTtsEngine] 경계 뒤에 있다.
+ * 실패 시 1~2회 재시도 후 그 문장(답)을 건너뛰고 폰 기본 목소리로는 절대 넘어가지 않는다.
  */
 class NaturalVoice(private val listener: Listener) {
 
@@ -57,8 +58,18 @@ class NaturalVoice(private val listener: Listener) {
         fun onFailed(utteranceId: String, text: String)
     }
 
-    /** 성격별 목소리: Gemini 프리셋 보이스 이름 + 말투 지시. */
-    data class VoiceStyle(val voice: String, val style: String)
+    /**
+     * 목소리 스타일.
+     * 0.6.3: [edgeVoice] 는 설정에서 따로 고른 엣지 목소리(성격과 무관하게 고정), [rate]/[pitch] 는 엣지 프로소디 값.
+     * [voice]/[style] 은 예전 Gemini TTS 프리셋 호환 필드로 남겨 둔다(엣지 엔진은 쓰지 않는다).
+     */
+    data class VoiceStyle(
+        val voice: String,
+        val style: String,
+        val edgeVoice: String = "",
+        val rate: String = "+0%",
+        val pitch: String = "+0Hz"
+    )
 
     /** 합성 엔진 하나의 시도 결과. */
     data class Outcome(
@@ -76,6 +87,8 @@ class NaturalVoice(private val listener: Listener) {
     /** 목소리 합성 엔진 경계 — 엔진만 갈아 끼우면 된다. */
     interface NaturalTtsEngine {
         val name: String
+        /** 이 엔진이 Gemini API 키를 요구하는지(0.6.3 엣지는 무료라 키 없이 돈다). */
+        val needsApiKey: Boolean get() = true
         /** 글 하나를 24kHz 16bit 모노 PCM으로 합성한다. 실패하면 pcm=null인 Outcome. */
         fun synthesize(apiKey: String, text: String, style: VoiceStyle, quick: Boolean): Outcome
     }
@@ -98,9 +111,9 @@ class NaturalVoice(private val listener: Listener) {
     @Volatile
     private var currentTrack: AudioTrack? = null
 
-    /** 0.6.2: 지금 꽂혀 있는 합성 엔진. 다른 자연 목소리 엔진이 정해지면 여기만 바꾸면 된다. */
+    /** 0.6.3: 지금 꽂혀 있는 합성 엔진 — 무료 엣지(Edge) 목소리가 기본이자 유일한 자연 목소리 엔진. */
     @Volatile
-    var engine: NaturalTtsEngine = GeminiTtsEngine()
+    var engine: NaturalTtsEngine = EdgeTtsEngine()
 
     /** 최근에 실패해서 이번 답을 건너뛴 상태인지(정상 복귀 로그용). */
     @Volatile
@@ -279,10 +292,11 @@ class NaturalVoice(private val listener: Listener) {
     }
 
     private fun synthesize(apiKey: String, text: String, style: VoiceStyle, quick: Boolean = false): ByteArray? {
-        if (apiKey.isBlank()) return null
         if (skipRestOfTurn) return null
+        val current = engine
+        if (current.needsApiKey && apiKey.isBlank()) return null
         val outcome = try {
-            engine.synthesize(apiKey, text, style, quick)
+            current.synthesize(apiKey, text, style, quick)
         } catch (e: Exception) {
             Outcome(null, "합성 엔진 오류 ${e.javaClass.simpleName}: ${e.message ?: ""}")
         }
@@ -293,7 +307,7 @@ class NaturalVoice(private val listener: Listener) {
                 lastFailLogReason = ""
                 suppressedFailCount = 0
             }
-            lastStatusText = "정상 · ${engine.name} · ${outcome.detail}"
+            lastStatusText = "정상 · ${current.name} · ${outcome.detail}"
             if (recovered) log("정상 복귀 — ${outcome.detail}")
             return outcome.pcm
         }
@@ -337,256 +351,11 @@ class NaturalVoice(private val listener: Listener) {
         }
     }
 
-    /**
-     * 지금 쓰는 엔진 — Gemini TTS(generateContent, responseModalities=AUDIO).
-     * 모델 이름·요청 모양이 바뀌어도 살아남게 변형을 차례로 시도하고, 429면 1초·2초 두 번만 다시 본다.
-     */
-    private class GeminiTtsEngine : NaturalTtsEngine {
-        override val name: String = "Gemini TTS"
-
-        private data class Variant(val model: String, val newShape: Boolean)
-
-        /** 한 번 성공한 요청 방식(모델·필드 모양)을 기억해 두고 다음부터 바로 쓴다. */
-        @Volatile
-        private var workingVariant = -1
-
-        override fun synthesize(apiKey: String, text: String, style: VoiceStyle, quick: Boolean): Outcome {
-            val trail = ArrayList<String>()
-            val quotaVariants = ArrayList<Int>()
-            for (model in modelOrder()) {
-                for (idx in variantOrderFor(model)) {
-                    if (Thread.currentThread().isInterrupted) return Outcome(null, "중단됨", trail)
-                    val v = VARIANTS[idx]
-                    var r = request(apiKey, text, style, v)
-                    if (r.code == -1 && !quick && !Thread.currentThread().isInterrupted) {
-                        try {
-                            Thread.sleep(NET_RETRY_DELAY_MS)
-                        } catch (_: InterruptedException) {
-                            return Outcome(null, "중단됨", trail)
-                        }
-                        r = request(apiKey, text, style, v)
-                    }
-                    when {
-                        r.pcm != null -> {
-                            workingVariant = idx
-                            return Outcome(r.pcm, "성공 ${variantLabel(v)}", trail)
-                        }
-                        r.code == 429 -> {
-                            trail.add("${variantLabel(v)}=429")
-                            quotaVariants.add(idx)
-                            break // 같은 모델의 다른 요청 모양은 의미 없음 — 다음 모델(한도 따로)로 넘어간다
-                        }
-                        r.code == 401 || r.code == 403 -> {
-                            trail.add("${variantLabel(v)}=${r.code}")
-                            return Outcome(
-                                null,
-                                "HTTP ${r.code} — API 키/권한 문제 (${variantLabel(v)}${if (r.err.isBlank()) "" else " · ${r.err}"})",
-                                trail
-                            )
-                        }
-                        r.code == -1 -> {
-                            trail.add("${variantLabel(v)}=네트워크/시간초과")
-                            return Outcome(
-                                null,
-                                "네트워크 오류/타임아웃 (${variantLabel(v)}${if (r.err.isBlank()) "" else " · ${r.err}"})",
-                                trail,
-                                quota = false
-                            )
-                        }
-                        else -> {
-                            trail.add("${variantLabel(v)}=${r.code}${if (r.err.isBlank()) "" else "(${r.err})"}")
-                        }
-                    }
-                }
-            }
-
-            if (quotaVariants.isNotEmpty()) {
-                if (quick) {
-                    return Outcome(null, "HTTP 429 한도 초과", trail, quota = true)
-                }
-                // 한도(429): 1초 → 2초, 두 번만 짧게 다시 시도한다.
-                val retryIdx = if (workingVariant >= 0 && quotaVariants.contains(workingVariant)) {
-                    workingVariant
-                } else {
-                    quotaVariants.first()
-                }
-                val v = VARIANTS[retryIdx]
-                for ((i, delay) in QUOTA_RETRY_DELAYS_MS.withIndex()) {
-                    try {
-                        Thread.sleep(delay)
-                    } catch (_: InterruptedException) {
-                        return Outcome(null, "중단됨", trail)
-                    }
-                    val r = request(apiKey, text, style, v)
-                    when {
-                        r.pcm != null -> {
-                            workingVariant = retryIdx
-                            return Outcome(r.pcm, "429 재시도 ${i + 1}회 만에 성공 ${variantLabel(v)}", trail, quota = true, retries = i + 1)
-                        }
-                        r.code == 429 -> {
-                            trail.add("재시도${i + 1}:429")
-                        }
-                        else -> {
-                            trail.add("재시도${i + 1}:${variantLabel(v)}=${if (r.code == -1) "네트워크/시간초과" else r.code}")
-                            return Outcome(null, "HTTP 429 한도 초과 · 재시도 중 ${if (r.code == -1) "네트워크 오류" else "HTTP ${r.code}"}", trail, quota = true)
-                        }
-                    }
-                }
-                return Outcome(
-                    null,
-                    "HTTP 429 한도 초과 · 재시도 ${QUOTA_RETRY_DELAYS_MS.size}회도 실패",
-                    trail,
-                    quota = true
-                )
-            }
-
-            return Outcome(null, "합성 실패", trail)
-        }
-
-        private data class Result(val pcm: ByteArray?, val code: Int, val err: String = "")
-
-        private fun variantLabel(v: Variant): String = "${v.model}(${if (v.newShape) "새형식" else "예전형식"})"
-
-        private fun modelOrder(): List<String> {
-            val models = VARIANTS.map { it.model }.distinct()
-            val w = workingVariant
-            return if (w >= 0 && VARIANTS[w].model in models) {
-                listOf(VARIANTS[w].model) + models.filter { it != VARIANTS[w].model }
-            } else {
-                models
-            }
-        }
-
-        private fun variantOrderFor(model: String): List<Int> {
-            val list = VARIANTS.indices.filter { VARIANTS[it].model == model }
-            val w = workingVariant
-            return if (w >= 0 && VARIANTS[w].model == model) listOf(w) + list.filter { it != w } else list
-        }
-
-        private fun request(apiKey: String, text: String, style: VoiceStyle, variant: Variant): Result {
-            var conn: HttpURLConnection? = null
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${variant.model}:generateContent")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 4_500
-                    readTimeout = 12_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("x-goog-api-key", apiKey)
-                }
-                val part = JSONObject()
-                val voiceConfig = JSONObject()
-                if (variant.newShape) {
-                    part.put("text", text)
-                    part.put("speech_metadata", JSONObject().put("style", style.style))
-                    voiceConfig.put("voice", style.voice)
-                } else {
-                    // 예전 방식: 말투 지시를 문장 앞에 붙이고, prebuiltVoiceConfig로 목소리를 고른다.
-                    part.put("text", "${style.style} 말투로 읽어 줘: $text")
-                    voiceConfig.put("prebuiltVoiceConfig", JSONObject().put("voiceName", style.voice))
-                }
-                val body = JSONObject()
-                    .put(
-                        "contents",
-                        JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(part)))
-                    )
-                    .put(
-                        "generationConfig",
-                        JSONObject()
-                            .put("responseModalities", JSONArray().put("AUDIO"))
-                            .put("speechConfig", JSONObject().put("voiceConfig", voiceConfig))
-                    )
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    val errText = try {
-                        conn.errorStream?.bufferedReader()?.use { it.readText().take(600) }.orEmpty()
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    return Result(null, code, extractErrorMessage(errText))
-                }
-                val resp = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                val root = try {
-                    JSONObject(resp)
-                } catch (_: Exception) {
-                    return Result(null, 500, "응답 파싱 실패")
-                }
-                val parts = root
-                    .optJSONArray("candidates")?.optJSONObject(0)
-                    ?.optJSONObject("content")?.optJSONArray("parts")
-                    ?: return Result(null, 500, "응답에 오디오 없음")
-                for (i in 0 until parts.length()) {
-                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val data = inline.optString("data")
-                    if (data.isEmpty()) continue
-                    val bytes = Base64.decode(data, Base64.DEFAULT)
-                    return Result(stripWavHeader(bytes), code)
-                }
-                return Result(null, 500, "응답에 오디오 없음")
-            } catch (e: Exception) {
-                return Result(null, -1, e.javaClass.simpleName + (e.message?.let { ":${it.take(80)}" } ?: ""))
-            } finally {
-                conn?.disconnect()
-            }
-        }
-
-        private fun extractErrorMessage(raw: String): String {
-            if (raw.isBlank()) return ""
-            return try {
-                val error = JSONObject(raw).optJSONObject("error")
-                val msg = error?.optString("message").orEmpty().ifBlank {
-                    error?.optString("status").orEmpty()
-                }
-                msg.replace('\n', ' ').take(100)
-            } catch (_: Exception) {
-                raw.replace('\n', ' ').take(100)
-            }
-        }
-
-        /** WAV(RIFF)로 오면 'data' 덩어리만 꺼내고, 처음부터 날 PCM이면 그대로 쓴다. */
-        private fun stripWavHeader(bytes: ByteArray): ByteArray {
-            if (bytes.size < 12 || bytes[0] != 'R'.code.toByte() || bytes[1] != 'I'.code.toByte() ||
-                bytes[2] != 'F'.code.toByte() || bytes[3] != 'F'.code.toByte()
-            ) {
-                return bytes
-            }
-            var pos = 12
-            while (pos + 8 <= bytes.size) {
-                val id = String(bytes, pos, 4, Charsets.US_ASCII)
-                val size = (bytes[pos + 4].toInt() and 0xFF) or
-                    ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
-                    ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
-                    ((bytes[pos + 7].toInt() and 0xFF) shl 24)
-                val start = pos + 8
-                if (id == "data") {
-                    val end = if (size <= 0 || start + size > bytes.size) bytes.size else start + size
-                    return bytes.copyOfRange(start, end)
-                }
-                if (size < 0) break
-                pos = start + size + (size and 1)
-            }
-            return bytes.copyOfRange(minOf(44, bytes.size), bytes.size)
-        }
-
-        companion object {
-            /** 시도 순서: 최신 TTS 모델(새 요청 모양) → 예전 모양 → 가벼운 모델 → 예전 모델. */
-            private val VARIANTS = listOf(
-                Variant("gemini-3.8-flash-tts", newShape = true),
-                Variant("gemini-3.8-flash-tts", newShape = false),
-                Variant("gemini-3.8-flash-lite-tts", newShape = true),
-                Variant("gemini-3.8-flash-lite-tts", newShape = false),
-                Variant("gemini-2.5-flash-preview-tts", newShape = false)
-            )
-        }
-    }
-
     companion object {
         const val SAMPLE_RATE = 24000
 
         /** 이 시간 안에 합성이 끝나지 않으면 그 문장은 건너뛴다(무음으로 오래 멈추지 않게). */
-        private const val SYNTH_TIMEOUT_SEC = 8L
+        private const val SYNTH_TIMEOUT_SEC = 12L
 
         /** 429 한도에 걸렸을 때 짧게 다시 시도하는 간격 — 이 횟수만 기다린다. */
         private val QUOTA_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L)

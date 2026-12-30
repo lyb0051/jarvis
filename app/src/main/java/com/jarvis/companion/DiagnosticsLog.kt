@@ -138,6 +138,7 @@ object DiagnosticsLog {
         sb.append("음성 인식: ${JarvisService.sttEngineLabel.value} · Gemini Live: ${JarvisService.geminiLiveStatus.value} · 단계: ${phase.label}\n")
         sb.append(
             "자연 목소리: ${if (JarvisPrefs.isNaturalVoice(context)) "켜짐" else "꺼짐"} · " +
+                "엣지 목소리: ${JarvisPrefs.getEdgeVoice(context).label} · " +
                 "상태: ${NaturalVoice.statusSummary()} · " +
                 "Gemini 받아쓰기: ${if (JarvisPrefs.isGeminiStt(context)) "켜짐" else "꺼짐"} · 모델: ${JarvisPrefs.getModel(context)}\n"
         )

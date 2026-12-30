@@ -54,7 +54,9 @@ object FillerVoices {
 
     private fun file(context: Context, mode: JarvisPersonality, text: String): File {
         val safe = text.hashCode().toUInt().toString(16)
-        return File(File(context.filesDir, "fillers").apply { mkdirs() }, "${variantKey(mode)}_$safe.pcm")
+        // 0.6.3: 엣지 목소리로 바꾸면서 예전(Gemini TTS) 캐시와 목소리별로 파일을 나눈다.
+        val voiceKey = JarvisPrefs.getEdgeVoice(context).label
+        return File(File(context.filesDir, "fillers").apply { mkdirs() }, "${variantKey(mode)}_e1_${voiceKey}_$safe.pcm")
     }
 
     /** [text]로 고른 맞장구의 저장된 목소리(없으면 null → 그 자리에서 합성). */

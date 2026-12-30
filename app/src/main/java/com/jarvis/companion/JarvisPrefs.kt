@@ -243,6 +243,21 @@ object JarvisPrefs {
             .apply()
     }
 
+    private const val KEY_EDGE_VOICE = "edge_voice"
+
+    /** 0.6.3: 자연 목소리(엣지 무료) 목소리 선택 — 성격과 완전히 별개. 기본 SunHi. */
+    fun getEdgeVoice(context: Context): EdgeVoice =
+        EdgeVoice.fromId(
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_EDGE_VOICE, null)
+        )
+
+    fun setEdgeVoice(context: Context, voice: EdgeVoice) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_EDGE_VOICE, voice.id)
+            .apply()
+    }
+
     /** 0.4.5 범블비 모드: 영빈의 재밌는 한마디를 목소리 그대로 저장했다가 다시 틀어 주기. 기본 켜짐. */
     fun isVoiceClips(context: Context): Boolean =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)

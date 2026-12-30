@@ -107,6 +107,9 @@ object GlassesLivePreview {
 
     val isActive: Boolean get() = _status.value.isActive
 
+    /** 0.6.3: 영상 연결(BLE → 피어 검색 → P2P/핫스폿 → 첫 프레임) 진행 중인지. 이 동안은 다른 BLE 명령을 보류한다. */
+    fun isConnecting(): Boolean = _status.value.state == ShareState.CONNECTING
+
     /** 0.6.2: Wi-Fi Direct(P2P)·안경 AP 연결에 필요한 런타임 권한. Android 13+는 근처 Wi-Fi 기기, 그 이하는 위치. */
     fun requiredWifiPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -204,6 +207,7 @@ object GlassesLivePreview {
     }
 
     private fun cleanup(ctx: Context, sendProtocolStop: Boolean) {
+        GlassesLink.videoBleHold = false
         val proto = activeProtocol
         val player = attempt
         attempt = null
@@ -327,12 +331,76 @@ object GlassesLivePreview {
     /** 성공하면 null, 실패하면 이유 문구. */
     private fun tryHeyCyan(ctx: Context, gen: Int): String? {
         activeProtocol = "heycyan"
-        setStage("안경에 실시간 영상 요청 중 (HeyCyan)")
-        log("HeyCyan 방식 시도 — BLE 0x41 [02 01 14 01] 전송")
-        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x14, 0x01), "라이브 시작(HeyCyan 0x41 14 01)")) {
-            return "BLE 명령 전송 실패"
+        // 0.6.3: 영상 연결이 끝날 때까지(성공·실패 모두) 다른 BLE 명령(안경 마이크 등)을 보류시킨다.
+        GlassesLink.videoBleHold = true
+        try {
+            // ---- 1단계: Wi-Fi Direct(P2P) — 검색 먼저 → BLE 라이브 시작 → 재설정 루프 → 그룹 ----
+            val p2pOut = tryHeyCyanP2pNetwork(ctx, gen)
+            if (cancelled(gen)) return "취소됨"
+            if (p2pOut.net != null) {
+                GlassesLink.videoBleHold = false
+                val urls = listOf("rtsp://${p2pOut.ip}:8554/ch0", "rtsp://${p2pOut.ip}:554/testH264VideoStreamer")
+                val err = playUrls(ctx, gen, "HeyCyan", urls, rotationDeg = 0, net = p2pOut.net)
+                if (err == null) return null
+                log("HeyCyan: P2P 연결됐지만 재생 실패 — $err · 핫스폿 방식으로 한 번 더 시도")
+            } else {
+                log("HeyCyan: P2P 방식 실패 — ${p2pOut.error}")
+            }
+            if (cancelled(gen)) return "취소됨"
+
+            // P2P 자원 정리(정지 명령은 아직 보내지 않는다 — 핫스폿으로 이어서 시도)
+            cleanup(ctx, sendProtocolStop = false)
+            activeProtocol = "heycyan"
+            GlassesLink.videoBleHold = true
+
+            // ---- 2단계: 핫스폿(안경 AP) 라이브 0x41 02 01 14 02 → SSID·비번 → WifiNetworkSpecifier ----
+            val hs = tryHeyCyanHotspotNetwork(ctx, gen)
+            if (cancelled(gen)) return "취소됨"
+            if (hs.net == null) {
+                return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 실패 — ${hs.error}"
+            }
+            GlassesLink.videoBleHold = false
+            val errs = ArrayList<String>()
+            for (ip in hs.ips) {
+                if (cancelled(gen)) return "취소됨"
+                val urls = listOf("rtsp://$ip:8554/ch0", "rtsp://$ip:554/testH264VideoStreamer")
+                val err = playUrls(ctx, gen, "HeyCyan(핫스폿)", urls, rotationDeg = 0, net = hs.net)
+                if (err == null) return null
+                errs.add("$ip:$err")
+            }
+            return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 연결됨(${hs.ips.joinToString(",")})이지만 RTSP 재생 실패 (${errs.joinToString(" · ")})"
+        } finally {
+            GlassesLink.videoBleHold = false
         }
-        val sentAt = System.currentTimeMillis()
+    }
+
+    private class NetPhase(val net: Network?, val ip: String, val ips: List<String>, val error: String) {
+        constructor(net: Network?, ip: String, error: String) : this(net, ip, if (ip.isBlank()) emptyList() else listOf(ip), error)
+    }
+
+    private fun clockText(ms: Long): String {
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.KOREA)
+        return fmt.format(java.util.Date(ms))
+    }
+
+    /**
+     * 0.6.3 HeyCyan P2P 1단계 — 피크라 검증 순서.
+     *  ① discoverPeers 먼저 → ② BLE 0x41 [02 01 14 01] 라이브 시작 → ③ 안경 IP(0x73 08 / 0x41 dataType 3)
+     *  → ④ 피어 14초 대기(검색 중 재호출 없음) → 못 찾으면 0x41 02 01 0F 재설정 → 1.2초 → 다시 검색 12초
+     *  → ⑤ 피어를 찾으면 그룹 연결.
+     */
+    private fun tryHeyCyanP2pNetwork(ctx: Context, gen: Int): NetPhase {
+        setStage("안경 Wi-Fi Direct(P2P) 피어 찾는 중…")
+        val p = P2pSession(ctx, ::log)
+        synchronized(lock) { p2p = p }
+        if (!p.begin()) {
+            return NetPhase(null, "", "P2P 시작 실패 — ${p.lastError.ifBlank { "피어 검색을 켜지 못함" }}")
+        }
+        log("HeyCyan 방식 시도 — ① P2P 피어 검색 먼저 켬 · ② BLE 0x41 [02 01 14 01] 라이브 시작")
+        val bleSentAt = System.currentTimeMillis()
+        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x14, 0x01), "라이브 시작(HeyCyan 0x41 14 01)", videoCommand = true)) {
+            return NetPhase(null, "", "BLE 명령 전송 실패")
+        }
         // ---- 안경 IP 기다리기 (0x73 08 / 0x41 dataType 3), 0x41 [02 03] 폴 ----
         setStage("안경 IP·Wi-Fi 정보 기다리는 중 (HeyCyan)")
         var ip = ""
@@ -342,30 +410,102 @@ object GlassesLivePreview {
             val now = System.currentTimeMillis()
             if (now >= nextPoll) {
                 nextPoll = now + 1_000L
-                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)")
+                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)", videoCommand = true)
             }
-            if (GlassesLink.lastWifiIpAt >= sentAt && GlassesLink.wifiIp.isNotBlank()) {
+            if (GlassesLink.lastWifiIpAt >= bleSentAt && GlassesLink.wifiIp.isNotBlank()) {
                 ip = GlassesLink.wifiIp
                 break
             }
             Thread.sleep(150L)
         }
-        if (cancelled(gen)) return "취소됨"
-        if (ip.isBlank()) return "10초 안에 안경 IP를 받지 못함 (0x73 08 / 0x41 dataType 3 없음)"
-        log("HeyCyan: 안경 IP=$ip")
+        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (ip.isBlank()) return NetPhase(null, "", "10초 안에 안경 IP를 받지 못함 (0x73 08 / 0x41 dataType 3 없음)")
+        log("HeyCyan: 안경 IP=$ip · BLE 응답 ${System.currentTimeMillis() - bleSentAt}ms 뒤 · ${p.statsLine()}")
 
-        // ---- Wi-Fi Direct(P2P) 연결 ----
-        setStage("안경 Wi-Fi Direct(P2P) 연결 중…")
-        val p = P2pSession(ctx, ::log)
-        synchronized(lock) { p2p = p }
-        val net = p.connect(GlassesLink.deviceName, GlassesLink.deviceMac, ip, 20_000L) { cancelled(gen) }
-        if (cancelled(gen)) return "취소됨"
-        if (net == null) return "Wi-Fi Direct 실패 — ${p.lastError.ifBlank { "피어를 찾지 못하거나 그룹 형성 실패" }}"
+        // ---- 피어 찾기 ----
+        var peer = p.waitForPeer(GlassesLink.deviceName, GlassesLink.deviceMac, 14_000L) { cancelled(gen) }
+        if (peer == null && !cancelled(gen)) {
+            val resetAt = System.currentTimeMillis()
+            log("[안경 영상] P2P 피어를 못 찾음 — 안경 P2P 재설정 0x41 02 01 0F 전송 @${clockText(resetAt)} (${p.statsLine()})")
+            GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x0F), "P2P 재설정(HeyCyan 0x41 0F)", videoCommand = true)
+            Thread.sleep(1_200L)
+            p.restartDiscovery()
+            peer = p.waitForPeer(GlassesLink.deviceName, GlassesLink.deviceMac, 12_000L) { cancelled(gen) }
+        }
+        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (peer == null) {
+            return NetPhase(
+                null, "",
+                "안경 피어를 찾지 못함 (${p.wifiStateLine()} · ${p.statsLine()} · 마지막 discover 오류 ${p.discoverError.ifBlank { "없음" }} · requestPeers 실패 ${p.peerRequestFailures}회)"
+            )
+        }
+        log(
+            "[안경 영상] P2P 피어 선택: ${peer.deviceName.ifBlank { "(이름없음)" }} / ${peer.deviceAddress} (status=${peer.status}) · ${p.statsLine()}"
+        )
+
+        val net = p.connect(peer, 20_000L) { cancelled(gen) }
+        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (net == null) return NetPhase(null, "", "Wi-Fi Direct 그룹 실패 — ${p.lastError.ifBlank { "그룹이 형성되지 않음" }}")
         synchronized(lock) { p2pNet = net }
         log("HeyCyan: P2P 네트워크 연결됨 · 안경 IP=$ip")
+        return NetPhase(net, ip, "")
+    }
 
-        val urls = listOf("rtsp://$ip:8554/ch0", "rtsp://$ip:554/testH264VideoStreamer")
-        return playUrls(ctx, gen, "HeyCyan", urls, rotationDeg = 0, net = net)
+    /**
+     * 0.6.3 HeyCyan 핫스폿(안경 AP) 2단계 — 0x41 02 01 14 02.
+     * 응답에 SSID·비번이 오면 WifiNetworkSpecifier(ApSession)로 잡는다. 안경 IP는 hotspot announcement 후보 +
+     * 연결된 네트워크의 게이트웨이 주소로 찾는다.
+     */
+    private fun tryHeyCyanHotspotNetwork(ctx: Context, gen: Int): NetPhase {
+        setStage("안경 핫스폿 연결 시도 중 (HeyCyan)")
+        GlassesLink.clearWifiInfo()
+        val sentAt = System.currentTimeMillis()
+        log("HeyCyan: 핫스폿 라이브 시작 — BLE 0x41 [02 01 14 02] 전송 @${clockText(sentAt)}")
+        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x14, 0x02), "핫스폿 라이브 시작(HeyCyan 0x41 14 02)", videoCommand = true)) {
+            return NetPhase(null, "", "BLE 명령 전송 실패")
+        }
+        var ssid = ""
+        var pass = ""
+        val waitDeadline = System.currentTimeMillis() + 8_000L
+        while (System.currentTimeMillis() < waitDeadline && !cancelled(gen)) {
+            if (GlassesLink.wifiSsid.isNotBlank()) {
+                ssid = GlassesLink.wifiSsid
+                pass = GlassesLink.wifiPass.ifBlank { "123456789" }
+                break
+            }
+            Thread.sleep(150L)
+        }
+        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (ssid.isBlank()) {
+            log("HeyCyan: 핫스폿 응답(SSID·비번)을 8초 안에 받지 못함")
+            return NetPhase(null, "", "핫스폿 SSID 응답 없음(8초)")
+        }
+        log("HeyCyan: 핫스폿 정보 수신 — SSID=$ssid · 비번 ${if (pass.isNotBlank()) "받음" else "없음"} (${System.currentTimeMillis() - sentAt}ms)")
+        setStage("안경 핫스폿 연결 중… ($ssid)")
+        val ap = ApSession(ctx, ::log)
+        synchronized(lock) { apSession = ap }
+        val net = ap.connect(ssid, pass, 22_000L) { cancelled(gen) }
+        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (net == null) {
+            log("HeyCyan: 핫스폿 연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
+            return NetPhase(null, "", "핫스폿 AP 연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
+        }
+        synchronized(lock) { apNet = net }
+        val gw = gatewayIp(ctx, net)
+        val candidates = ArrayList<String>()
+        if (GlassesLink.wifiIp.isNotBlank()) candidates.add(GlassesLink.wifiIp)
+        if (gw.isNotBlank()) candidates.add(gw)
+        for (fallback in listOf("192.168.4.1", "192.168.43.1", "192.168.169.1")) if (!candidates.contains(fallback)) candidates.add(fallback)
+        log("HeyCyan: 핫스폿 연결됨 (SSID=$ssid) · 안경 IP 후보=${candidates.joinToString(",")} (게이트웨이=$gw)")
+        return NetPhase(net, "", candidates, "")
+    }
+
+    private fun gatewayIp(ctx: Context, net: Network): String = try {
+        val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val lp = cm?.getLinkProperties(net)
+        lp?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress.orEmpty()
+    } catch (_: Exception) {
+        ""
     }
 
     private fun tryEyeVue(ctx: Context, gen: Int): String? {
@@ -441,25 +581,43 @@ object GlassesLivePreview {
             if (cancelled(gen)) return "취소됨"
             setStage("실시간 영상 연결 중… ($source)")
             log("재생 시도: $url")
-            val session = PlayerSession(ctx, url, rotationDeg, isCancelled = { cancelled(gen) }, log = ::log)
+            // 0.6.3: 앱 프로세스 안 RTSP 릴레이 — 안경 RTSP 소켓을 net.socketFactory(P2P/핫스폿 네트워크)로 직접 연다.
+            // MediaPlayer 는 127.0.0.1 로만 붙으므로 mediaserver 소켓이 P2P 네트워크 밖에 생겨도 상관없다.
+            var relay: LocalRtspRelay? = null
+            var playUrl = url
+            val parsed = parseRtspUrl(url)
+            if (parsed != null) {
+                try {
+                    val r = LocalRtspRelay(net, parsed.first, parsed.second, ::log)
+                    val lp = r.start()
+                    relay = r
+                    playUrl = "rtsp://127.0.0.1:$lp${parsed.third}"
+                    log("RTSP 릴레이 시작 — $url → $playUrl (앱 프로세스가 안경 네트워크 소켓으로 직접 받아 중계)")
+                } catch (e: Exception) {
+                    log("RTSP 릴레이 시작 실패(${e.javaClass.simpleName} ${e.message ?: ""}) — MediaPlayer 직접 재생으로 대체")
+                    relay = null
+                    playUrl = url
+                }
+            }
+            val session = PlayerSession(ctx, playUrl, rotationDeg, isCancelled = { cancelled(gen) }, log = ::log, relay = relay)
             synchronized(lock) { attempt = session }
-            // MediaPlayer가 RTSP 연결·RTP 소켓을 여는 동안만 프로세스를 안경 네트워크에 묶는다.
-            NetRouter.bindToGlasses(ctx, net)
+            if (relay == null) {
+                // 릴레이를 못 열었을 때만 예전처럼 프로세스를 잠시 안경 네트워크에 묶는다.
+                NetRouter.bindToGlasses(ctx, net)
+            }
             val surface = session.startSurface() // EGL sink + MediaPlayer 준비
             if (surface == null) {
                 log("$url → 화면 프레임 받을 Surface를 만들지 못함")
-                NetRouter.unbind(ctx)
+                if (relay == null) NetRouter.unbind(ctx)
                 session.release()
                 continue
             }
             val ok = session.awaitFirstFrame(12_000L)
+            if (relay == null) NetRouter.unbind(ctx)
             if (cancelled(gen)) {
-                NetRouter.unbind(ctx)
                 session.release()
                 return "취소됨"
             }
-            // 첫 프레임이 오면 소켓은 이미 안경 네트워크에 묶였다 — 프로세스는 기본(인터넷)으로 되돌린다.
-            NetRouter.unbind(ctx)
             if (ok) {
                 synchronized(lock) {
                     attempt = session
@@ -474,7 +632,7 @@ object GlassesLivePreview {
                         startedAt = _status.value.startedAt
                     )
                 }
-                log("$source 성공 — $url · 첫 프레임 도착 · 실시간 공유 중")
+                log("$source 성공 — $url${if (relay != null) " (RTSP 릴레이 경유)" else ""} · 첫 프레임 도착 · 실시간 공유 중")
                 return null
             }
             val why = session.error ?: "첫 프레임이 오지 않음(12초)"
@@ -483,6 +641,19 @@ object GlassesLivePreview {
             synchronized(lock) { attempt = null }
         }
         return "모든 RTSP 주소 실패"
+    }
+
+    /** rtsp://host:port/path → (host, port, path). 실패하면 null. */
+    private fun parseRtspUrl(url: String): Triple<String, Int, String>? {
+        if (!url.startsWith("rtsp://")) return null
+        val rest = url.removePrefix("rtsp://")
+        val slash = rest.indexOf('/')
+        val hostPort = if (slash >= 0) rest.substring(0, slash) else rest
+        val path = if (slash >= 0) rest.substring(slash) else "/"
+        val host = hostPort.substringBefore(':')
+        val port = hostPort.substringAfter(':', "554").toIntOrNull() ?: 554
+        if (host.isBlank()) return null
+        return Triple(host, port, path)
     }
 
     // ------------------------------------------------------------------
@@ -591,13 +762,17 @@ object GlassesLivePreview {
     }
 
     /**
-     * Wi-Fi Direct(P2P) 연결. pikra 모듈의 검증된 흐름을 옮기고(0.6.0), 0.6.2에서 권한·상태 진단과
-     * 재검색 루프를 보강했다.
-     *  · 시작 전에 권한(NEARBY_WIFI_DEVICES / 위치)·폰 Wi-Fi·위치 서비스를 로그로 남기고,
-     *    권한이 없으면 SecurityException을 조용히 먹지 않고 이유를 남긴다.
-     *  · discoverPeers는 한 번만 부르지 않고 찾을 때까지 5초 간격으로 다시 부른다(BUSY는 기다림).
-     *  · 피어 이름이 비어도 P2P 주소가 BLE MAC과 같으면 안경으로 고른다.
-     *  · 그룹이 서도 allNetworks에 안 보이면 인터넷 없는 Wi-Fi 네트워크를 잠깐 요청해 잡는다(pikra 흐름).
+     * Wi-Fi Direct(P2P) 연결 — 0.6.3 피크라 검증 흐름으로 수정.
+     *
+     * 0.6.2 실기(18:30:48~18:31:46): discoverPeers 성공 · 피어 0개가 3번 반복되며 15초 뒤 실패.
+     * 원인은 (1) BLE 라이브 시작을 먼저 보내고 검색을 나중에 켠 순서, (2) 5초마다 discoverPeers를 다시 불러
+     * 검색 중 스캔이 리셋될 수 있었던 것, (3) 피어 0개일 때 안경 P2P 재설정(0x41 02 01 0F)을 안 보낸 것.
+     * 0.6.3은 pikra 의 검증된 순서를 따른다:
+     *  ① discoverPeers 먼저 (호출 쪽에서 begin) → ② BLE 라이브 시작 → ③ 피어 찾기 → ④ 못 찾으면 0x0F 재설정 후
+     *  재검색 → ⑤ 0x73 08 / 0x41 IP 로 그룹 연결.
+     * discoverPeers 는 검색이 진행 중(discovering)이면 절대 다시 부르지 않는다. 진행 상태는
+     * WIFI_P2P_DISCOVERY_CHANGED_ACTION 브로드캐스트(DISCOVERY_STARTED/STOPPED)로 추적한다.
+     * 안드로이드가 검색을 멈춘 경우(DISCOVERY_STOPPED)에만 다시 켠다.
      */
     private class P2pSession(private val ctx: Context, private val log: (String) -> Unit) {
         private val manager: WifiP2pManager? = try {
@@ -613,9 +788,19 @@ object GlassesLivePreview {
         @Volatile private var lastGroupInfo: WifiP2pInfo? = null
         @Volatile var lastError: String = ""
         @Volatile private var p2pEnabled: Boolean = true
-        @Volatile private var discoverError: String = ""
+        @Volatile var discoverError: String = ""
         @Volatile private var connectError: String = ""
-        @Volatile private var peerRequestFailures: Int = 0
+        @Volatile var peerRequestFailures: Int = 0
+
+        // 0.6.3: 검색 진행 상태 추적
+        @Volatile private var discovering: Boolean = false
+        @Volatile private var discoverStarts: Int = 0
+        @Volatile private var discoverStops: Int = 0
+        @Volatile private var discoverBusy: Int = 0
+        @Volatile private var discoverFailures: Int = 0
+
+        fun statsLine(): String =
+            "검색 시작 ${discoverStarts}회 · 정지 ${discoverStops}회 · BUSY ${discoverBusy}회 · 실패 ${discoverFailures}회"
 
         private fun p2pReason(reason: Int): String = when (reason) {
             WifiP2pManager.ERROR -> "ERROR"
@@ -625,7 +810,7 @@ object GlassesLivePreview {
             else -> "$reason"
         }
 
-        private fun wifiStateLine(): String = try {
+        fun wifiStateLine(): String = try {
             val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val wifi = wm?.isWifiEnabled == true
             val lm = ctx.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -660,6 +845,7 @@ object GlassesLivePreview {
                 addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+                addAction(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION)
             }
             val r = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -671,6 +857,20 @@ object GlassesLivePreview {
                         }
                         WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> requestPeers()
                         WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> requestConnectionInfo()
+                        WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
+                            val st = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1)
+                            when (st) {
+                                WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED -> {
+                                    discovering = true
+                                    log("[안경 영상] P2P 검색 상태: 진행 중 시작 (브로드캐스트)")
+                                }
+                                WifiP2pManager.WIFI_P2P_DISCOVERY_STOPPED -> {
+                                    discovering = false
+                                    discoverStops++
+                                    log("[안경 영상] P2P 검색 상태: 정지 (브로드캐스트 · 정지 ${discoverStops}회)")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -710,127 +910,140 @@ object GlassesLivePreview {
             }
         }
 
-        private fun discover(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        /** 채널·수신기 준비 + 첫 피어 검색을 켠다. 영상 연결 시작 때 BLE 라이브 명령보다 먼저 부른다. */
+        fun begin(): Boolean {
+            if (!initChannel()) return false
+            val m = manager ?: run {
+                lastError = "이 기기는 Wi-Fi Direct 미지원"
+                return false
+            }
+            val ch = channel ?: return false
+            // 이전에 남아 있던 검색이 있으면 멈추고 새로 켠다.
+            try {
+                m.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        discovering = false
+                    }
+
+                    override fun onFailure(reason: Int) {
+                    }
+                })
+            } catch (_: Exception) {
+            }
+            discovering = false
+            requestDiscover("처음")
+            return true
+        }
+
+        /**
+         * discoverPeers 요청. 검색이 이미 진행 중이면 다시 부르지 않는다(삼성 폰은 재호출 시 스캔이 리셋될 수 있다).
+         * BUSY 응답도 '이미 검색 중'으로 보고 discovering=true 로 둔다.
+         */
+        fun requestDiscover(reason: String): Boolean {
+            val m = manager ?: return false
+            val ch = channel ?: return false
+            if (discovering) {
+                return false
+            }
             try {
                 m.discoverPeers(ch, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
+                        discovering = true
+                        discoverStarts++
                         discoverError = ""
-                        log("[안경 영상] P2P 피어 검색 시작 (discoverPeers 성공)")
+                        log("[안경 영상] P2P 피어 검색 시작 ($reason · 시작 ${discoverStarts}회)")
                     }
 
                     override fun onFailure(reason: Int) {
                         if (reason == WifiP2pManager.BUSY) {
-                            log("[안경 영상] P2P discoverPeers BUSY — 이미 검색 중(잠시 뒤 다시 요청)")
+                            discoverBusy++
+                            discovering = true
+                            log("[안경 영상] P2P discoverPeers BUSY — 이미 검색 중으로 보고 재호출하지 않음 (BUSY ${discoverBusy}회)")
                         } else {
+                            discoverFailures++
                             discoverError = "reason=${p2pReason(reason)}"
-                            log("[안경 영상] P2P 피어 검색 시작 실패: reason=${p2pReason(reason)}")
+                            log("[안경 영상] P2P 피어 검색 시작 실패: reason=${p2pReason(reason)} (실패 ${discoverFailures}회)")
                         }
                     }
                 })
             } catch (e: SecurityException) {
+                discoverFailures++
                 discoverError = "SecurityException: ${e.message ?: ""}"
                 log("[안경 영상] P2P discoverPeers 권한 예외(SecurityException): ${e.message ?: ""}")
             } catch (e: Exception) {
+                discoverFailures++
                 discoverError = "${e.javaClass.simpleName}: ${e.message ?: ""}"
                 log("[안경 영상] P2P discoverPeers 오류: ${e.javaClass.simpleName} ${e.message ?: ""}")
             }
+            return true
         }
 
-        @SuppressLint("MissingPermission")
-        fun connect(bleName: String, bleMac: String, glassesIp: String, timeoutMs: Long, isCancelled: () -> Boolean): Network? {
-            val context = ctx.applicationContext
-            // ---- 0) 상태·권한 확인 ----
-            val missing = GlassesLivePreview.requiredWifiPermissions().filter {
-                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-            }
-            val wm = try {
-                context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            } catch (_: Exception) {
-                null
-            }
-            val wifiOn = try {
-                wm?.isWifiEnabled == true
-            } catch (_: Exception) {
-                false
-            }
-            val lm = try {
-                context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            } catch (_: Exception) {
-                null
-            }
-            val locOn = try {
-                lm?.isLocationEnabled == true
-            } catch (_: Exception) {
-                false
-            }
-            val permNames = missing.joinToString(",") { it.substringAfterLast('.') }
-            log(
-                "[안경 영상] P2P 시작 전 확인 — 폰 Wi-Fi ${if (wifiOn) "켜짐" else "꺼짐"} · 위치 서비스 ${if (locOn) "켜짐" else "꺼짐"} · " +
-                    "근처 Wi-Fi 권한 ${if (missing.isEmpty()) "허용" else "없음($permNames)"} · " +
-                    "안경 이름=${bleName.ifBlank { "-" }} MAC=${bleMac.ifBlank { "-" }} 안경 IP=$glassesIp"
-            )
-            if (missing.isNotEmpty()) {
-                lastError = "근처 Wi-Fi 기기 권한이 없어요 — 앱 [안경] 탭에서 '같이 보기 시작'을 눌러 권한을 허용해 주세요"
-                return null
-            }
-            if (wm != null && !wifiOn) {
-                lastError = "폰 Wi-Fi가 꺼져 있어요 — Wi-Fi를 켜고 다시 해 주세요"
-                return null
-            }
-            if (!initChannel()) return null
-            val m = manager ?: return null
-            val ch = channel ?: return null
+        /** 0x0F 재설정 뒤 검색을 새로 켠다: 진행 중이던 스캔을 멈추고 다시 discoverPeers. */
+        fun restartDiscovery() {
+            val m = manager
+            val ch = channel
+            if (m != null && ch != null) {
+                try {
+                    m.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            discovering = false
+                            log("[안경 영상] P2P 검색 정지 완료 — 다시 켤 준비")
+                        }
 
-            // ---- 1) 피어 찾기: 찾을 때까지 5초 간격으로 discoverPeers를 다시 부른다 ----
-            val peerDeadline = System.currentTimeMillis() + minOf(timeoutMs, 15_000L)
-            var nextDiscoverAt = 0L
+                        override fun onFailure(reason: Int) {
+                            discovering = false
+                        }
+                    })
+                } catch (_: Exception) {
+                }
+            }
+            discovering = false
+            requestDiscover("재설정 뒤")
+        }
+
+        /** 피어를 기다린다. 검색이 진행 중이면 재호출하지 않고, 안드로이드가 멈춘 경우에만 다시 켠다. */
+        fun waitForPeer(bleName: String, bleMac: String, timeoutMs: Long, isCancelled: () -> Boolean): WifiP2pDevice? {
+            val deadline = System.currentTimeMillis() + timeoutMs
             var lastLog = 0L
-            var peer: WifiP2pDevice? = null
-            while (System.currentTimeMillis() < peerDeadline && !isCancelled()) {
+            var lastRenewTry = 0L
+            while (System.currentTimeMillis() < deadline && !isCancelled()) {
                 val now = System.currentTimeMillis()
-                if (now >= nextDiscoverAt) {
-                    nextDiscoverAt = now + 5_000L
-                    discover(m, ch)
+                if (!discovering && now - lastRenewTry > 1_500L) {
+                    lastRenewTry = now
+                    requestDiscover("검색이 멈춰 있어 다시 켬")
                 }
                 requestPeers()
-                Thread.sleep(300L)
+                Thread.sleep(250L)
                 val list = peers
                 if (list.isNotEmpty()) {
                     if (now - lastLog > 3_000L) {
                         lastLog = now
                         log(
-                            "[안경 영상] P2P 피어 ${list.size}개: " +
+                            "[안경 영상] P2P 피어 ${list.size}개 (검색 ${if (discovering) "진행 중" else "정지"}): " +
                                 list.joinToString(", ") {
                                     "${it.deviceName.ifBlank { "(이름없음)" }}/${it.deviceAddress}(status=${it.status})"
                                 }
                         )
                     }
                     val pick = pickPeer(list, bleName, bleMac)
-                    if (pick != null) {
-                        peer = pick
-                        break
-                    }
-                } else if (now - lastLog > 4_000L) {
+                    if (pick != null) return pick
+                } else if (now - lastLog > 3_000L) {
                     lastLog = now
                     log(
-                        "[안경 영상] P2P 피어 0개 — 검색 중 (${(peerDeadline - now) / 1000}초 남음" +
+                        "[안경 영상] P2P 피어 0개 — 검색 ${if (discovering) "진행 중" else "정지"} (${(deadline - now) / 1000}초 남음 · ${statsLine()}" +
                             (if (discoverError.isNotBlank()) " · discover 오류 $discoverError" else "") + ")"
                     )
                 }
             }
-            if (isCancelled()) return null
-            if (peer == null) {
-                lastError = "안경 피어를 찾지 못함 (${wifiStateLine()}" +
-                    (if (discoverError.isNotBlank()) " · discover $discoverError" else "") + ")"
-                log(
-                    "[안경 영상] P2P 피어 못 찾음 — ${wifiStateLine()} · 마지막 discover 오류 ${discoverError.ifBlank { "없음" }} · " +
-                        "requestPeers 실패 ${peerRequestFailures}회"
-                )
-                return null
-            }
-            log("[안경 영상] P2P 피어 선택: ${peer.deviceName.ifBlank { "(이름없음)" }} / ${peer.deviceAddress} (status=${peer.status})")
+            return null
+        }
 
-            // ---- 2) 그룹 연결 ----
+        @SuppressLint("MissingPermission")
+        fun connect(peer: WifiP2pDevice, timeoutMs: Long, isCancelled: () -> Boolean): Network? {
+            val m = manager ?: return null
+            val ch = channel ?: return null
+
+            // ---- 그룹 연결 ----
             val sent = try {
                 @Suppress("DEPRECATION")
                 val config = WifiP2pConfig().apply {
@@ -876,32 +1089,26 @@ object GlassesLivePreview {
             if (isCancelled()) return null
             if (!groupFormed) {
                 lastError = "${timeoutMs / 1000}초 안에 P2P 그룹이 형성되지 않음" +
-                    (if (connectError.isNotBlank()) " ($connectError)" else "") + " · ${wifiStateLine()}"
+                    (if (connectError.isNotBlank()) " ($connectError)" else "") + " · ${wifiStateLine()} · ${statsLine()}"
                 return null
             }
             val info = lastGroupInfo
             log("[안경 영상] P2P 그룹 형성됨 (isGroupOwner=${info?.isGroupOwner} owner=${info?.groupOwnerAddress?.hostAddress ?: "-"})")
 
-            // ---- 3) ConnectivityManager에서 P2P 네트워크 찾기 ----
+            // ---- ConnectivityManager에서 P2P 네트워크 찾기 ----
             var net: Network? = null
             val netDeadline = System.currentTimeMillis() + 4_000L
             while (System.currentTimeMillis() < netDeadline && net == null && !isCancelled()) {
-                net = findP2pNetwork(glassesIp)
+                net = findP2pNetwork()
                 if (net == null) Thread.sleep(300L)
             }
-            if (net == null && !isCancelled()) net = requestP2pNetworkObject(glassesIp, 4_000L)
+            if (net == null && !isCancelled()) net = requestP2pNetworkObject(4_000L)
             if (net == null) {
                 lastError = "P2P 그룹은 형성됐지만 P2P 네트워크를 찾지 못함"
                 log("[안경 영상] P2P 네트워크 못 찾음 · ${wifiStateLine()}")
                 return null
             }
             log("[안경 영상] P2P 네트워크 선택: $net · ${describeNetwork(net)}")
-            // 안경 RTSP 서버(8554/554)에 P2P 네트워크로 TCP가 닿는지 미리 확인(진단용)
-            for (port in intArrayOf(8554, 554)) {
-                val ok = tcpProbe(net, glassesIp, port, 1_200)
-                log("[안경 영상] TCP 확인 $glassesIp:$port → ${if (ok) "응답" else "무응답"}")
-                if (ok) break
-            }
             return net
         }
 
@@ -920,30 +1127,28 @@ object GlassesLivePreview {
             "설명 실패"
         }
 
-        private fun isP2pCandidate(cm: ConnectivityManager, n: Network, glassesIp: String): Boolean {
+        private fun isP2pCandidate(cm: ConnectivityManager, n: Network): Boolean {
             val caps = cm.getNetworkCapabilities(n) ?: return false
             if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
             val lp = cm.getLinkProperties(n) ?: return false
             val iface = lp.interfaceName.orEmpty().lowercase()
             val addrs = lp.linkAddresses.mapNotNull { it.address?.hostAddress }
-            val prefix = glassesIp.substringBeforeLast('.', "")
             return iface.contains("p2p") || iface.contains("wfd") ||
-                addrs.any { it.startsWith("192.168.49.") } ||
-                (prefix.isNotBlank() && addrs.any { it.startsWith("$prefix.") })
+                addrs.any { it.startsWith("192.168.49.") }
         }
 
-        private fun findP2pNetwork(glassesIp: String): Network? {
+        private fun findP2pNetwork(): Network? {
             val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
             return try {
-                cm.allNetworks.firstOrNull { isP2pCandidate(cm, it, glassesIp) }
+                cm.allNetworks.firstOrNull { isP2pCandidate(cm, it) }
             } catch (_: Exception) {
                 null
             }
         }
 
         /** allNetworks에 P2P 네트워크가 안 보일 때: 인터넷 없는 Wi-Fi 네트워크를 잠깐 요청해 P2P 그룹을 잡는다(pikra 흐름). */
-        private fun requestP2pNetworkObject(glassesIp: String, timeoutMs: Long): Network? {
+        private fun requestP2pNetworkObject(timeoutMs: Long): Network? {
             val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -953,7 +1158,7 @@ object GlassesLivePreview {
             val found = arrayOfNulls<Network>(1)
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (found[0] == null && isP2pCandidate(cm, network, glassesIp)) {
+                    if (found[0] == null && isP2pCandidate(cm, network)) {
                         found[0] = network
                         latch.countDown()
                     }
@@ -974,24 +1179,6 @@ object GlassesLivePreview {
                     cm.unregisterNetworkCallback(cb)
                 } catch (_: Exception) {
                 }
-            }
-        }
-
-        private fun tcpProbe(net: Network, ip: String, port: Int, timeoutMs: Int): Boolean {
-            if (ip.isBlank()) return false
-            return try {
-                val s = net.socketFactory.createSocket()
-                try {
-                    s.connect(java.net.InetSocketAddress(ip, port), timeoutMs)
-                    true
-                } finally {
-                    try {
-                        s.close()
-                    } catch (_: Exception) {
-                    }
-                }
-            } catch (_: Exception) {
-                false
             }
         }
 
@@ -1039,6 +1226,13 @@ object GlassesLivePreview {
                     })
                 } catch (_: Exception) {
                 }
+                try {
+                    m.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {}
+                        override fun onFailure(reason: Int) {}
+                    })
+                } catch (_: Exception) {
+                }
                 removeGroupWithRetry(m, ch, 0)
             }
             val r = receiver
@@ -1053,6 +1247,7 @@ object GlassesLivePreview {
             groupFormed = false
             lastGroupInfo = null
             peers = emptyList()
+            discovering = false
         }
 
         private fun removeGroupWithRetry(m: WifiP2pManager, ch: WifiP2pManager.Channel, attempt: Int) {
@@ -1081,7 +1276,8 @@ object GlassesLivePreview {
         private val url: String,
         private val rotationDeg: Int,
         private val isCancelled: () -> Boolean,
-        private val log: (String) -> Unit
+        private val log: (String) -> Unit,
+        private val relay: LocalRtspRelay? = null
     ) {
         private val mainHandler = Handler(Looper.getMainLooper())
         private var mp: MediaPlayer? = null
@@ -1221,6 +1417,10 @@ object GlassesLivePreview {
 
         fun release() {
             released = true
+            try {
+                relay?.stop()
+            } catch (_: Exception) {
+            }
             val s = sink
             sink = null
             mainHandler.post {

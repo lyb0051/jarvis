@@ -50,6 +50,13 @@ object GlassesLink {
     private const val HEARTBEAT_INTERVAL_MS = 25_000L
     /** 0.6.4: 라이브(같이 보기) 중 0x45 [04 01] 하트비트 간격 — heycyan-ref LivePreviewManager 와 같다. */
     private const val LIVE_HEARTBEAT_INTERVAL_MS = 5_000L
+    /** 0.6.5: 라이브 하트비트 단일 세션 최대 유지 시간(안전 상한). 93분 폭주 재발 방지. */
+    private const val LIVE_HEARTBEAT_MAX_MS = 10 * 60_000L
+    /** 0.6.5: Wi-Fi 칩 온도(0x73 0x0B, ℃) 경고·중단 임계. */
+    private const val WIFI_TEMP_WARN_C = 55
+    /** 0.6.5: 안경 마이크(0x59) 활성 중 0x45 [07 01] 하트비트 간격·최대 유지 시간. */
+    private const val MIC_HEARTBEAT_INTERVAL_MS = 3_000L
+    private const val MIC_HEARTBEAT_MAX_MS = 10 * 60_000L
     private val RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
 
     /** HeyCyan 대기 하트비트(0x45) 프레임(빈 페이로드). */
@@ -57,6 +64,8 @@ object GlassesLink {
 
     /** 0.6.4: 라이브 하트비트 페이로드 [04 01] — Wi-Fi/라이브 모드(4) 유지용. */
     private val HEARTBEAT_PAYLOAD_LIVE = byteArrayOf(0x04, 0x01)
+    /** 0.6.5: 안경 마이크 하트비트 페이로드 [07 01] — 0x59 마이크 스트림(약 12~13초에 끊김) 유지용. */
+    private val HEARTBEAT_PAYLOAD_MIC = byteArrayOf(0x07, 0x01)
 
     // ---- 상태(어느 스레드에서 읽어도 되게 @Volatile) ----
     /** "disconnected" / "connecting" / "connected" */
@@ -99,12 +108,41 @@ object GlassesLink {
     @Volatile var lastControlReplyAt: Long = 0L
         private set
 
-    /** 0.6.4: 라이브(같이 보기) 중 5초마다 0x45 [04 01] 하트비트를 보낼지. */
+    /** 0.6.4: 라이브(같이 보기) 중 5초마다 0x45 [04 01] 하트비트를 보낼지. 0.6.5: 세션·상한 시간·온도 가드 추가. */
+    private val liveHeartbeatLock = Any()
     @Volatile private var liveHeartbeatActive: Boolean = false
+    private var liveHeartbeatSession: Int = 0
+    private var liveHeartbeatStartedAt: Long = 0L
     private var nextLiveHeartbeatAt: Long = 0L
     private var liveHeartbeatCount: Int = 0
+
+    /** 0.6.5: 안경 마이크(0x59) 활성 중 3초마다 0x45 [07 01] — 라이브 하트비트와 별개 타이머/상태. */
+    private val micHeartbeatLock = Any()
+    @Volatile private var micHeartbeatActive: Boolean = false
+    private var micHeartbeatSession: Int = 0
+    private var micHeartbeatStartedAt: Long = 0L
+    private var nextMicHeartbeatAt: Long = 0L
+    private var micHeartbeatCount: Int = 0
+
+    /** 0.6.5: 0x73 0x0B 온도(℃). -1 = 아직 못 받음. */
+    @Volatile var wifiTempC: Int = -1
+        private set
+    @Volatile var wifiTempAt: Long = 0L
+        private set
+    private var tempWarned: Boolean = false
     /** 0x73 0x0B(Wi-Fi 칩 온도, 3초마다) 원문 로그 제한 시각. */
     private var lastTempLogAt: Long = 0L
+    /** 0x45(하트비트 응답) 수신 로그 제한 시각 — 마이크 하트비트 3초 응답으로 로그가 덮이지 않게. */
+    private var lastHeartbeatRxLogAt: Long = 0L
+
+    /** 0.6.5: 0xFD(썸네일) 프레임 원문 콜백 — ble 스레드에서 불린다. */
+    @Volatile var onThumbnailFrame: ((frame: ByteArray) -> Unit)? = null
+    private var thumbnailRxCount: Int = 0
+    /** 0.6.5: 0x73 0x02(사진 찍힘) 알림 시각·횟수. */
+    @Volatile var photoReadyAt: Long = 0L
+        private set
+    @Volatile var photoReadyCount: Int = 0
+        private set
 
     private fun stamp(): String =
         java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.KOREA).format(java.util.Date())
@@ -328,6 +366,8 @@ object GlassesLink {
         serviceActive = false
         wantConnected = false
         supervising = false
+        setLiveHeartbeat(false, "서비스 종료")
+        setMicHeartbeat(false, "서비스 종료")
         mainHandler.removeCallbacks(superviseRunnable)
         bleHandler?.post { disconnectInternal("자비스 종료 — 안경 연결 해제") }
     }
@@ -406,37 +446,113 @@ object GlassesLink {
         if (connected && subscribed && family == FAMILY_HEYCYAN) {
             if (liveHeartbeatActive) {
                 // 0.6.4: 라이브 중 5초마다 0x45 [04 01]. (0.6.3 까지는 빈 0x45 를 25초마다 보냈다.)
-                if (now >= nextLiveHeartbeatAt) {
-                    nextLiveHeartbeatAt = now + LIVE_HEARTBEAT_INTERVAL_MS
-                    val w = hcWrite ?: return
-                    val frame = GlassesProtocols.heycyanFrame(0x45, HEARTBEAT_PAYLOAD_LIVE)
-                    liveHeartbeatCount++
-                    recordTx("라이브 하트비트(0x45 04 01)", frame)
-                    if (liveHeartbeatCount == 1 || liveHeartbeatCount % 6 == 1) {
-                        append("[안경] TX 0x45 라이브 하트비트 #$liveHeartbeatCount @${stamp()} · ${GlassesProtocols.toHex(frame)}")
+                // 0.6.5: 실제 라이브/사진 세션이 살아 있고, 상한 시간(10분)·온도(55℃) 안일 때만 보낸다.
+                val temp = wifiTempC
+                when {
+                    !GlassesLivePreview.status.value.isActive ->
+                        setLiveHeartbeat(false, "라이브 세션 비활성 — 자동 정지")
+                    liveHeartbeatStartedAt > 0L && now - liveHeartbeatStartedAt >= LIVE_HEARTBEAT_MAX_MS ->
+                        setLiveHeartbeat(false, "최대 유지 시간(${LIVE_HEARTBEAT_MAX_MS / 60_000}분) 초과 — 자동 정지")
+                    temp >= WIFI_TEMP_WARN_C ->
+                        setLiveHeartbeat(false, "Wi-Fi 칩 온도 ${temp}℃ — 고부하 중단")
+                    now >= nextLiveHeartbeatAt -> {
+                        nextLiveHeartbeatAt = now + LIVE_HEARTBEAT_INTERVAL_MS
+                        val w = hcWrite ?: return
+                        val frame = GlassesProtocols.heycyanFrame(0x45, HEARTBEAT_PAYLOAD_LIVE)
+                        liveHeartbeatCount++
+                        recordTx("라이브 하트비트(0x45 04 01)", frame)
+                        if (liveHeartbeatCount == 1 || liveHeartbeatCount % 6 == 1) {
+                            append("[안경] TX 0x45 라이브 하트비트 #$liveHeartbeatCount @${stamp()} · ${GlassesProtocols.toHex(frame)}")
+                        }
+                        enqueueOp(Op.Write(w, frame, "하트비트 0x45 04 01 #$liveHeartbeatCount"))
                     }
-                    enqueueOp(Op.Write(w, frame, "하트비트 0x45 04 01 #$liveHeartbeatCount"))
                 }
             } else if (now >= nextHeartbeatAt) {
                 nextHeartbeatAt = now + HEARTBEAT_INTERVAL_MS
                 val w = hcWrite ?: return
                 enqueueOp(Op.Write(w, FRAME_HEARTBEAT, "하트비트 0x45(대기)"))
             }
+            // 0.6.5: 안경 마이크(0x59) 활성 중에만 3초마다 0x45 [07 01] — 별개 타이머.
+            if (micHeartbeatActive) {
+                when {
+                    micHeartbeatStartedAt > 0L && now - micHeartbeatStartedAt >= MIC_HEARTBEAT_MAX_MS ->
+                        setMicHeartbeat(false, "최대 유지 시간(${MIC_HEARTBEAT_MAX_MS / 60_000}분) 초과 — 자동 정지")
+                    now >= nextMicHeartbeatAt -> {
+                        val w = hcWrite ?: return
+                        val frame = GlassesProtocols.heycyanFrame(0x45, HEARTBEAT_PAYLOAD_MIC)
+                        micHeartbeatCount++
+                        nextMicHeartbeatAt = now + MIC_HEARTBEAT_INTERVAL_MS
+                        recordTx("마이크 하트비트(0x45 07 01)", frame)
+                        if (micHeartbeatCount == 1 || micHeartbeatCount % 10 == 1) {
+                            append("[안경] TX 0x45 마이크 하트비트 #$micHeartbeatCount @${stamp()} · ${GlassesProtocols.toHex(frame)}")
+                        }
+                        enqueueOp(Op.Write(w, frame, "하트비트 0x45 07 01 #$micHeartbeatCount"))
+                    }
+                }
+            }
         }
     }
 
-    /** 0.6.4: 라이브(같이 보기) 동안 5초마다 0x45 [04 01] 하트비트를 보낸다. */
-    fun setLiveHeartbeat(active: Boolean) {
-        if (liveHeartbeatActive == active) return
-        liveHeartbeatActive = active
-        if (active) {
-            liveHeartbeatCount = 0
-            nextLiveHeartbeatAt = SystemClock.elapsedRealtime() + LIVE_HEARTBEAT_INTERVAL_MS
-            log("라이브 하트비트 0x45 [04 01] 시작 — 5초마다 전송")
-        } else {
-            nextLiveHeartbeatAt = 0L
-            log("라이브 하트비트 0x45 [04 01] 정지 — ${liveHeartbeatCount}회 전송")
+    /** 0.6.4: 라이브(같이 보기) 동안 5초마다 0x45 [04 01] 하트비트를 보낸다. 0.6.5: 사유 로그 + 상한/온도 가드. */
+    fun setLiveHeartbeat(active: Boolean, reason: String = "") {
+        synchronized(liveHeartbeatLock) {
+            if (liveHeartbeatActive == active) return
+            liveHeartbeatActive = active
+            if (active) {
+                liveHeartbeatSession++
+                liveHeartbeatStartedAt = SystemClock.elapsedRealtime()
+                liveHeartbeatCount = 0
+                nextLiveHeartbeatAt = liveHeartbeatStartedAt + LIVE_HEARTBEAT_INTERVAL_MS
+                log("라이브 하트비트 0x45 [04 01] 시작 — 5초마다 전송 (세션 #${liveHeartbeatSession} · 최대 ${LIVE_HEARTBEAT_MAX_MS / 60_000}분)")
+            } else {
+                nextLiveHeartbeatAt = 0L
+                liveHeartbeatStartedAt = 0L
+                val why = reason.ifBlank { "정지 요청" }
+                log("라이브 하트비트 0x45 [04 01] 정지 — ${liveHeartbeatCount}회 전송 (사유: $why)")
+            }
         }
+    }
+
+    fun isLiveHeartbeatActive(): Boolean = liveHeartbeatActive
+
+    /** 0.6.5: 안경 마이크 활성 중 3초마다 0x45 [07 01] 하트비트를 보낸다(라이브 하트비트와 별개). */
+    fun setMicHeartbeat(active: Boolean, reason: String = "") {
+        synchronized(micHeartbeatLock) {
+            if (micHeartbeatActive == active) return
+            micHeartbeatActive = active
+            if (active) {
+                micHeartbeatSession++
+                micHeartbeatStartedAt = SystemClock.elapsedRealtime()
+                micHeartbeatCount = 0
+                nextMicHeartbeatAt = micHeartbeatStartedAt + MIC_HEARTBEAT_INTERVAL_MS
+                log("마이크 하트비트 0x45 [07 01] 시작 — 3초마다 전송 (세션 #${micHeartbeatSession} · 최대 ${MIC_HEARTBEAT_MAX_MS / 60_000}분)")
+            } else {
+                nextMicHeartbeatAt = 0L
+                micHeartbeatStartedAt = 0L
+                val why = reason.ifBlank { "정지 요청" }
+                log("마이크 하트비트 0x45 [07 01] 정지 — ${micHeartbeatCount}회 전송 (사유: $why)")
+            }
+        }
+    }
+
+    fun isMicHeartbeatActive(): Boolean = micHeartbeatActive
+
+    /** 0.6.5: Wi-Fi 칩 온도가 임계(55℃) 이상인지. 라이브 세션 시작 때 resetWifiTemp()로 초기화한다. */
+    fun isWifiTempHigh(): Boolean = wifiTempC >= WIFI_TEMP_WARN_C
+
+    fun resetWifiTemp() {
+        wifiTempC = -1
+        wifiTempAt = 0L
+        tempWarned = false
+    }
+
+    /** 0.6.5: 마지막 0x41 응답 요약(종료 정리 로그용). */
+    fun lastControlSummary(): String =
+        if (lastControlReplyAt <= 0L) "없음"
+        else "mode=0x${"%02X".format(lastControlMode)} status=0x${"%02X".format(lastControlStatus)} @${stamp()}"
+
+    fun resetThumbnailLogCount() {
+        thumbnailRxCount = 0
     }
 
     private fun scheduleRetry(reason: String) {
@@ -488,6 +604,9 @@ object GlassesLink {
     }
 
     private fun disconnectInternal(reason: String) {
+        // 0.6.5: 연결이 끊기면 라이브·마이크 하트비트를 반드시 멈춘다(끊김 status=34 포함 모든 경로).
+        setLiveHeartbeat(false, "BLE 연결 끊김($reason)")
+        setMicHeartbeat(false, "BLE 연결 끊김($reason)")
         val g = gatt
         gatt = null
         bleHandler?.removeCallbacks(connectTimeoutRunnable)
@@ -692,6 +811,19 @@ object GlassesLink {
                 } catch (_: Exception) {
                 }
             }
+            0xFD -> {
+                // 0.6.5: BLE 썸네일(0xFD) — [BC FD len(2) crc(2) ?? total(2 LE) index(2 LE) data…]
+                thumbnailRxCount++
+                val total = if (value.size >= 11) u16le(value, 7) else -1
+                val index = if (value.size >= 11) u16le(value, 9) else -1
+                if (thumbnailRxCount <= 2 || thumbnailRxCount % 16 == 0) {
+                    append("[안경] 수신 0xFD(썸네일) #$thumbnailRxCount len=${value.size} total=$total index=$index hex=${hex.take(72)}")
+                }
+                try {
+                    onThumbnailFrame?.invoke(value)
+                } catch (_: Exception) {
+                }
+            }
             0x41 -> {
                 // 0.6.4: 0x41 수신 원문을 hex로 그대로 남긴다(다음 원인을 로그로 잡기 위해).
                 append("[안경] 수신 0x41 @${stamp()} hex=${hex.take(300)}")
@@ -754,17 +886,37 @@ object GlassesLink {
             }
             0x42 -> { /* 배터리 응답 — 지금은 사용 안 함 */ }
             0x45 -> {
-                // 0.6.4: 하트비트 응답 원문
-                append("[안경] 수신 0x45 @${stamp()} hex=${hex.take(120)}")
+                // 0.6.4: 하트비트 응답 원문. 0.6.5: 마이크 하트비트(3초) 응답까지 매번 찍으면 로그가 덮여 5초에 한 번만.
+                val rxNow = System.currentTimeMillis()
+                if (payload.isEmpty() || rxNow - lastHeartbeatRxLogAt >= 5_000L) {
+                    lastHeartbeatRxLogAt = rxNow
+                    append("[안경] 수신 0x45 @${stamp()} hex=${hex.take(120)}")
+                }
             }
             0x73 -> {
                 val type = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else -1
                 val notifyNow = System.currentTimeMillis()
                 if (type == 0x0B) {
                     // 0x0B = Wi-Fi 칩 온도(3초마다). 그대로 다 찍으면 150줄 기록을 덮으므로 10초에 한 번만 원문을 남긴다.
+                    // 0.6.5: 온도 임계(55℃) 감시 — 넘으면 경고 로그 + 라이브 하트비트 중단.
+                    if (payload.size >= 2) {
+                        val temp = payload[1].toInt() and 0xFF
+                        wifiTempC = temp
+                        wifiTempAt = notifyNow
+                        if (temp >= WIFI_TEMP_WARN_C) {
+                            if (!tempWarned) {
+                                tempWarned = true
+                                append("[안경] ⚠ Wi-Fi 칩 온도 ${temp}℃ — 높음(기준 ${WIFI_TEMP_WARN_C}℃) · 고부하 반복 재시도 중단")
+                                if (liveHeartbeatActive) setLiveHeartbeat(false, "온도 ${temp}℃")
+                            }
+                        } else if (temp <= WIFI_TEMP_WARN_C - 3) {
+                            tempWarned = false
+                        }
+                    }
                     if (notifyNow - lastTempLogAt >= 10_000L) {
                         lastTempLogAt = notifyNow
-                        append("[안경] 수신 0x73 0x0B(온도) @${stamp()} hex=${hex.take(120)}")
+                        val tText = if (payload.size >= 2) " ${payload[1].toInt() and 0xFF}℃" else ""
+                        append("[안경] 수신 0x73 0x0B(온도$tText) @${stamp()} hex=${hex.take(120)}")
                     }
                 } else {
                     append("[안경] 수신 0x73${if (type >= 0) " 0x" + "%02X".format(type) else ""} @${stamp()} hex=${hex.take(140)}")
@@ -776,6 +928,11 @@ object GlassesLink {
                         lastWifiIpAt = System.currentTimeMillis()
                         append("[안경] Wi-Fi IP 알림(0x73 08): $ip")
                     }
+                } else if (type == 0x02 && payload.size >= 1) {
+                    // 0.6.5: 사진 찍힘 알림(0x73 0x02) — BLE 0xFD 썸네일 요청의 시작 신호.
+                    photoReadyAt = System.currentTimeMillis()
+                    photoReadyCount++
+                    append("[안경] 사진 찍힘 알림(0x73 0x02) @${stamp()} hex=${hex.take(120)}")
                 } else if (payload.size >= 2 && type == 0x09) {
                     lastWifiErrorCode = payload[1].toInt() and 0xFF
                     lastWifiErrorAt = System.currentTimeMillis()
@@ -817,6 +974,9 @@ object GlassesLink {
     }
 
     private fun append(msg: String) = JarvisService.appendDiary(msg)
+
+    private fun u16le(data: ByteArray, offset: Int): Int =
+        (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
 
     // ---- GATT 작업 큐 ----
 
@@ -919,6 +1079,23 @@ object GlassesLink {
         return true
     }
 
+    /**
+     * 0.6.5: HeyCyan 임의 cmd 프레임(예: 0xFD 썸네일 패킷 요청)을 그대로 보낸다.
+     * 다른 BLE 명령(0x41)과 같은 쓰기 큐를 쓰며, 영상 연결(피어 검색·P2P) 중에는 보내지 않는다.
+     */
+    fun sendHeyCyanFrame(cmd: Int, payload: ByteArray, label: String, logTx: Boolean = true, videoCommand: Boolean = false): Boolean {
+        val w = hcWrite
+        if (!isConnected() || w == null) return false
+        if (videoBleHold && !videoCommand) return false
+        val frame = GlassesProtocols.heycyanFrame(cmd, payload)
+        recordTx(label, frame)
+        if (logTx) {
+            append("[안경] TX 0x${"%02X".format(cmd and 0xFF)} [${GlassesProtocols.toHex(payload)}] ($label) @${stamp()}")
+        }
+        enqueueOp(Op.Write(w, frame, "0x${"%02X".format(cmd and 0xFF)} $label"))
+        return true
+    }
+
     /** EyeVue 명령(cmd + payload) 프레임을 보낸다. 예: 0x57 00 (마이크 스트림 시작), 0x67 30 (라이브). */
     fun sendEyeVueCommand(cmd: Int, payload: ByteArray, label: String): Boolean {
         val w = evWrite
@@ -946,6 +1123,12 @@ object GlassesLink {
         lastWifiIpAt = 0L
         lastWifiSsidAt = 0L
         lastWifiErrorCode = -1
+        // 0.6.5: 이전 시도에서 남은 0x41/0x73 응답 시각도 비워 새 IP·SSID만 받도록 한다.
+        lastControlMode = -1
+        lastControlStatus = -1
+        lastControlReplyAt = 0L
+        lastWifiErrorAt = 0L
+        lastHeartbeatRxLogAt = 0L
     }
 
     fun familyLabel(): String = when (family) {

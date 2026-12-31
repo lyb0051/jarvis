@@ -39,8 +39,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -576,7 +578,8 @@ fun JarvisHomeScreen(lifecycleOwner: LifecycleOwner) {
             )
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            // 0.6.5: Android 15+ edge-to-edge — 상태 표시줄 아래로 내용이 들어가지 않게 상단 여백을 띄운다.
+            Box(modifier = Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
                 when (tab) {
                     0 -> HomeTab(
                         isRunning = isRunning,
@@ -943,7 +946,8 @@ private fun JarvisBottomBar(selected: Int, onSelect: (Int) -> Unit) {
         Triple(2, "설정", Icons.Default.Settings)
     )
     Surface(color = Stark.Deep, tonalElevation = 0.dp) {
-        Column {
+        // 0.6.5: 갤럭시 3버튼 내비게이션 바와 겹치지 않게 하단 시스템 바 높이만큼 띄운다(배경색은 그대로 아래까지 채움).
+        Column(modifier = Modifier.navigationBarsPadding()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

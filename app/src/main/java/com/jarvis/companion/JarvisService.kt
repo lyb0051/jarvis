@@ -201,6 +201,19 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private var glassesMicStartFamily = ""
     private var glassesMicStartWaitRunnable: Runnable? = null
 
+    /** 0.6.5: 안경 마이크(0x45 07 01) 하트비트 감시 — 0x59가 1.5초 끊기면 즉시 정지한다. */
+    private val micHeartbeatWatchdog = object : Runnable {
+        override fun run() {
+            if (!GlassesLink.isMicHeartbeatActive()) return
+            val idle = System.currentTimeMillis() - glassesStreamLastAt
+            if (!_isRunning.value || idle >= GLASSES_STREAM_IDLE_MS) {
+                GlassesLink.setMicHeartbeat(false, if (!_isRunning.value) "자비스 OFF" else "0x59 스트림 무응답(${idle}ms)")
+                return
+            }
+            mainHandler.postDelayed(this, 500L)
+        }
+    }
+
     /** 절전 대기 진입 예약 러너블(메인 스레드). */
     private val powerSaveRunnable = Runnable { checkPowerSaveStandby() }
 
@@ -666,6 +679,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         reactionInFlight = false
         if (GlassesLivePreview.isActive) GlassesLivePreview.stop(this, "자비스 OFF")
         sendGlassesMicStop("자비스 OFF")
+        GlassesLink.setLiveHeartbeat(false, "자비스 OFF")
+        GlassesLink.setMicHeartbeat(false, "자비스 OFF")
+        mainHandler.removeCallbacks(micHeartbeatWatchdog)
         powerSaveStandby = false
         glassesWakeTurnPending = false
         GlassesLink.onAudioPayload = null
@@ -876,6 +892,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
                             endLogged = true
                             mainHandler.post {
                                 appendDiary("[안경 마이크] 0x59 스트림 끊김 — 폰 마이크 듣기로 폴백")
+                                // 0.6.5: 스트림이 끊겼으니 마이크 하트비트(0x45 07 01)도 바로 정지
+                                GlassesLink.setMicHeartbeat(false, "0x59 스트림 끊김 — 폰 마이크 폴백")
                             }
                         }
                         return if (pcmBytes.size - pcmPos >= 2) copyOut(frame, size) else -1
@@ -1065,6 +1083,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private fun sendGlassesMicStop(reason: String) {
         cancelGlassesMicStartWait()
         glassesMicStartTriedAt = 0L
+        // 0.6.5: 안경 마이크 하트비트(0x45 07 01)는 정지 명령 경로에서 반드시 멈춘다.
+        GlassesLink.setMicHeartbeat(false, "정지 명령 ($reason)")
         if (!GlassesLink.isConnected()) return
         when (GlassesLink.family) {
             GlassesLink.FAMILY_EYEVUE ->
@@ -1080,6 +1100,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (payload.isEmpty()) return
         val now = System.currentTimeMillis()
         glassesStreamLastAt = now
+        // 0.6.5: 안경 마이크(0x59)가 살아 있는 동안만 0x45 [07 01] 3초 하트비트를 보낸다(라이브 하트비트와 별개).
+        if (GlassesLink.family == GlassesLink.FAMILY_HEYCYAN && !GlassesLink.isMicHeartbeatActive()) {
+            GlassesLink.setMicHeartbeat(true, "0x59 스트림 수신")
+            mainHandler.removeCallbacks(micHeartbeatWatchdog)
+            mainHandler.postDelayed(micHeartbeatWatchdog, 500L)
+        }
         // 말하는 중(TTS)·생각 중에는 스트림을 쌓지 않는다 — TTS 소리를 안경 마이크가 주워듣고 명령으로 오인식하지 않게.
         val speaking = _phase.value == JarvisState.SPEAKING || _phase.value == JarvisState.THINKING || replyStreamActive
         if (speaking) return
@@ -3639,6 +3665,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         unregisterMicYieldWatcher()
         mainHandler.removeCallbacksAndMessages(null)
         if (GlassesLivePreview.isActive) GlassesLivePreview.stop(this, "서비스 종료")
+        GlassesLink.setLiveHeartbeat(false, "서비스 종료")
+        GlassesLink.setMicHeartbeat(false, "서비스 종료")
+        mainHandler.removeCallbacks(micHeartbeatWatchdog)
         powerSaveStandby = false
         glassesWakeTurnPending = false
         GlassesLink.onAudioPayload = null

@@ -106,8 +106,14 @@ object GlassesLivePreview {
     private var lastPublishAt = 0L
     private var streamStartedAt = 0L
 
-    // 0.6.4: HeyCyan 전송 모드(0x41 02 01 04) 관련 — 정리 때 0x41 02 01 09 로 빠져나가고, 받은 SSID·비번을 핫스폿 단계에 넘긴다.
-    @Volatile private var heycyanTransferMode = false
+    // 0.6.6: 라이브 모드(0x41 02 01 14 01 / 14 02) 상태 — heycyan-ref HeyCyanLiveMode 규칙.
+    //  · 0x14 시작을 보냈으면 응답을 확인한 뒤 0x15 01 정지, 정지 뒤 늦은 0x14 수락이 오면 0x15 01 한 번 더.
+    //  · 0x04 전송 모드(0.6.4/0.6.5)는 0.6.6에서 더 이상 쓰지 않는다.
+    @Volatile private var heycyanLiveStarted = false
+    @Volatile private var heycyanLiveStartAt = 0L
+    @Volatile private var heycyanLiveStartAckedAt = 0L
+    @Volatile private var heycyanLiveStopSentAt = 0L
+    // 0.6.6: 14 02 핫스폿 응답으로 받은 SSID·비번(0xFD 실패 뒤 HTTP 사진 폴백 재연결용).
     @Volatile private var heycyanSsid = ""
     @Volatile private var heycyanPass = ""
 
@@ -156,8 +162,12 @@ object GlassesLivePreview {
             val gen = generation
             stopRequested = false
             activeProtocol = ""
-            heycyanTransferMode = false
+            heycyanLiveStarted = false
+            heycyanLiveStartAt = 0L
+            heycyanLiveStartAckedAt = 0L
+            heycyanLiveStopSentAt = 0L
             heycyanSsid = ""
+            heycyanPass = ""
             heycyanPass = ""
             lastPublishAt = 0L
             streamStartedAt = 0L
@@ -205,6 +215,10 @@ object GlassesLivePreview {
     }
 
     private fun fail(gen: Int, message: String) {
+        // 0.6.6: 실패로 끝날 때도 0x14 라이브를 보냈으면 0x15 01 정지 규칙을 지킨다.
+        if (activeProtocol == "heycyan" && heycyanLiveStarted) {
+            sendHeyCyanLiveStopAsync("공유 보기 실패 · $message")
+        }
         GlassesLink.setLiveHeartbeat(false, "공유 보기 실패")
         GlassesLink.onThumbnailFrame = null
         synchronized(lock) {
@@ -256,16 +270,12 @@ object GlassesLivePreview {
         if (sendProtocolStop) {
             when (proto) {
                 "heycyan" -> {
-                    log("정지 명령 전송 (HeyCyan 0x41 02 01 15 01)")
-                    GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x15, 0x01), "라이브 정지(HeyCyan)")
-                    if (heycyanTransferMode) {
-                        heycyanTransferMode = false
-                        log("전송 모드 종료 전송 (HeyCyan 0x41 02 01 09)")
-                        GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x09), "전송 모드 종료(HeyCyan 0x41 09)")
-                        // 0.6.5: 0x09 응답이 status=0xFF 여도 1초 뒤 정리 결과를 분명히 남긴다.
-                        mainHandler.postDelayed({
-                            log("전송 모드 종료 정리 확인 — 마지막 0x41 응답 ${GlassesLink.lastControlSummary()}")
-                        }, 1_000L)
+                    // 0.6.6: 0x14 라이브를 보냈으면 HeyCyanLiveMode 규칙대로 0x15 01 정지 — 응답을 기다렸다 보내고,
+                    // 정지 뒤 늦은 0x14 수락이 오면 0x15 01을 한 번 더 보낸다. 0x14를 보내지 않았으면 보내지 않는다.
+                    if (heycyanLiveStarted) {
+                        sendHeyCyanLiveStopAsync("정리 명령 · $reason")
+                    } else {
+                        log("HeyCyan 라이브 정지 생략 — 보낸 0x14 라이브 없음 ($reason)")
                     }
                     log("공유 보기 정리 완료 — 라이브 하트비트 정지 · Wi-Fi/P2P 자원 해제 ($reason)")
                 }
@@ -371,14 +381,76 @@ object GlassesLivePreview {
         GlassesLink.videoBleHold = true
         GlassesLink.resetWifiTemp()
         try {
-            // ---- 0.6.5 0단계: 시작 전 전송 모드 정리 (이전 세션이 남긴 '작업 중' 상태 해소) ----
-            log("HeyCyan 0.6.5 시작 — 전송 모드 정리 0x41 [02 01 09] 1회 @${clockText(System.currentTimeMillis())}")
+            // ---- 0.6.6 0단계: 직전 세션의 0x04 전송 모드가 남아 있을 가능성만 대비한 짧은 유휴 정리 ----
+            //  · 라이브 시작(0x14) 전에는 0x41 06(화질)·0x41 01(사진 촬영)을 절대 보내지 않는다 — 안경 카메라가 유휴여야 한다.
+            //  · 0x41 09 가 FF FF 여도 오류로 중단하지 않는다.
+            log("HeyCyan 0.6.6 시작 — 공식 라이브 모드(0x41 [02 01 14 01]) 최우선 @${clockText(System.currentTimeMillis())}")
+            val idleSeq = GlassesLink.controlReplySeq
             GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x09), "전송 모드 정리(0x41 09)", videoCommand = true)
-            Thread.sleep(1_200L)
+            Thread.sleep(600L)
+            if (GlassesLink.controlReplySeq > idleSeq && GlassesLink.lastControlMode == 0x09) {
+                log(
+                    "HeyCyan: 시작 전 0x41 09 정리 응답 — status=0x${"%02X".format(GlassesLink.lastControlStatus)}" +
+                        "(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) ${GlassesLink.currentWorkText(GlassesLink.lastControlCurrentWork)}" +
+                        (if (GlassesLink.lastControlStatus == 0xFF) " · 유휴 상태(무시하고 진행)" else "")
+                )
+            } else {
+                log("HeyCyan: 시작 전 0x41 09 응답 없음 — 유휴 상태로 보고 그대로 진행")
+            }
             if (cancelled(gen)) return "취소됨"
 
-            // ---- 0.6.5 1단계: 전송 모드 밖(유휴) — 새 사진 1장 촬영 + BLE 0xFD 썸네일 ----
+            // ---- 1단계: 공식 라이브 모드 0x41 [02 01 14 01] (Wi-Fi Direct) ----
+            val p2pOut = tryHeyCyanLiveWifiDirect(ctx, gen)
+            if (p2pOut.started) return null
+            if (cancelled(gen)) return "취소됨"
+            if (p2pOut.lowBattery) {
+                heycyanLiveStarted = false
+                cleanup(ctx, sendProtocolStop = false, reason = "배터리 부족 정리")
+                fail(gen, "안경 배터리가 부족해서 실시간 영상을 켤 수 없어요. 충전한 뒤 다시 시도해 주세요.")
+                return RESULT_REPORTED
+            }
+            if (p2pOut.tempHigh) {
+                stopHeyCyanLiveBlocking("온도 높음 정리", gen)
+                cleanup(ctx, sendProtocolStop = false, reason = "온도 높음 정리")
+                fail(gen, "안경 온도가 높아요(${GlassesLink.wifiTempC}℃). 잠시 식힌 뒤 다시 시도해 주세요.")
+                return RESULT_REPORTED
+            }
+            log("HeyCyan: 14 01 라이브(Wi-Fi Direct) 불발 — ${p2pOut.error}")
+            stopHeyCyanLiveBlocking("Wi-Fi Direct 불발 정리", gen)
+            cleanup(ctx, sendProtocolStop = false, reason = "Wi-Fi Direct 단계 정리")
+            activeProtocol = "heycyan"
+            GlassesLink.videoBleHold = true
+            if (cancelled(gen)) return "취소됨"
+
+            // ---- 2단계: 보조 라이브 0x41 [02 01 14 02] (글래스 핫스폿) 1회 ----
+            val hsOut = tryHeyCyanLiveHotspot(ctx, gen)
+            if (hsOut.started) return null
+            if (cancelled(gen)) return "취소됨"
+            if (hsOut.lowBattery) {
+                heycyanLiveStarted = false
+                cleanup(ctx, sendProtocolStop = false, reason = "배터리 부족 정리")
+                fail(gen, "안경 배터리가 부족해서 실시간 영상을 켤 수 없어요. 충전한 뒤 다시 시도해 주세요.")
+                return RESULT_REPORTED
+            }
+            if (hsOut.tempHigh) {
+                stopHeyCyanLiveBlocking("온도 높음 정리", gen)
+                cleanup(ctx, sendProtocolStop = false, reason = "온도 높음 정리")
+                fail(gen, "안경 온도가 높아요(${GlassesLink.wifiTempC}℃). 잠시 식힌 뒤 다시 시도해 주세요.")
+                return RESULT_REPORTED
+            }
+            log("HeyCyan: 14 02 라이브(핫스폿) 불발 — ${hsOut.error}")
+            stopHeyCyanLiveBlocking("핫스폿 불발 정리", gen)
+            cleanup(ctx, sendProtocolStop = false, reason = "핫스폿 단계 정리")
+            activeProtocol = "heycyan"
+            GlassesLink.videoBleHold = true
+            if (cancelled(gen)) return "취소됨"
+            // 0x15 01 정리가 끝난 유휴 상태 — 안경이 다음 제어 명령을 받을 짧은 틈.
+            Thread.sleep(250L)
+            if (cancelled(gen)) return "취소됨"
+
+            // ---- 3단계: 0xFD BLE 새 사진 폴백 (14 01·14 02 시도와 0x15 01 정리가 모두 끝난 유휴 상태에서만) ----
             setStage("안경에서 새 사진 찍는 중…")
+            log("HeyCyan: 라이브 14 01·14 02 모두 불발 → 유휴 상태에서 새 사진(0x41 01) + 0xFD 썸네일 폴백 @${clockText(System.currentTimeMillis())}")
             val shot = tryHeyCyanBlePhotoOnce(gen, qualitySent = false)
             if (cancelled(gen)) return "취소됨"
             if (shot != null) {
@@ -391,109 +463,60 @@ object GlassesLivePreview {
             }
             if (cancelled(gen)) return "취소됨"
 
-            // ---- 2단계: Wi-Fi Direct(P2P) — 0x41 [02 01 04] 전송 모드 ----
-            val p2pOut = tryHeyCyanP2pNetwork(ctx, gen)
+            // ---- 4단계: 0xFD 도 실패 → HTTP 사진 폴백(14 02 핫스폿 네트워크가 있으면). 예전 사진 기준선 차단은 그대로 ----
+            val httpErr = tryHeyCyanHttpPhotoFallbackAfterBle(ctx, gen)
+            if (httpErr == null) return null
+            if (httpErr == RESULT_REPORTED) return RESULT_REPORTED
             if (cancelled(gen)) return "취소됨"
-            if (p2pOut.net != null) {
-                GlassesLink.videoBleHold = false
-                if (p2pOut.openPorts.any { it in RTSP_PORTS }) {
-                    val urls = p2pUrls(p2pOut.ip, p2pOut.openPorts)
-                    val err = playUrls(ctx, gen, "HeyCyan", urls, rotationDeg = 0, net = p2pOut.net)
-                    if (err == null) return null
-                    log("HeyCyan: P2P 연결됐지만 재생 실패 — $err · 새 사진 확인으로 이어 시도")
-                }
-                val httpPort = pickHttpPort(p2pOut.openPorts) ?: 80
-                if (p2pOut.reachable || p2pOut.openPorts.isNotEmpty()) {
-                    log("HeyCyan: P2P HTTP 사진 확인 시도 — ${p2pOut.ip}:$httpPort (열린 포트 ${if (p2pOut.openPorts.isEmpty()) "없음" else p2pOut.openPorts.joinToString(",")})")
-                    val photoErr = tryHeyCyanPhotoFallback(ctx, gen, p2pOut.net, p2pOut.ip, httpPort, lastBleCaptureAt, lastBleCaptureReady)
-                    if (photoErr == null) return null
-                    if (photoErr == RESULT_REPORTED) return RESULT_REPORTED
-                    log("HeyCyan: P2P 사진 확인 실패 — $photoErr · 핫스폿 방식으로 한 번 더 시도")
-                } else {
-                    log("HeyCyan: P2P 안경 호스트 무응답 — 사진 확인 생략하고 핫스폿으로")
-                }
-            } else {
-                log("HeyCyan: P2P 방식 실패 — ${p2pOut.error}")
-            }
-            if (cancelled(gen)) return "취소됨"
-
-            // P2P 자원 정리(정지 명령은 아직 보내지 않는다 — 핫스폿으로 이어서 시도)
-            cleanup(ctx, sendProtocolStop = false, reason = "P2P 단계 정리")
-            activeProtocol = "heycyan"
-            GlassesLink.videoBleHold = true
-
-            // ---- 3단계: 핫스폿(안경 AP) — 0x41 [02 01 04 02] (전송 모드·핫스폿) ----
-            val hs = tryHeyCyanHotspotNetwork(ctx, gen)
-            if (cancelled(gen)) return "취소됨"
-            if (hs.net == null) {
-                return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 실패 — ${hs.error}"
-            }
-            GlassesLink.videoBleHold = false
-            var lastPlayErr = ""
-            for (ip in hs.ips) {
-                if (cancelled(gen)) return "취소됨"
-                if (GlassesLink.isWifiTempHigh()) break
-                // 0.6.5: 8554/554 확인 + 추가 포트(80, 8080 …) 짧은 스캔
-                val probe = probeRtspPorts(hs.net, ip, "핫스폿")
-                val extra = if (probe.reachable) scanExtraPorts(hs.net, ip, "핫스폿") else emptyList()
-                val allOpen = (probe.open + extra).distinct()
-                if (allOpen.any { it in RTSP_PORTS }) {
-                    val urls = ArrayList<String>()
-                    if (allOpen.contains(8554)) urls.add("rtsp://$ip:8554/ch0")
-                    if (allOpen.contains(554)) urls.add("rtsp://$ip:554/testH264VideoStreamer")
-                    for (port in allOpen) {
-                        if (port in RTSP_PORTS && port != 8554 && port != 554) {
-                            urls.add("rtsp://$ip:$port/ch0")
-                            urls.add("rtsp://$ip:$port/testH264VideoStreamer")
-                        }
-                    }
-                    val err = playUrls(ctx, gen, "HeyCyan(핫스폿)", urls, rotationDeg = 0, net = hs.net)
-                    if (err == null) return null
-                    lastPlayErr = "$ip:$err"
-                    continue
-                }
-                if (probe.reachable) {
-                    val httpPort = pickHttpPort(allOpen) ?: 80
-                    log("HeyCyan: 핫스폿 HTTP 사진 확인 시도 — $ip:$httpPort (열린 포트 ${if (allOpen.isEmpty()) "없음" else allOpen.joinToString(",")})")
-                    val photoErr = tryHeyCyanPhotoFallback(ctx, gen, hs.net, ip, httpPort, lastBleCaptureAt, lastBleCaptureReady)
-                    if (photoErr == null) return null
-                    if (photoErr == RESULT_REPORTED) return RESULT_REPORTED
-                    lastPlayErr = "$ip:$photoErr"
-                }
-            }
-            return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 연결됨(${hs.ips.joinToString(",")})이지만 영상·사진을 받지 못함${if (lastPlayErr.isNotBlank()) " ($lastPlayErr)" else ""}"
+            return "Wi-Fi Direct 실패 — ${p2pOut.error} · 핫스폿 실패 — ${hsOut.error} · 0xFD 사진 실패 · HTTP 사진 폴백 — $httpErr"
         } finally {
             GlassesLink.videoBleHold = false
         }
     }
 
-    /** TCP로 열려 있는 포트에 맞는 RTSP 주소를 먼저 시도한다. */
-    private fun p2pUrls(ip: String, openPorts: List<Int>): List<String> {
-        val out = ArrayList<String>()
-        if (openPorts.contains(8554)) out.add("rtsp://$ip:8554/ch0")
-        if (openPorts.contains(554)) out.add("rtsp://$ip:554/testH264VideoStreamer")
+    /** 0.6.6: 라이브 단계(14 01/14 02) 결과. */
+    private class LiveOutcome(
+        val started: Boolean = false,
+        val lowBattery: Boolean = false,
+        val tempHigh: Boolean = false,
+        val error: String = ""
+    )
+
+    /** 0.6.6: 0x14 라이브 시작 응답 결과. */
+    private class LiveStartResult(
+        val kind: Int,
+        val status: Int,
+        val work: Int,
+        val at: Long,
+        val gotIp: String,
+        val ssid: String,
+        val pass: String
+    )
+
+    /**
+     * 0.6.6 RTSP 주소 우선순위 — heycyan-ref LivePreviewManager 와 같다:
+     *  rtsp://<ip>:8554/ch0 최우선 → rtsp://<ip>:554/testH264VideoStreamer → 추가 경로(live, stream, video, h264, "") + 추가 포트.
+     */
+    private fun liveRtspUrls(ip: String, openPorts: List<Int>): List<String> {
+        val out = LinkedHashSet<String>()
+        val rtspPorts = ArrayList<Int>()
+        if (openPorts.contains(8554)) rtspPorts.add(8554)
+        if (openPorts.contains(554)) rtspPorts.add(554)
         for (port in openPorts) {
-            if (port in RTSP_PORTS && port != 8554 && port != 554) {
-                out.add("rtsp://$ip:$port/ch0")
-                out.add("rtsp://$ip:$port/testH264VideoStreamer")
+            if (port in RTSP_PORTS && port !in rtspPorts) rtspPorts.add(port)
+        }
+        if (rtspPorts.isEmpty()) {
+            rtspPorts.add(8554)
+            rtspPorts.add(554)
+        }
+        if (rtspPorts.contains(8554)) out.add("rtsp://$ip:8554/ch0")
+        if (rtspPorts.contains(554)) out.add("rtsp://$ip:554/testH264VideoStreamer")
+        for (port in rtspPorts) {
+            for (path in RTSP_STREAM_PATHS) {
+                out.add(if (path.isEmpty()) "rtsp://$ip:$port/" else "rtsp://$ip:$port/$path")
             }
         }
-        if (out.isEmpty()) {
-            out.add("rtsp://$ip:8554/ch0")
-            out.add("rtsp://$ip:554/testH264VideoStreamer")
-        }
-        return out
-    }
-
-    private class NetPhase(
-        val net: Network?,
-        val ip: String,
-        val ips: List<String>,
-        val error: String,
-        val openPorts: List<Int> = emptyList(),
-        val reachable: Boolean = false
-    ) {
-        constructor(net: Network?, ip: String, error: String) : this(net, ip, if (ip.isBlank()) emptyList() else listOf(ip), error)
+        return out.toList()
     }
 
     private fun clockText(ms: Long): String {
@@ -506,6 +529,7 @@ object GlassesLivePreview {
     //   · heycyan-ref HeyCyanPhotoCapture / HeyCyanThumbnailFrames:
     //     품질 0x41 [02 01 06 q q] → 250ms 뒤 셔터 0x41 [02 01 01] → 0x73 0x02(사진 찍힘) 알림
     //     → 0xFD 요청 [BC FD .. payload 01 <idx lo> <idx hi>] → 응답 [BC FD .. ?? total(2 LE) index(2 LE) data…]
+    //   0.6.6: 0x06 거절(FF FF) 무시 · 0x01 응답이 status=0x00/currentWork=0x06 이어도 0x73 0x02 를 5초 끝까지 대기
     // ------------------------------------------------------------------
 
     /** 유휴 상태에서 시도한 마지막 촬영 시각·사진 찍힘 확인 여부(HTTP 폴백의 기준선 판단용). */
@@ -522,21 +546,39 @@ object GlassesLivePreview {
             return null
         }
         if (!qualitySent) {
+            // 0.6.6: 화질 설정 0x41 06 은 FF FF 로 거절될 수 있다 — 결과만 로그로 남기고 무시한 뒤 400ms 뒤 0x41 01 단독 촬영.
             val q = 0x01 // heycyan-ref QUICK
+            val qSeq = GlassesLink.controlReplySeq
             GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x06, q.toByte(), q.toByte()), "사진 품질(0x41 06 Quick)", videoCommand = true)
-            Thread.sleep(250L)
+            Thread.sleep(400L)
             if (cancelled(gen)) return null
+            val qReply = if (GlassesLink.controlReplySeq > qSeq && GlassesLink.lastControlMode == 0x06) {
+                "status=0x${"%02X".format(GlassesLink.lastControlStatus)}(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) ${GlassesLink.currentWorkText(GlassesLink.lastControlCurrentWork)}"
+            } else "응답 없음"
+            log("0xFD 사진: 사진 품질(0x41 06 Quick) 결과 — $qReply · 무시하고 0x41 01 촬영 단독 진행")
         }
         val shutterAt = System.currentTimeMillis()
+        val seqBeforeShutter = GlassesLink.controlReplySeq
         if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x01), "새 사진 촬영(0x41 01)", videoCommand = true)) return null
         lastBleCaptureAt = shutterAt
         lastBleCaptureReady = false
+        var replyLogged = false
         val readyDeadline = shutterAt + 5_000L
         while (System.currentTimeMillis() < readyDeadline && !cancelled(gen)) {
             if (GlassesLink.photoReadyAt >= shutterAt) break
-            if (GlassesLink.lastControlReplyAt >= shutterAt && GlassesLink.lastControlMode == 0x01 && GlassesLink.lastControlStatus == 0x00) {
-                log("0xFD 사진: 촬영이 거부됨(mode=0x01 status=0x00 — 작업 중) — 0xFD 시도 생략")
-                return null
+            if (!replyLogged && GlassesLink.controlReplySeq > seqBeforeShutter && GlassesLink.lastControlMode == 0x01) {
+                replyLogged = true
+                val st = GlassesLink.lastControlStatus
+                val work = GlassesLink.lastControlCurrentWork
+                if (st == 0x01) {
+                    log("0xFD 사진: 촬영 수락(status=0x01) — 0x73 0x02(사진 찍힘) 기다리는 중")
+                } else if (st == 0x00) {
+                    // 0.6.5 버그 수정: status=0x00 & currentWork=0x06(카메라)은 '거부'가 아니라 '지금 찍는 중'이다.
+                    //  0.6.5 는 여기서 바로 0xFD 를 생략해 버렸지만, 실기에서는 2.02초 뒤 0x73 0x02 가 도착했다.
+                    log("0xFD 사진: 촬영 응답 status=0x00 · ${GlassesLink.currentWorkText(work)} — 작업 중. 0xFD 시도 생략하지 않고 0x73 0x02(사진 찍힘)를 5초 끝까지 기다림")
+                } else {
+                    log("0xFD 사진: 촬영 응답 status=0x${"%02X".format(st)}(${GlassesLink.controlStatusText(st)}) · ${GlassesLink.currentWorkText(work)} — 0x73 0x02 대기 계속")
+                }
             }
             Thread.sleep(100L)
         }
@@ -743,157 +785,104 @@ object GlassesLivePreview {
     }
 
     /**
-     * 0.6.5 HeyCyan P2P 1단계 — 전송 모드 0x41 [02 01 04] 우선(피크라 2026-12-26 실기 성공 경로).
-     *
-     *  ① discoverPeers 먼저 → ② BLE 0x41 [02 01 04] → 응답 02 01 04 01 <ssidLen LE16> <passLen LE16> <SSID> <비번>
-     *  (status 0x01 = 수락) → ③ 안경 IP(0x73 08 / 0x41 dataType 3 폴) → ④ 피어(W630_<MAC>) → 그룹 연결 → 포트 확인.
-     *  0.6.5: 응답 대기 13.5초(실기 9초 응답) · P2P 대역(192.168.49.x) 밖 잔재 IP 배제 · 0x14 는 전송 모드 밖에서만 1회.
+     * 0.6.6 HeyCyan 라이브 1단계 — 공식 실시간 라이브 모드 0x41 [02 01 14 01] (Wi-Fi Direct).
+     * heycyan-ref LivePreviewManager + HeyCyanLiveMode 순서 그대로:
+     *  ① discoverPeers 먼저(라이브 중 0x0F 재설정 금지 — 탐색 타임아웃 재설정 없음)
+     *  ② 라이브 하트비트 0x45 [04 01] 시작(10분 상한·55℃ 가드·모든 종료 경로 정지는 GlassesLink 가 유지)
+     *  ③ 0x41 [02 01 14 01] → 최대 8초 응답 대기(0x8A 저배터리 · 0x00 작업 중 · 0xFF 거절 · 무응답 규칙)
+     *  ④ 시작 350ms 뒤부터 0x41 [02 03] IP 폴(첫 회 + 6회마다/500ms) · IP를 받으면 즉시 중단
+     *  ⑤ W630_* 피어 → WPS PBC 연결 → P2P 대역(192.168.49.x) 안 IP 만 인정 → 포트 확인 → RTSP 재생
+     *  ⑥ 정지 규칙: 0x14 를 보냈으면 응답 확인 뒤 0x15 01, 정지 뒤 늦은 0x14 수락이면 0x15 01 한 번 더.
      */
-    private fun tryHeyCyanP2pNetwork(ctx: Context, gen: Int): NetPhase {
+    private fun tryHeyCyanLiveWifiDirect(ctx: Context, gen: Int): LiveOutcome {
         setStage("안경 Wi-Fi Direct(P2P) 피어 찾는 중…")
         val p = P2pSession(ctx, ::log)
         synchronized(lock) { p2p = p }
         if (!p.begin()) {
-            return NetPhase(null, "", "P2P 시작 실패 — ${p.lastError.ifBlank { "피어 검색을 켜지 못함" }}")
+            return LiveOutcome(error = "P2P 시작 실패 — ${p.lastError.ifBlank { "피어 검색을 켜지 못함" }}")
         }
-        // 0.6.5: 0x41 04 전송 직전 이전 Wi-Fi IP·SSID 캐시 초기화 (핫스폿 잔재 IP 배제)
         GlassesLink.clearWifiInfo()
         heycyanSsid = ""
         heycyanPass = ""
         val t0 = System.currentTimeMillis()
-        log("HeyCyan 0.6.5 방식 시도 — ① P2P 피어 검색 먼저 켬 · ② BLE 0x41 [02 01 04] 전송 모드 @${clockText(t0)}")
-        GlassesLink.setLiveHeartbeat(true, "전송 모드 0x04")
-        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x04), "전송 모드 시작(HeyCyan 0x41 04)", videoCommand = true)) {
-            return NetPhase(null, "", "BLE 명령 전송 실패")
-        }
-        heycyanTransferMode = true
+        if (!GlassesLink.isConnected()) return LiveOutcome(error = "BLE 명령 전송 실패 — 안경 연결 없음")
+        log("HeyCyan 0.6.6 라이브 — ① P2P 피어 검색 먼저 시작(0x0F 재설정 금지) · ② 라이브 하트비트 0x45 [04 01] · ③ BLE 0x41 [02 01 14 01] @${clockText(t0)}")
+        GlassesLink.setLiveHeartbeat(true, "라이브 0x14 01")
 
-        // ---- 0x04 응답(SSID·비번 / status) 기다리기: 0.6.5 6.5초 → 13.5초 (실기 9초 응답, 조기 0x14 자기 충돌 제거) ----
-        setStage("안경 Wi-Fi 정보 기다리는 중…")
-        var ssid = ""
-        var pass = ""
-        var replyMode = -1
-        var replyStatus = -1
-        var resent4 = false
-        val replyDeadline = t0 + 13_500L
-        while (System.currentTimeMillis() < replyDeadline && !cancelled(gen)) {
-            if (GlassesLink.lastControlReplyAt >= t0 && GlassesLink.lastControlMode == 0x04) {
-                replyMode = GlassesLink.lastControlMode
-                replyStatus = GlassesLink.lastControlStatus
+        val start = startHeyCyanLive(p, gen, byteArrayOf(0x02, 0x01, 0x14, 0x01), "라이브 시작(HeyCyan 0x41 14 01)", hotspot = false)
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
+        when (start.kind) {
+            START_LOW_BATTERY -> {
+                heycyanLiveStarted = false
+                return LiveOutcome(lowBattery = true, error = "안경 배터리 부족(0x8A)")
             }
-            if (GlassesLink.lastWifiSsidAt >= t0 && GlassesLink.wifiSsid.isNotBlank()) {
-                ssid = GlassesLink.wifiSsid
-                pass = GlassesLink.wifiPass
-                break
+            START_TEMP -> return LiveOutcome(tempHigh = true, error = "안경 온도 높음(${GlassesLink.wifiTempC}℃)")
+            START_SEND_FAIL -> return LiveOutcome(error = "BLE 명령 전송 실패")
+            START_TIMEOUT -> {
+                // HeyCyanLiveMode: 무응답(NO_ANSWER)이어도 stop 은 남는다 — 0x15 01 정지 뒤 다음 단계로.
+                log("HeyCyan: 0x14 01 응답이 두 번 모두 없음(NO_ANSWER) — HeyCyanLiveMode 정지 규칙대로 0x15 01 정리하고 다음 단계로")
+                stopHeyCyanLiveBlocking("무응답 정리", gen)
+                return LiveOutcome(error = "0x14 01 라이브 시작 무응답(2회 · 각 8초)")
             }
-            if (GlassesLink.isWifiTempHigh()) break
-            if (!resent4 && replyMode < 0 && System.currentTimeMillis() - t0 >= 4_000L) {
-                resent4 = true
-                log("HeyCyan: 0x41 [02 01 04] 응답이 4초 동안 없음 → 4바이트 형식 0x41 [02 01 04 01] 한 번 더 @${clockText(System.currentTimeMillis())}")
-                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x04, 0x01), "전송 모드(Wi-Fi Direct 형식 0x41 04 01)", videoCommand = true)
+            START_BUSY -> {
+                log("HeyCyan: 0x14 01 가 두 번 모두 작업 중 응답(${GlassesLink.currentWorkText(start.work)}) — 정지 0x15 01 정리 뒤 다음 단계로")
+                stopHeyCyanLiveBlocking("작업 중 정리", gen)
+                return LiveOutcome(error = "0x14 01 작업 중 응답(2회 · ${GlassesLink.currentWorkText(start.work)})")
             }
-            Thread.sleep(100L)
         }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
-        val replyMs = System.currentTimeMillis() - t0
-        if (ssid.isNotBlank()) {
-            heycyanSsid = ssid
-            heycyanPass = pass
-            log("HeyCyan: 0x04 응답 수신 — mode=0x${"%02X".format(replyMode)} status=0x${"%02X".format(replyStatus)}(수락 기준=0x01) · SSID=$ssid · 비번 ${if (pass.isBlank()) "없음" else "받음"} (${replyMs}ms)")
-        } else {
-            val modeText = if (replyMode < 0) "응답 없음" else "mode=0x${"%02X".format(replyMode)} status=0x${"%02X".format(replyStatus)}"
-            log("HeyCyan: 0x04 전송 모드에서 SSID를 받지 못함 — $modeText (${replyMs}ms)")
-        }
+        // START_ACCEPTED(0x01 수락) 또는 START_REFUSED(0xFF 등): 그대로 피어·IP 관찰 계속
+        val refused = start.kind == START_REFUSED
+        var ip = start.gotIp
 
-        // ---- 0.6.5: 0x04 불발 → 0x09로 모드를 정리한 뒤 '전송 모드 밖(유휴)'에서 0x14 01을 1회 시도하고 원문을 기록 ----
-        if (ssid.isBlank() && replyStatus != 0x01) {
-            log("HeyCyan: 0x04 불발 → 전송 모드 정리 0x41 [02 01 09] 후 유휴에서 0x41 [02 01 14 01] 1회 시도 @${clockText(System.currentTimeMillis())}")
-            GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x09), "전송 모드 종료(HeyCyan 0x41 09)", videoCommand = true)
-            heycyanTransferMode = false
-            GlassesLink.setLiveHeartbeat(false, "0x04 불발 — 전송 모드 정리")
-            Thread.sleep(1_500L)
-            if (cancelled(gen)) return NetPhase(null, "", "취소됨")
-            val fbAt = System.currentTimeMillis()
-            GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x14, 0x01), "라이브 시작 보조(HeyCyan 0x41 14 01)", videoCommand = true)
-            val fbDeadline = fbAt + 4_800L
-            var fbReplied = false
-            while (System.currentTimeMillis() < fbDeadline && !cancelled(gen)) {
-                if (GlassesLink.lastWifiSsidAt >= fbAt && GlassesLink.wifiSsid.isNotBlank()) {
-                    ssid = GlassesLink.wifiSsid
-                    pass = GlassesLink.wifiPass
-                    log("HeyCyan: 0x14 보조 경로로 Wi-Fi 정보 수신 — SSID=$ssid")
-                    break
-                }
-                if (GlassesLink.lastControlReplyAt >= fbAt && GlassesLink.lastControlMode == 0x14 && !fbReplied) {
-                    fbReplied = true
-                    // status=0xFF(거절/무응답)여도 대기 후 뒤따라오는 0x73 08 IP·Wi-Fi 정보를 마저 기록한다.
-                    log("HeyCyan: 0x14 보조 응답 — mode=0x14 status=0x${"%02X".format(GlassesLink.lastControlStatus)} (${System.currentTimeMillis() - fbAt}ms) · 대기 후 반응 확인 계속")
-                }
-                Thread.sleep(100L)
-            }
-            val ipAfter = if (GlassesLink.lastWifiIpAt >= fbAt) GlassesLink.wifiIp else "없음"
-            log("HeyCyan: 0x14 시도 결과 — SSID ${if (ssid.isBlank()) "없음" else ssid} · 마지막 0x41 응답 ${GlassesLink.lastControlSummary()} · 그 뒤 IP 알림 $ipAfter")
-        }
-
-        // ---- 안경 IP 폴(0x41 02 03) — 0x73 08 알림도 GlassesLink가 받는다 ----
-        var nextIpPoll = 0L
-        var bandPrefix = ""
-        fun ipTick() {
+        // ---- 피어 찾기: 0x0F 재설정 없이(라이브 중 금지) 남은 시간만 더 기다린다 ----
+        val peerWaitMs = if (refused) 4_000L else 14_000L
+        var lastIpPoll = 0L
+        val peer = p.waitForPeer(GlassesLink.deviceName, GlassesLink.deviceMac, peerWaitMs, { cancelled(gen) }) {
+            // IP 폴은 1.5초에 한 번, IP를 받으면 중단(로그 도배 방지)
             val now = System.currentTimeMillis()
-            val cur = GlassesLink.wifiIp
-            val gotUsable = GlassesLink.lastWifiIpAt >= t0 && cur.isNotBlank() &&
-                (bandPrefix.isBlank() || cur.startsWith(bandPrefix))
-            // IP를 이미 받았으면 더 폴하지 않는다(0x41 응답 2줄이 매번 쌓여 로그를 덮지 않게).
-            if (!gotUsable && now >= nextIpPoll) {
-                nextIpPoll = now + 1_500L
+            if (ip.isBlank() && now - lastIpPoll >= 1_500L) {
+                lastIpPoll = now
                 GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)", videoCommand = true, logTx = false)
             }
+            if (ip.isBlank() && GlassesLink.lastWifiIpAt >= t0 && GlassesLink.wifiIp.isNotBlank()) {
+                ip = GlassesLink.wifiIp
+                log("HeyCyan: 피어를 기다리는 중 안경 IP 수신 $ip · IP 폴 중단")
+            }
         }
-        ipTick()
-
-        // ---- 피어 찾기(피어가 0개이면 0x0F 재설정 뒤 재검색) ----
-        var peer = p.waitForPeer(GlassesLink.deviceName, GlassesLink.deviceMac, 14_000L, { cancelled(gen) }, ssid) { ipTick() }
-        if (peer == null && !cancelled(gen)) {
-            val resetAt = System.currentTimeMillis()
-            log("[안경 영상] P2P 피어를 못 찾음 — 안경 P2P 재설정 0x41 02 01 0F 전송 @${clockText(resetAt)} (${p.statsLine()})")
-            GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x0F), "P2P 재설정(HeyCyan 0x41 0F)", videoCommand = true)
-            Thread.sleep(1_200L)
-            p.restartDiscovery()
-            peer = p.waitForPeer(GlassesLink.deviceName, GlassesLink.deviceMac, 12_000L, { cancelled(gen) }, ssid) { ipTick() }
-        }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
         if (peer == null) {
-            return NetPhase(
-                null, "",
-                "안경 피어를 찾지 못함 (${p.wifiStateLine()} · ${p.statsLine()} · 마지막 discover 오류 ${p.discoverError.ifBlank { "없음" }} · requestPeers 실패 ${p.peerRequestFailures}회)"
-            )
+            val ipNote = if (GlassesLink.lastWifiIpAt >= t0 && GlassesLink.wifiIp.isNotBlank()) " · 받은 IP ${GlassesLink.wifiIp}" else " · IP 없음"
+            return LiveOutcome(error = "안경 피어를 찾지 못함 (${p.wifiStateLine()} · ${p.statsLine()} · 마지막 discover 오류 ${p.discoverError.ifBlank { "없음" }} · requestPeers 실패 ${p.peerRequestFailures}회$ipNote)")
         }
-        log(
-            "[안경 영상] P2P 피어 선택: ${peer.deviceName.ifBlank { "(이름없음)" }} / ${peer.deviceAddress} (status=${peer.status}) · ${p.statsLine()}"
-        )
+        log("[안경 영상] P2P 피어 선택: ${peer.deviceName.ifBlank { "(이름없음)" }} / ${peer.deviceAddress} (status=${peer.status}) · ${p.statsLine()}")
 
         val net = p.connect(peer, 20_000L) { cancelled(gen) }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
-        if (net == null) return NetPhase(null, "", "Wi-Fi Direct 그룹 실패 — ${p.lastError.ifBlank { "그룹이 형성되지 않음" }}")
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
+        if (net == null) return LiveOutcome(error = "Wi-Fi Direct 그룹 실패 — ${p.lastError.ifBlank { "그룹이 형성되지 않음" }}")
         synchronized(lock) { p2pNet = net }
 
-        // ---- 0.6.5: P2P 그룹 대역(예: 192.168.49.x) 안의 IP만 안경 IP로 인정. 다른 대역 잔재 IP(192.168.31.1 등)는 배제 ----
+        // ---- P2P 그룹 대역(예: 192.168.49.x) 안의 IP만 안경 IP로 인정. 다른 대역 잔재 IP(192.168.31.1 등)는 배제 ----
         val gw = gatewayIp(ctx, net)
         val localP2p = localIpv4(ctx, net)
-        bandPrefix = subnetPrefix(localP2p.ifBlank { gw })
-        if (bandPrefix.isBlank()) bandPrefix = "192.168.49."
+        val bandPrefix = subnetPrefix(localP2p.ifBlank { gw }).ifBlank { "192.168.49." }
         log("HeyCyan: P2P 그룹 연결됨 · 폰 주소=${localP2p.ifBlank { "-" }} · 게이트웨이=${gw.ifBlank { "-" }} · 안경 IP 대역=$bandPrefix")
-        var ip = ""
         val ignoredIps = LinkedHashSet<String>()
         var ignoredLogged = false
+        var bandIp = if (ip.startsWith(bandPrefix)) ip else ""
+        if (ip.isNotBlank() && bandIp.isBlank() && ignoredIps.add(ip) && !ignoredLogged) {
+            ignoredLogged = true
+            log("HeyCyan: P2P 대역($bandPrefix) 밖의 IP $ip 는 무시 — 이전 핫스폿 잔재로 봄")
+        }
         val ipDeadline = System.currentTimeMillis() + 6_000L
-        while (!cancelled(gen)) {
+        var lastPoll = 0L
+        while (bandIp.isBlank() && System.currentTimeMillis() < ipDeadline && !cancelled(gen)) {
+            val now = System.currentTimeMillis()
             val cur = GlassesLink.wifiIp
             if (GlassesLink.lastWifiIpAt >= t0 && cur.isNotBlank()) {
                 if (cur.startsWith(bandPrefix)) {
-                    if (cur != ip) {
-                        if (ip.isNotBlank()) log("HeyCyan: 새 P2P IP 도착 → TCP/HTTP 대상 즉시 교체 $ip → $cur")
-                        ip = cur
+                    if (cur != bandIp) {
+                        if (bandIp.isNotBlank()) log("HeyCyan: 새 P2P IP 도착 → TCP/HTTP 대상 즉시 교체 $bandIp → $cur")
+                        bandIp = cur
                         break
                     }
                 } else if (ignoredIps.add(cur) && !ignoredLogged) {
@@ -901,95 +890,370 @@ object GlassesLivePreview {
                     log("HeyCyan: P2P 대역($bandPrefix) 밖의 IP $cur 는 무시 — 이전 핫스폿 잔재로 봄")
                 }
             }
-            if (System.currentTimeMillis() >= ipDeadline) break
-            ipTick()
-            Thread.sleep(150L)
+            if (now - lastPoll >= 1_500L) {
+                lastPoll = now
+                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)", videoCommand = true, logTx = false)
+            }
+            Thread.sleep(100L)
         }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
-        if (ip.isBlank()) {
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
+        if (bandIp.isBlank()) {
             log("HeyCyan: P2P 그룹은 형성됐지만 대역($bandPrefix) 안에 안경 IP 없음 — 무시한 IP=${ignoredIps.joinToString(",").ifBlank { "없음" }} · 게이트웨이=$gw")
-            return NetPhase(null, "", "P2P 그룹은 형성됐지만 안경 IP를 받지 못함")
+            return LiveOutcome(error = "P2P 그룹은 형성됐지만 안경 IP를 받지 못함 (대역 $bandPrefix · 무시한 IP ${ignoredIps.joinToString(",").ifBlank { "없음" }})")
         }
-        log("HeyCyan: P2P 네트워크 연결됨 · 안경 IP=$ip")
+        log("HeyCyan: P2P 네트워크 연결됨 · 안경 IP=$bandIp")
 
-        // ---- 0.6.5: 포트 확인 — 8554/554 + 추가 포트(80, 8080 …) 짧은 스캔. 전송 모드(0x04) 안에서 0x14 재요청은 하지 않는다 ----
-        if (GlassesLink.isWifiTempHigh()) return NetPhase(null, "", "안경 온도 높음(${GlassesLink.wifiTempC}℃) — 중단")
-        val probe = probeRtspPorts(net, ip, "P2P")
+        // ---- 포트 확인 + RTSP 재생 ----
+        if (GlassesLink.isWifiTempHigh()) return LiveOutcome(tempHigh = true, error = "안경 온도 높음(${GlassesLink.wifiTempC}℃)")
+        val probe = probeRtspPorts(net, bandIp, "P2P")
         var openPorts = probe.open
         if (probe.reachable) {
-            openPorts = (openPorts + scanExtraPorts(net, ip, "P2P")).distinct()
+            openPorts = (openPorts + scanExtraPorts(net, bandIp, "P2P")).distinct()
         }
-        if (openPorts.isEmpty()) {
-            log("HeyCyan: P2P 연결됨($ip)이지만 8554/554 및 추가 포트 모두 닫혀 있음 (호스트 ${if (probe.reachable) "응답" else "무응답"})")
-            return NetPhase(net, ip, emptyList(), "P2P 연결됨($ip)이지만 열린 포트 없음", emptyList(), probe.reachable)
+        val rtspOpen = openPorts.filter { it in RTSP_PORTS }
+        if (rtspOpen.isEmpty()) {
+            log("HeyCyan: P2P 연결됨($bandIp)이지만 RTSP 포트(8554/554 등)가 열려 있지 않음 — 열린 포트 ${if (openPorts.isEmpty()) "없음" else openPorts.joinToString(",")} (호스트 ${if (probe.reachable) "응답" else "무응답"})")
+            return LiveOutcome(error = "P2P 연결됨($bandIp)이지만 RTSP 포트 없음 (열린 포트 ${if (openPorts.isEmpty()) "없음" else openPorts.joinToString(",")})")
         }
-        return NetPhase(net, ip, emptyList(), "", openPorts, true)
+        GlassesLink.videoBleHold = false
+        val urls = liveRtspUrls(bandIp, openPorts)
+        log("HeyCyan: P2P RTSP 재생 시도 — 열린 포트 ${rtspOpen.joinToString(",")} · 주소 후보 ${urls.size}개 (${urls.take(3).joinToString(" → ")}${if (urls.size > 3) " → …" else ""})")
+        val err = playUrls(ctx, gen, "HeyCyan", urls, rotationDeg = 0, net = net)
+        if (err == null) return LiveOutcome(started = true)
+        return LiveOutcome(error = "P2P RTSP 재생 실패 — $err")
     }
 
     /**
-     * 0.6.4 HeyCyan 핫스폿(안경 AP) 3단계 — 0x41 [02 01 04 02] (전송 모드·핫스폿).
-     * 0.6.3 에서 쓰던 0x41 [02 01 14 02] 는 이 안경이 status=0xFF 로 거절했다.
-     * 응답에 SSID·비번이 오면 WifiNetworkSpecifier(ApSession)로 잡는다. 8초 안에 새 응답이 없으면
-     * P2P 단계에서 받아 둔 SSID·비번으로 한 번 시도한다.
+     * 0.6.6 보조 라이브 2단계 — 안경 핫스폿 0x41 [02 01 14 02] 1회 시험 (heycyan-ref HeyCyanCommands.LIVE_START_HOTSPOT).
+     *  · 14 01(Wi-Fi Direct)이 피어·IP·RTSP를 못 열면 0x15 01 정리 뒤 유휴 상태에서 1회만 보낸다.
+     *  · 응답 원문 hex 와 HeyCyanControlReply.liveHotspot 형식(SSID/비번 포함 여부)을 로그로 남긴다.
+     *  · SSID·비번이 오면 핫스폿에 붙어 8554/554 + 추가 포트 스캔 뒤 RTSP 재생.
      */
-    private fun tryHeyCyanHotspotNetwork(ctx: Context, gen: Int): NetPhase {
-        setStage("안경 핫스폿 연결 시도 중…")
+    private fun tryHeyCyanLiveHotspot(ctx: Context, gen: Int): LiveOutcome {
+        setStage("안경 핫스폿 라이브 시도 중…")
         GlassesLink.clearWifiInfo()
+        heycyanSsid = ""
+        heycyanPass = ""
         val sentAt = System.currentTimeMillis()
-        log("HeyCyan: 전송 모드·핫스폿 시작 — BLE 0x41 [02 01 04 02] 전송 @${clockText(sentAt)}")
-        GlassesLink.setLiveHeartbeat(true, "전송 모드 0x04 02")
-        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x04, 0x02), "전송 모드·핫스폿 시작(HeyCyan 0x41 04 02)", videoCommand = true)) {
-            return NetPhase(null, "", "BLE 명령 전송 실패")
-        }
-        heycyanTransferMode = true
-        var ssid = ""
-        var pass = ""
-        val waitDeadline = System.currentTimeMillis() + 8_000L
-        while (System.currentTimeMillis() < waitDeadline && !cancelled(gen)) {
-            if (GlassesLink.lastWifiSsidAt >= sentAt && GlassesLink.wifiSsid.isNotBlank()) {
-                ssid = GlassesLink.wifiSsid
-                pass = GlassesLink.wifiPass
-                break
+        if (!GlassesLink.isConnected()) return LiveOutcome(error = "BLE 명령 전송 실패 — 안경 연결 없음")
+        log("HeyCyan 0.6.6 보조 — 유휴 상태에서 핫스폿 라이브 0x41 [02 01 14 02] 1회 시도 @${clockText(sentAt)}")
+        GlassesLink.setLiveHeartbeat(true, "라이브 0x14 02 (핫스폿)")
+        val start = startHeyCyanLive(null, gen, byteArrayOf(0x02, 0x01, 0x14, 0x02), "라이브 시작·핫스폿(HeyCyan 0x41 14 02)", hotspot = true)
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
+        when (start.kind) {
+            START_LOW_BATTERY -> {
+                heycyanLiveStarted = false
+                return LiveOutcome(lowBattery = true, error = "안경 배터리 부족(0x8A)")
             }
-            if (GlassesLink.isWifiTempHigh()) break
-            Thread.sleep(150L)
+            START_TEMP -> return LiveOutcome(tempHigh = true, error = "안경 온도 높음(${GlassesLink.wifiTempC}℃)")
+            START_SEND_FAIL -> return LiveOutcome(error = "BLE 명령 전송 실패")
         }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        val ssid = start.ssid
+        val pass = start.pass
+        val raw = GlassesLink.lastControlReplyHex.ifBlank { "없음" }
+        log(
+            "HeyCyan: 0x14 02 시도 결과 — status=0x${"%02X".format(start.status)}(${GlassesLink.controlStatusText(start.status)}) · " +
+                "${GlassesLink.currentWorkText(start.work)} · liveHotspot 형식 SSID/비번 ${if (ssid.isBlank()) "없음(미포함)" else "포함(SSID=$ssid · 비번 ${if (pass.isBlank()) "없음" else "받음"})"} · 원문 hex=$raw"
+        )
         if (ssid.isBlank()) {
-            if (heycyanSsid.isNotBlank()) {
-                ssid = heycyanSsid
-                pass = heycyanPass
-                log("HeyCyan: 핫스폿 응답(SSID·비번)이 8초 안에 없음 — P2P 단계에서 받은 SSID=$ssid 로 한 번 시도")
-            } else {
-                log("HeyCyan: 핫스폿 응답(SSID·비번)을 8초 안에 받지 못함")
-                return NetPhase(null, "", "핫스폿 SSID 응답 없음(8초)")
-            }
-        } else {
-            log("HeyCyan: 핫스폿 정보 수신 — SSID=$ssid · 비번 ${if (pass.isNotBlank()) "받음" else "없음"} (${System.currentTimeMillis() - sentAt}ms)")
+            return LiveOutcome(error = "0x14 02 응답에 SSID·비번 없음 (status=0x${"%02X".format(start.status)} · ${GlassesLink.currentWorkText(start.work)})")
         }
-        if (pass.isBlank()) pass = "123456789"
+        heycyanSsid = ssid
+        heycyanPass = pass
+        val wifiPass = pass.ifBlank { "123456789" }
         setStage("안경 핫스폿 연결 중… ($ssid)")
         val ap = ApSession(ctx, ::log)
         synchronized(lock) { apSession = ap }
-        // W630 은 Wi-Fi Direct(위 1단계)로 붙는 기종이라 AP 시도는 짧게(12초)만 기다린다.
-        val net = ap.connect(ssid, pass, 12_000L) { cancelled(gen) }
-        if (cancelled(gen)) return NetPhase(null, "", "취소됨")
+        val net = ap.connect(ssid, wifiPass, 12_000L) { cancelled(gen) }
+        if (cancelled(gen)) return LiveOutcome(error = "취소됨")
         if (net == null) {
             log("HeyCyan: 핫스폿 연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
-            return NetPhase(null, "", "핫스폿 AP 연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
+            return LiveOutcome(error = "핫스폿 AP 연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
         }
         synchronized(lock) { apNet = net }
         val gw = gatewayIp(ctx, net)
-        // 0.6.5: 후보 IP 중복 제거 — 0x73 08 IP 와 게이트웨이를 먼저, 그 다음 대체 후보.
         val candidates = LinkedHashSet<String>()
-        if (GlassesLink.wifiIp.isNotBlank()) candidates.add(GlassesLink.wifiIp)
+        if (GlassesLink.lastWifiIpAt >= sentAt && GlassesLink.wifiIp.isNotBlank()) candidates.add(GlassesLink.wifiIp)
         if (gw.isNotBlank()) candidates.add(gw)
         for (fallback in listOf("192.168.4.1", "192.168.43.1", "192.168.169.1")) candidates.add(fallback)
         val list = candidates.toList()
         log("HeyCyan: 핫스폿 연결됨 (SSID=$ssid) · 안경 IP 후보=${list.joinToString(",")} (게이트웨이=$gw)")
-        return NetPhase(net, "", list, "")
+        GlassesLink.videoBleHold = false
+        var lastPlayErr = ""
+        for (ip in list) {
+            if (cancelled(gen)) return LiveOutcome(error = "취소됨")
+            if (GlassesLink.isWifiTempHigh()) return LiveOutcome(tempHigh = true, error = "안경 온도 높음(${GlassesLink.wifiTempC}℃)")
+            val probe = probeRtspPorts(net, ip, "핫스폿")
+            val extra = if (probe.reachable) scanExtraPorts(net, ip, "핫스폿") else emptyList()
+            val allOpen = (probe.open + extra).distinct()
+            val rtspOpen = allOpen.filter { it in RTSP_PORTS }
+            if (rtspOpen.isNotEmpty()) {
+                val urls = liveRtspUrls(ip, allOpen)
+                log("HeyCyan: 핫스폿 RTSP 재생 시도 $ip — 열린 포트 ${allOpen.joinToString(",")} · 주소 후보 ${urls.size}개")
+                val err = playUrls(ctx, gen, "HeyCyan(핫스폿)", urls, rotationDeg = 0, net = net)
+                if (err == null) return LiveOutcome(started = true)
+                lastPlayErr = "$ip:$err"
+            } else if (probe.reachable) {
+                log("HeyCyan: 핫스폿 연결됨($ip)이지만 RTSP 포트 없음 — 열린 포트 ${if (allOpen.isEmpty()) "없음" else allOpen.joinToString(",")}")
+                lastPlayErr = "$ip:RTSP 포트 없음 (열린 포트 ${if (allOpen.isEmpty()) "없음" else allOpen.joinToString(",")})"
+            }
+            if (probe.reachable) break // 응답한 호스트가 안경이다 — 나머지 대체 후보는 더 찔러 보지 않는다
+        }
+        return LiveOutcome(error = "핫스폿 연결됨(${list.joinToString(",")})이지만 영상·사진을 받지 못함${if (lastPlayErr.isNotBlank()) " ($lastPlayErr)" else ""}")
     }
 
+    /**
+     * 0.6.6: 0x14 라이브 시작(+응답 대기·IP 폴·피어 감시). heycyan-ref HeyCyanLiveMode 규칙:
+     *  · 0x8A 저배터리 → 중단(정지할 것 없음).
+     *  · status=0x00 + currentWork 0x01/0x02/0x04/0x06 같은 작업 중 응답 → 0x73 0x02(사진 찍힘)나 최대 2.5초 대기 후 1회만 재시도.
+     *  · 0xFF 등 거절 응답 → 원문 hex·currentWork 를 로그에 남기고, 남은 8초 창 동안 IP 폴·피어 감시(재대기 없음).
+     *  · 무응답(8초) → 0x15 01 정리 → 2초 대기 → 1회 재시도. 두 번 다 무응답이면 NO_ANSWER.
+     *  · 시작 350ms 뒤 첫 0x41 [02 03] IP 폴, 이후 500ms 간격 중 6회마다, IP를 받으면 즉시 중단.
+     *  · hotspot=true(14 02)는 1회만 시도하고 SSID·비번이 올 때까지 응답 창을 유지한다.
+     */
+    private fun startHeyCyanLive(
+        p: P2pSession?,
+        gen: Int,
+        command: ByteArray,
+        label: String,
+        hotspot: Boolean
+    ): LiveStartResult {
+        var attempt = 0
+        var last = LiveStartResult(START_TIMEOUT, -1, -1, 0L, "", "", "")
+        while (attempt < 2 && !cancelled(gen)) {
+            attempt++
+            val sentAt = System.currentTimeMillis()
+            heycyanLiveStarted = true
+            heycyanLiveStartAt = sentAt
+            heycyanLiveStartAckedAt = 0L
+            val seqBefore = GlassesLink.controlReplySeq
+            if (!GlassesLink.sendHeyCyanControl(command, if (attempt == 1) label else "$label 재시도", videoCommand = true)) {
+                return LiveStartResult(START_SEND_FAIL, -1, -1, sentAt, "", "", "")
+            }
+            if (attempt == 1) setStage(if (hotspot) "안경 핫스폿 라이브 켜는 중…" else "안경 실시간 카메라 켜는 중…")
+
+            val replyDeadline = sentAt + LIVE_START_REPLY_MS
+            var kind = START_TIMEOUT
+            var st = -1
+            var work = -1
+            var replyAt = 0L
+            var gotIp = ""
+            var gotSsid = ""
+            var gotPass = ""
+            var pollCount = 0
+            var nextPollAt = sentAt + 350L
+            var lastPeerReq = 0L
+
+            while (System.currentTimeMillis() < replyDeadline && !cancelled(gen)) {
+                val now = System.currentTimeMillis()
+                if (GlassesLink.isWifiTempHigh()) { kind = START_TEMP; break }
+
+                // ---- 0x8A 저배터리 응답 ----
+                if (GlassesLink.lowBatteryAt >= sentAt) {
+                    kind = START_LOW_BATTERY
+                    st = 0
+                    work = 0x8A
+                    replyAt = GlassesLink.lowBatteryAt
+                    log("HeyCyan: 라이브 시작 응답 — 배터리 부족(0x8A) @${clockText(replyAt)} · 안경 배터리가 부족해 라이브를 켤 수 없음")
+                    break
+                }
+
+                // ---- 0x14 응답 (dataType 1, workType 0x14) ----
+                if (kind == START_TIMEOUT && GlassesLink.controlReplySeq > seqBefore && GlassesLink.lastControlMode == 0x14) {
+                    st = GlassesLink.lastControlStatus
+                    work = GlassesLink.lastControlCurrentWork
+                    replyAt = GlassesLink.lastControlReplyAt
+                    heycyanLiveStartAckedAt = replyAt
+                    kind = when (st) {
+                        0x01 -> START_ACCEPTED
+                        0x00 -> START_BUSY
+                        else -> START_REFUSED
+                    }
+                    log(
+                        "HeyCyan: ${if (hotspot) "0x14 02" else "0x14 01"} 응답 — status=0x${"%02X".format(st)}(${GlassesLink.controlStatusText(st)}) · " +
+                            "${GlassesLink.currentWorkText(work)} (${now - sentAt}ms) · 원문 ${GlassesLink.lastControlReplyHex.take(160)}"
+                    )
+                    if (kind == START_ACCEPTED && !hotspot) {
+                        // 수락(0x01) — 응답을 받았다. 안경 IP·피어는 이어지는 단계에서 계속 기다린다.
+                        break
+                    }
+                    if (kind == START_REFUSED) {
+                        log(
+                            "HeyCyan: 0x14 ${if (hotspot) "02" else "01"} 응답이 수락(0x01)이 아님 — status=0x${"%02X".format(st)}" +
+                                "${if (st == 0xFF) "(거절/무응답)" else ""} · ${GlassesLink.currentWorkText(work)} · " +
+                                "펌웨어가 별도 응답 없이 IP/P2P/핫스폿을 여는지 남은 시간 동안 IP 폴·피어 감시 계속"
+                        )
+                    }
+                }
+
+                // ---- 안경 IP 수신: 받으면 즉시 IP 폴 중단(로그 도배 방지) ----
+                val curIp = GlassesLink.wifiIp
+                if (gotIp.isBlank() && GlassesLink.lastWifiIpAt >= sentAt && curIp.isNotBlank()) {
+                    gotIp = curIp
+                    log("HeyCyan: 라이브 시작 뒤 안경 IP 수신 $gotIp (${now - sentAt}ms) — IP 폴 중단")
+                }
+
+                // ---- 핫스폿 SSID·비번 수신 ----
+                if (hotspot && GlassesLink.lastWifiSsidAt >= sentAt && GlassesLink.wifiSsid.isNotBlank()) {
+                    gotSsid = GlassesLink.wifiSsid
+                    gotPass = GlassesLink.wifiPass
+                    log("HeyCyan: 0x14 02 응답에 핫스폿 SSID·비번 수신 — SSID=$gotSsid · 비번 ${if (gotPass.isBlank()) "없음" else "받음"} (${now - sentAt}ms)")
+                    break
+                }
+
+                // ---- IP 폴(0x41 [02 03]): 시작 350ms 뒤 첫 회, 이후 500ms 간격 중 6회마다 ----
+                if (gotIp.isBlank() && now >= nextPollAt) {
+                    if (pollCount == 0 || pollCount % 6 == 0) {
+                        GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x03), "IP 요청(HeyCyan 0x41 02 03)", videoCommand = true, logTx = false)
+                    }
+                    pollCount++
+                    nextPollAt = now + 500L
+                }
+
+                // ---- 피어 감시(관찰) ----
+                if (p != null && now - lastPeerReq >= 1_000L) {
+                    lastPeerReq = now
+                    p.refreshPeers()
+                }
+
+                // ---- 작업 중 응답: 0x73 0x02(사진 찍힘)나 최대 2.5초 대기 뒤 재시도 판단 ----
+                if (kind == START_BUSY && (GlassesLink.photoReadyAt >= sentAt || now - sentAt >= 2_500L)) {
+                    log("HeyCyan: 0x14 시작 응답이 작업 중(status=0x00 · ${GlassesLink.currentWorkText(work)}) — ${if (GlassesLink.photoReadyAt >= sentAt) "0x73 0x02(사진 찍힘) 확인" else "2.5초 대기"} 뒤 재시도 판단")
+                    break
+                }
+                if (kind == START_REFUSED && gotIp.startsWith("192.168.49.")) break
+                Thread.sleep(50L)
+            }
+            if (cancelled(gen)) return LiveStartResult(START_TIMEOUT, -1, -1, sentAt, gotIp, gotSsid, gotPass)
+            last = LiveStartResult(kind, st, work, replyAt, gotIp, gotSsid, gotPass)
+
+            if (kind == START_LOW_BATTERY || kind == START_TEMP || kind == START_SEND_FAIL) return last
+            if (hotspot) return last // 14 02 는 1회만 시도
+
+            if (attempt == 1) {
+                when (kind) {
+                    START_ACCEPTED -> return last
+                    START_REFUSED -> return last // 명시적 FF 거절 — 쓸데없는 8초 재대기 없이 바로 다음 단계로
+                    START_BUSY -> continue      // 0x73 0x02/2.5초 대기 완료 — 1회만 재시도
+                    else -> {                   // START_TIMEOUT — HeyCyanLiveMode: 0x15 정리 → 2초 대기 → 1회 재시도
+                        log("HeyCyan: 0x14 ${if (hotspot) "02" else "01"} 응답 없음(8초) — HeyCyanLiveMode 규칙대로 0x15 01 정리 → 2초 대기 → 1회 재시도")
+                        stopHeyCyanLiveBlocking("응답 없음 1차 정리", gen)
+                        for (i in 0 until 20) {
+                            if (cancelled(gen)) break
+                            Thread.sleep(100L)
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        return last
+    }
+
+    /** 0.6.6: 0x15 01 정지 — 응답을 기다릴 수 있는 작업 스레드용. 정지 뒤 늦은 0x14 수락이 오면 0x15 01을 한 번 더 보낸다. */
+    private fun stopHeyCyanLiveBlocking(reason: String, gen: Int) {
+        if (!heycyanLiveStarted) {
+            log("HeyCyan 정지 생략 — 보낸 0x14 라이브 없음 ($reason)")
+            return
+        }
+        heycyanLiveStarted = false
+        heycyanLiveStopSentAt = System.currentTimeMillis()
+        val seqBefore = GlassesLink.controlReplySeq
+        log("정지 명령 전송 (HeyCyan 0x41 02 01 15 01 · $reason)")
+        GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x15, 0x01), "라이브 정지(HeyCyan)", videoCommand = true)
+        var waited = 0L
+        var lateHandled = false
+        while (waited < LIVE_STOP_REPLY_MS && !cancelled(gen)) {
+            Thread.sleep(100L)
+            waited += 100L
+            if (GlassesLink.controlReplySeq > seqBefore) {
+                when (GlassesLink.lastControlMode) {
+                    0x15 -> {
+                        log("HeyCyan: 라이브 정지 응답 확인 — status=0x${"%02X".format(GlassesLink.lastControlStatus)}(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) ${GlassesLink.currentWorkText(GlassesLink.lastControlCurrentWork)} (${waited}ms)")
+                        return
+                    }
+                    0x14 -> if (!lateHandled) {
+                        lateHandled = true
+                        log("HeyCyan: 정지 뒤 늦은 0x14 응답 수신(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) — 0x41 [02 01 15 01] 한 번 더 전송")
+                        GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x15, 0x01), "라이브 정지 재전송(HeyCyan)", videoCommand = true)
+                    }
+                }
+            }
+        }
+        log("HeyCyan: 라이브 정지 응답 대기 끝(${waited}ms) — 마지막 0x41 응답 ${GlassesLink.lastControlSummary()}")
+    }
+
+    /** 0.6.6: 0x15 01 정지 — 화면 스레드(중지 버튼·실패 정리)용. 응답 확인은 2초 뒤 메인 핸들러에서 한다. */
+    private fun sendHeyCyanLiveStopAsync(reason: String) {
+        if (!heycyanLiveStarted) return
+        heycyanLiveStarted = false
+        heycyanLiveStopSentAt = System.currentTimeMillis()
+        val seqBefore = GlassesLink.controlReplySeq
+        log("정지 명령 전송 (HeyCyan 0x41 02 01 15 01 · $reason)")
+        GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x15, 0x01), "라이브 정지(HeyCyan)", videoCommand = true)
+        mainHandler.postDelayed({
+            val changed = GlassesLink.controlReplySeq > seqBefore
+            val mode = GlassesLink.lastControlMode
+            if (changed && mode == 0x15) {
+                log("HeyCyan: 라이브 정지 응답 확인 — status=0x${"%02X".format(GlassesLink.lastControlStatus)}(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) ${GlassesLink.currentWorkText(GlassesLink.lastControlCurrentWork)}")
+            } else if (changed && mode == 0x14) {
+                log("HeyCyan: 정지 뒤 늦은 0x14 응답 수신(${GlassesLink.controlStatusText(GlassesLink.lastControlStatus)}) — 0x41 [02 01 15 01] 한 번 더 전송")
+                GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x15, 0x01), "라이브 정지 재전송(HeyCyan)", videoCommand = true)
+            } else {
+                log("HeyCyan: 라이브 정지 응답 없음 — 마지막 0x41 응답 ${GlassesLink.lastControlSummary()}")
+            }
+        }, 2_000L)
+    }
+
+    /**
+     * 0.6.6: 0xFD BLE 썸네일도 실패했을 때의 HTTP 사진 폴백.
+     * 14 02 핫스폿 응답으로 받아 둔 SSID·비번이 있으면 그 핫스폿에 다시 붙어, 기존
+     * tryHeyCyanPhotoFallback(기존 사진 기준선·촬영 시각 필터)으로 새 사진만 확인한다.
+     * 핫스폿 정보가 없으면 네트워크가 없으므로 생략한다(기준선 차단은 그대로 유지).
+     */
+    private fun tryHeyCyanHttpPhotoFallbackAfterBle(ctx: Context, gen: Int): String? {
+        val ssid = heycyanSsid
+        if (ssid.isBlank()) {
+            log("HeyCyan(사진): HTTP 사진 폴백 생략 — 핫스폿 정보(SSID) 없음 (0xFD 실패)")
+            return "네트워크 없음(핫스폿 정보 없음)"
+        }
+        setStage("실시간 영상이 안 열려 새 사진 확인 중…")
+        log("HeyCyan(사진): HTTP 사진 폴백 — 14 02 핫스폿 정보(SSID=$ssid)로 다시 연결 시도")
+        val wifiPass = heycyanPass.ifBlank { "123456789" }
+        val ap = ApSession(ctx, ::log)
+        synchronized(lock) { apSession = ap }
+        val net = ap.connect(ssid, wifiPass, 12_000L) { cancelled(gen) }
+        if (cancelled(gen)) return "취소됨"
+        if (net == null) {
+            log("HeyCyan(사진): HTTP 사진 폴백 핫스폿 재연결 실패 — ${ap.lastError.ifBlank { "시간 초과" }}")
+            return "핫스폿 재연결 실패"
+        }
+        synchronized(lock) { apNet = net }
+        val gw = gatewayIp(ctx, net)
+        val candidates = LinkedHashSet<String>()
+        if (GlassesLink.wifiIp.isNotBlank()) candidates.add(GlassesLink.wifiIp)
+        if (gw.isNotBlank()) candidates.add(gw)
+        for (fallback in listOf("192.168.4.1", "192.168.43.1", "192.168.169.1")) candidates.add(fallback)
+        GlassesLink.videoBleHold = false
+        var lastErr = ""
+        for (ip in candidates) {
+            if (cancelled(gen)) return "취소됨"
+            if (GlassesLink.isWifiTempHigh()) break
+            val probe = probeRtspPorts(net, ip, "핫스폿")
+            val extra = if (probe.reachable) scanExtraPorts(net, ip, "핫스폿") else emptyList()
+            val allOpen = (probe.open + extra).distinct()
+            if (probe.reachable || allOpen.isNotEmpty()) {
+                val httpPort = pickHttpPort(allOpen) ?: 80
+                log("HeyCyan: 핫스폿 HTTP 사진 확인 시도 — $ip:$httpPort (열린 포트 ${if (allOpen.isEmpty()) "없음" else allOpen.joinToString(",")})")
+                val photoErr = tryHeyCyanPhotoFallback(ctx, gen, net, ip, httpPort, lastBleCaptureAt, lastBleCaptureReady)
+                if (photoErr == null) return null
+                if (photoErr == RESULT_REPORTED) return RESULT_REPORTED
+                lastErr = "$ip:$photoErr"
+                break
+            }
+        }
+        return lastErr.ifBlank { "핫스폿 네트워크에서 HTTP 서버 응답 없음" }
+    }
     private class PortProbe(val open: List<Int>, val reachable: Boolean)
 
     /** 8554 / 554 TCP 확인 — 포트마다 결과를 로그로 남기고 열린 포트·호스트 도달 여부를 돌려준다. */
@@ -1372,7 +1636,9 @@ object GlassesLivePreview {
                 session.release()
                 continue
             }
-            val ok = session.awaitFirstFrame(12_000L)
+            // 0.6.6: RTSP 주소 후보가 여러 개(8554/ch0 → 554/testH264 → 추가 경로·추가 포트)라
+            //  첫 주소는 12초, 이후는 6초로 줄여 잘못된 경로에서 시간을 덜 쓴다.
+            val ok = session.awaitFirstFrame(if (url == urls.first()) 12_000L else 6_000L)
             if (relay == null) NetRouter.unbind(ctx)
             if (cancelled(gen)) {
                 session.release()
@@ -1561,6 +1827,9 @@ object GlassesLivePreview {
 
         fun statsLine(): String =
             "검색 시작 ${discoverStarts}회 · 정지 ${discoverStops}회 · BUSY ${discoverBusy}회 · 실패 ${discoverFailures}회"
+
+        /** 0.6.6: 라이브 시작 관찰 중 피어를 주기적으로 새로 읽는다. */
+        fun refreshPeers() = requestPeers()
 
         private fun p2pReason(reason: Int): String = when (reason) {
             WifiP2pManager.ERROR -> "ERROR"
@@ -2228,6 +2497,20 @@ object GlassesLivePreview {
 
     /** 0.6.5: 이미 화면에 실패를 보고했음을 알리는 반환값(다른 계열로 이어 시도하지 않는다). */
     private const val RESULT_REPORTED = "__reported__"
+    /** 0.6.6: 0x14 라이브 시작 응답 대기 — heycyan-ref HeyCyanLiveMode.START_REPLY_MS 와 같은 8초. */
+    private const val LIVE_START_REPLY_MS = 8_000L
+    /** 0.6.6: 0x15 정지 응답 대기 — heycyan-ref HeyCyanLiveMode.STOP_REPLY_MS 와 같은 2초. */
+    private const val LIVE_STOP_REPLY_MS = 2_000L
+    /** 0.6.6: 0x14 응답 종류. */
+    private const val START_TIMEOUT = 0
+    private const val START_ACCEPTED = 1
+    private const val START_REFUSED = 2
+    private const val START_BUSY = 3
+    private const val START_LOW_BATTERY = 4
+    private const val START_TEMP = 5
+    private const val START_SEND_FAIL = 6
+    /** 0.6.6: RTSP 스트림 경로 후보 — heycyan-ref LivePreviewManager.STREAM_PATHS 와 같다. */
+    private val RTSP_STREAM_PATHS = listOf("ch0", "testH264VideoStreamer", "live", "stream", "video", "h264", "")
     /** 0.6.5: RTSP/스트림 후보 포트 · HTTP 후보 포트 · 추가 스캔 포트. */
     private val RTSP_PORTS = listOf(8554, 554, 8555, 5543, 5544)
     private val HTTP_PORTS = listOf(80, 8080, 8081, 8088, 5000, 7070, 1935)

@@ -54,6 +54,8 @@ object GlassesLink {
     private const val LIVE_HEARTBEAT_MAX_MS = 10 * 60_000L
     /** 0.6.5: Wi-Fi 칩 온도(0x73 0x0B, ℃) 경고·중단 임계. */
     private const val WIFI_TEMP_WARN_C = 55
+    /** 0.6.6: GATT 쓰기 시작 실패 로그를 다시 남기는 최소 간격(첫 실패는 즉시, 이후 5분마다 1줄). */
+    private const val GATT_WRITE_FAIL_LOG_INTERVAL_MS = 5 * 60_000L
     /** 0.6.5: 안경 마이크(0x59) 활성 중 0x45 [07 01] 하트비트 간격·최대 유지 시간. */
     private const val MIC_HEARTBEAT_INTERVAL_MS = 3_000L
     private const val MIC_HEARTBEAT_MAX_MS = 10 * 60_000L
@@ -106,6 +108,18 @@ object GlassesLink {
     @Volatile var lastControlStatus: Int = -1
         private set
     @Volatile var lastControlReplyAt: Long = 0L
+        private set
+    /** 0.6.6: 0x41 응답의 바이트 5(currentWork, 작업 중 코드). 없으면 -1. */
+    @Volatile var lastControlCurrentWork: Int = -1
+        private set
+    /** 0.6.6: 0x41 dataType 1 응답이 하나 올 때마다 +1 — 새 응답이 왔는지 구분하는 용도. */
+    @Volatile var controlReplySeq: Long = 0L
+        private set
+    /** 0.6.6: 마지막 0x41 dataType 1 응답의 원문 hex(14 01/14 02 응답 로그용). */
+    @Volatile var lastControlReplyHex: String = ""
+        private set
+    /** 0.6.6: 0x8A 저배터리 응답이 온 시각(ms). 라이브 시작 중이면 이 시각으로 감지한다. */
+    @Volatile var lowBatteryAt: Long = 0L
         private set
 
     /** 0.6.4: 라이브(같이 보기) 중 5초마다 0x45 [04 01] 하트비트를 보낼지. 0.6.5: 세션·상한 시간·온도 가드 추가. */
@@ -179,6 +193,12 @@ object GlassesLink {
 
     // bleHandler 스레드에서만 만진다.
     private var gatt: BluetoothGatt? = null
+
+    /** 0.6.6: GATT 쓰기 시작 실패 로그 쓰로틀 — 대기 하트비트(0x45) 실패가 80줄 넘게 쌓여 로그를 밀어내던 것 차단. */
+    private var gattWriteFailStreak = 0
+    private var gattWriteFailTotal = 0
+    private var gattWriteFailSuppressed = 0
+    private var gattWriteFailLastLogAt = 0L
 
     @Volatile private var connected = false
     @Volatile private var connecting = false
@@ -546,10 +566,37 @@ object GlassesLink {
         tempWarned = false
     }
 
-    /** 0.6.5: 마지막 0x41 응답 요약(종료 정리 로그용). */
+    /** 0.6.5: 마지막 0x41 응답 요약(종료 정리 로그용). 0.6.6: currentWork 한글 이름 포함. */
     fun lastControlSummary(): String =
         if (lastControlReplyAt <= 0L) "없음"
-        else "mode=0x${"%02X".format(lastControlMode)} status=0x${"%02X".format(lastControlStatus)} @${stamp()}"
+        else "mode=0x${"%02X".format(lastControlMode)} status=0x${"%02X".format(lastControlStatus)} ${currentWorkText(lastControlCurrentWork)} @${stamp()}"
+
+    /**
+     * 0.6.6: 0x41 응답 바이트 5(currentWork)의 뜻 — heycyan-ref HeyCyanSyncChecks.GlassesBusyWork 기준.
+     * 0x01/0x06=카메라, 0x02=동영상 녹화, 0x04=전송 모드, 0x05=업데이트, 0x07=AI 대화, 0x08=녹음.
+     */
+    fun currentWorkLabel(code: Int): String = when (code) {
+        0x01, 0x06 -> "카메라 작업 중"
+        0x02 -> "동영상 녹화 중"
+        0x04 -> "전송 모드"
+        0x05 -> "업데이트 중"
+        0x07 -> "AI 대화 중"
+        0x08 -> "녹음 중"
+        0xFF -> "없음/거절"
+        -1 -> "없음"
+        else -> "알 수 없음"
+    }
+
+    fun currentWorkText(code: Int): String =
+        if (code < 0 || code > 0xFF) "currentWork=없음"
+        else "currentWork=0x${"%02X".format(code)}(${currentWorkLabel(code)})"
+
+    fun controlStatusText(st: Int): String = when (st) {
+        0x01 -> "수락"
+        0x00 -> "거부(작업 중)"
+        0xFF -> "거절/무응답"
+        else -> "기타"
+    }
 
     fun resetThumbnailLogCount() {
         thumbnailRxCount = 0
@@ -620,6 +667,10 @@ object GlassesLink {
         connecting = false
         subscribed = false
         connectedAtElapsed = 0L
+        // 0.6.6: 끊김 뒤 새 연결은 새 기준으로 — 실패 연속 수를 초기화한다(누적은 유지).
+        gattWriteFailStreak = 0
+        gattWriteFailSuppressed = 0
+        gattWriteFailLastLogAt = 0L
         connectionState = "disconnected"
         hcWrite = null
         hcNotify = null
@@ -827,6 +878,20 @@ object GlassesLink {
             0x41 -> {
                 // 0.6.4: 0x41 수신 원문을 hex로 그대로 남긴다(다음 원인을 로그로 잡기 위해).
                 append("[안경] 수신 0x41 @${stamp()} hex=${hex.take(300)}")
+                // 0.6.6: 라이브 시작(0x14) 저배터리 응답 — heycyan-ref HeyCyanControlReply.isLowBattery: dataType 1, workType 0x8A.
+                //  (payload[0] 이 0x89 인 펌웨어도 있어 payload[0] 값과 무관하게 payload[1]·payload[2] 로 판별)
+                if (payload.size >= 3 && (payload[1].toInt() and 0xFF) == 0x01 && (payload[2].toInt() and 0xFF) == 0x8A) {
+                    val nowLb = System.currentTimeMillis()
+                    lowBatteryAt = nowLb
+                    lastControlMode = 0x8A
+                    lastControlStatus = if (payload.size >= 4) payload[3].toInt() and 0xFF else 0
+                    lastControlCurrentWork = if (payload.size >= 5) payload[4].toInt() and 0xFF else -1
+                    lastControlReplyHex = hex
+                    lastControlReplyAt = nowLb
+                    controlReplySeq++
+                    append("[안경] 배터리 부족 응답(0x41 low battery 0x8A) @${stamp()} — 안경 배터리가 부족해 라이브 시작 불가")
+                    return
+                }
                 if (payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x02) {
                     val dataType = payload[1].toInt() and 0xFF
                     when (dataType) {
@@ -836,14 +901,12 @@ object GlassesLink {
                                 val st = payload[3].toInt() and 0xFF
                                 lastControlMode = mode
                                 lastControlStatus = st
+                                lastControlCurrentWork = if (payload.size >= 5) payload[4].toInt() and 0xFF else -1
+                                lastControlReplyHex = hex
                                 lastControlReplyAt = System.currentTimeMillis()
+                                controlReplySeq++
                                 // heycyan-ref: 02 01 <workType> <errorCode> … — errorCode 1(0x01) = 수락.
-                                val stText = when (st) {
-                                    0x01 -> "수락"
-                                    0x00 -> "거부(작업 중)"
-                                    0xFF -> "거절/무응답"
-                                    else -> "기타"
-                                }
+                                val stText = controlStatusText(st)
                                 // 0x04(전송 모드) · 0x14(라이브) 응답에 SSID/비번이 길이 앞에 붙어 오는 형식
                                 //  (W630 실기 0x04: BC 41 22 00 C1 8C | 02 01 04 01 11 00 09 00 <SSID 17바이트> <비번 9바이트>)
                                 //  02 01 <mode> <status> <ssidLen LE16> <passLen LE16> <ssid> <pass>
@@ -866,7 +929,7 @@ object GlassesLink {
                                     }
                                 }
                                 if (!parsedHotspot) {
-                                    append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}($stText)")
+                                    append("[안경] 0x41 응답 mode=0x${"%02X".format(mode)} status=0x${"%02X".format(st)}($stText) ${currentWorkText(lastControlCurrentWork)}")
                                 }
                             }
                         }
@@ -991,7 +1054,8 @@ object GlassesLink {
         if (opInFlight != null) return
         val op = opQueue.removeFirstOrNull() ?: return
         val g = gatt
-        if (g == null) {
+        if (g == null || !connected) {
+            // 0.6.6: 연결·GATT 유효성 확인 — 연결이 없으면 쓰지 않고 버린다(실패 로그 폭주 방지).
             startNextOp()
             return
         }
@@ -1004,9 +1068,37 @@ object GlassesLink {
         }
         if (!ok) {
             if (op is Op.Write) {
-                append("[안경] GATT 쓰기 시작 실패(writeCharacteristic=false): ${op.label.ifBlank { GlassesProtocols.toHex(op.bytes).take(40) }}")
+                noteGattWriteStartFailure(op.label.ifBlank { GlassesProtocols.toHex(op.bytes).take(40) })
             }
             completeOp()
+        } else if (op is Op.Write && gattWriteFailStreak > 0) {
+            // 0.6.6: 복구 — 연속 실패 횟수와 숨긴 로그 줄 수를 한 줄로 요약.
+            append("[안경] GATT 쓰기 복구 — 연속 ${gattWriteFailStreak}회 실패 뒤 다시 됨 (누적 실패 ${gattWriteFailTotal}회 · 요약 안 한 실패 ${gattWriteFailSuppressed}줄)")
+            gattWriteFailStreak = 0
+            gattWriteFailSuppressed = 0
+            gattWriteFailLastLogAt = 0L
+        }
+    }
+
+    /**
+     * 0.6.6: GATT 쓰기 시작 실패(writeCharacteristic=false) 로그 쓰로틀.
+     * 첫 실패만 자세히 기록하고, 이후 연속 실패는 5분마다(또는 복구 시) 누적 횟수 한 줄로만 남긴다.
+     * 0.6.5 실기: 절전 대기 중 `하트비트 0x45(대기)` 실패가 1시간 반 동안 80줄 넘게 쌓여 150줄 기록을 밀어냈다.
+     */
+    private fun noteGattWriteStartFailure(label: String) {
+        gattWriteFailStreak++
+        gattWriteFailTotal++
+        gattWriteFailSuppressed++
+        val now = SystemClock.elapsedRealtime()
+        val first = gattWriteFailStreak == 1
+        val due = gattWriteFailLastLogAt == 0L || now - gattWriteFailLastLogAt >= GATT_WRITE_FAIL_LOG_INTERVAL_MS
+        if (first || due) {
+            gattWriteFailLastLogAt = now
+            val extra = if (gattWriteFailStreak > 1) {
+                " — 연속 ${gattWriteFailStreak}회 · 누적 ${gattWriteFailTotal}회 (이후 실패는 5분마다 1줄)"
+            } else ""
+            append("[안경] GATT 쓰기 시작 실패(writeCharacteristic=false): $label$extra")
+            gattWriteFailSuppressed = 0
         }
     }
 
@@ -1126,6 +1218,8 @@ object GlassesLink {
         // 0.6.5: 이전 시도에서 남은 0x41/0x73 응답 시각도 비워 새 IP·SSID만 받도록 한다.
         lastControlMode = -1
         lastControlStatus = -1
+        lastControlCurrentWork = -1
+        lastControlReplyHex = ""
         lastControlReplyAt = 0L
         lastWifiErrorAt = 0L
         lastHeartbeatRxLogAt = 0L

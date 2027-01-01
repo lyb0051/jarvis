@@ -68,6 +68,8 @@ object GlassesLink {
     private val HEARTBEAT_PAYLOAD_LIVE = byteArrayOf(0x04, 0x01)
     /** 0.6.5: 안경 마이크 하트비트 페이로드 [07 01] — 0x59 마이크 스트림(약 12~13초에 끊김) 유지용. */
     private val HEARTBEAT_PAYLOAD_MIC = byteArrayOf(0x07, 0x01)
+    /** 0.6.7: 안경 AI 대화 마이크(0x07) 공식 종료 명령 — heycyan-ref HeyCyanBleMicrophone.STOP (0x45 STOP = 02 01 0B, 0x41 로 전송). */
+    private val CMD_STOP_AI_MIC = byteArrayOf(0x02, 0x01, 0x0B)
 
     // ---- 상태(어느 스레드에서 읽어도 되게 @Volatile) ----
     /** "disconnected" / "connecting" / "connected" */
@@ -137,6 +139,8 @@ object GlassesLink {
     private var micHeartbeatStartedAt: Long = 0L
     private var nextMicHeartbeatAt: Long = 0L
     private var micHeartbeatCount: Int = 0
+    /** 0.6.7: 영상(같이 보기) 중 안경 마이크(0x45 07 01) 재개 차단 로그 제한 시각. */
+    @Volatile private var lastVideoMicBlockLogAt: Long = 0L
 
     /** 0.6.5: 0x73 0x0B 온도(℃). -1 = 아직 못 받음. */
     @Volatile var wifiTempC: Int = -1
@@ -495,6 +499,8 @@ object GlassesLink {
             // 0.6.5: 안경 마이크(0x59) 활성 중에만 3초마다 0x45 [07 01] — 별개 타이머.
             if (micHeartbeatActive) {
                 when {
+                    isVideoMicBlocked() ->
+                        setMicHeartbeat(false, "영상(같이 보기) 중 — 자동 정지")
                     micHeartbeatStartedAt > 0L && now - micHeartbeatStartedAt >= MIC_HEARTBEAT_MAX_MS ->
                         setMicHeartbeat(false, "최대 유지 시간(${MIC_HEARTBEAT_MAX_MS / 60_000}분) 초과 — 자동 정지")
                     now >= nextMicHeartbeatAt -> {
@@ -535,8 +541,24 @@ object GlassesLink {
 
     fun isLiveHeartbeatActive(): Boolean = liveHeartbeatActive
 
-    /** 0.6.5: 안경 마이크 활성 중 3초마다 0x45 [07 01] 하트비트를 보낸다(라이브 하트비트와 별개). */
+    /**
+     * 0.6.7: 영상(같이 보기) 연결·스트리밍 중인지 — 이 동안에는 안경 마이크(0x45 07 01 · 0x59 · 0x41 02 01 07)를 쓰지 않는다.
+     * 0.6.6 실기(14:43:46~14:44:18)에서 라이브 시도 중에도 0x59로 안경 마이크가 다시 켜지고 0x45 [07 01] 하트비트가
+     * 계속 나가 안경이 AI 대화 중(currentWork=0x07)에 묶여 0x09/0x14/0x15/0x06/0x01 이 모두 거절됐다.
+     */
+    fun isVideoMicBlocked(): Boolean = videoBleHold || GlassesLivePreview.isActive
+
+    /** 0.6.5: 안경 마이크 활성 중 3초마다 0x45 [07 01] 하트비트를 보낸다(라이브 하트비트와 별개). 0.6.7: 영상 중 재개 차단. */
     fun setMicHeartbeat(active: Boolean, reason: String = "") {
+        if (active && isVideoMicBlocked()) {
+            // 0.6.7: 영상 중에는 0x45 [07 01] 하트비트를 절대 재개하지 않는다(무시하고 로그만).
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastVideoMicBlockLogAt >= 5_000L) {
+                lastVideoMicBlockLogAt = now
+                log("마이크 하트비트 0x45 [07 01] 시작 무시 — 영상(같이 보기) 중 (사유: ${reason.ifBlank { "요청" }} · videoBleHold=$videoBleHold · 같이 보기=${GlassesLivePreview.isActive})")
+            }
+            return
+        }
         synchronized(micHeartbeatLock) {
             if (micHeartbeatActive == active) return
             micHeartbeatActive = active
@@ -556,6 +578,49 @@ object GlassesLink {
     }
 
     fun isMicHeartbeatActive(): Boolean = micHeartbeatActive
+
+    /**
+     * 0.6.7: '같이 보자' 시작 전에 안경의 AI 대화 모드(currentWork=0x07)와 안경 마이크 스트림을 공식 종료한다.
+     *  · 0x45 [07 01] 하트비트를 즉시 정지하고
+     *  · 0x41 [02 01 0B](heycyan-ref HeyCyanBleMicrophone.STOP)를 보낸 뒤 최대 [waitMs] 동안 0x0B 응답을 확인해 로그로 남긴다.
+     * 응답을 기다리며 잠깐 블록하므로 작업 스레드에서만 부른다.
+     * @return 0x0B 응답의 status(0x01 수락 · 0x00 거부 · 0xFF 거절), 응답이 없으면 -1
+     */
+    fun stopAiMicForVideo(reason: String, waitMs: Long = 1_500L): Int {
+        setMicHeartbeat(false, "안경 마이크 종료($reason)")
+        if (!isConnected()) {
+            log("HeyCyan: 0x07 해제(0x41 0B) 생략 — 안경 연결 없음 ($reason)")
+            return -1
+        }
+        val seqBefore = controlReplySeq
+        if (!sendHeyCyanControl(CMD_STOP_AI_MIC, "안경 마이크 종료(0x41 0B · $reason)", videoCommand = true)) {
+            log("HeyCyan: 0x07 해제(0x41 0B) 전송 실패 — 안경 연결 없음 ($reason)")
+            return -1
+        }
+        val startedAt = System.currentTimeMillis()
+        var waited = 0L
+        var status = -1
+        var work = -1
+        while (waited < waitMs) {
+            if (controlReplySeq > seqBefore && lastControlMode == 0x0B) {
+                status = lastControlStatus
+                work = lastControlCurrentWork
+                break
+            }
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                break
+            }
+            waited = System.currentTimeMillis() - startedAt
+        }
+        if (status >= 0) {
+            log("HeyCyan: 0x07 해제(0x41 0B) 결과 — status=0x${"%02X".format(status)}(${controlStatusText(status)}) ${currentWorkText(work)} (${waited}ms · $reason)")
+        } else {
+            log("HeyCyan: 0x07 해제(0x41 0B) 결과 — 응답 없음(${waited}ms · status 미확인) ($reason)")
+        }
+        return status
+    }
 
     /** 0.6.5: Wi-Fi 칩 온도가 임계(55℃) 이상인지. 라이브 세션 시작 때 resetWifiTemp()로 초기화한다. */
     fun isWifiTempHigh(): Boolean = wifiTempC >= WIFI_TEMP_WARN_C

@@ -181,6 +181,17 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     @Volatile
     private var glassesMicActive = false
 
+    /** 0.6.7: 영상(같이 보기) 중 안경 마이크 관련 차단 로그 제한 시각. */
+    private var lastVideoMicBlockLogAt = 0L
+    private var lastGlassesMicHoldLogAt = 0L
+
+    /**
+     * 0.6.7: 영상(같이 보기) 연결·스트리밍 중인지 — 이 동안에는 안경 마이크(0x45 07 01 · 0x59 · 0x41 02 01 07)를 쓰지 않는다.
+     * 0.6.6 실기(14:43:49·14:44:07)에서 라이브 시도 도중 0x59로 안경 마이크 듣기가 다시 켜져 0x45 [07 01] 하트비트가
+     * 계속 나가고, 안경이 AI 대화 중(currentWork=0x07)에 묶여 0x14/0x09/0x01 이 전부 거절됐다.
+     */
+    private fun videoMicBlocked(): Boolean = GlassesLink.videoBleHold || GlassesLivePreview.isActive
+
     /** 마지막으로 안경 0x59 패킷을 받은 시각(ms). 이 시각이 최근이면 안경 마이크 스트림이 살아 있다고 본다. */
     @Volatile
     private var glassesStreamLastAt = 0L
@@ -205,6 +216,10 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private val micHeartbeatWatchdog = object : Runnable {
         override fun run() {
             if (!GlassesLink.isMicHeartbeatActive()) return
+            if (videoMicBlocked()) {
+                GlassesLink.setMicHeartbeat(false, "영상(같이 보기) 중 — 자동 정지")
+                return
+            }
             val idle = System.currentTimeMillis() - glassesStreamLastAt
             if (!_isRunning.value || idle >= GLASSES_STREAM_IDLE_MS) {
                 GlassesLink.setMicHeartbeat(false, if (!_isRunning.value) "자비스 OFF" else "0x59 스트림 무응답(${idle}ms)")
@@ -986,7 +1001,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
      * 아니면 기존처럼 폰 마이크(AudioRecord + AGC/노이즈억제)를 연다.
      */
     private fun openVoiceInput(sensitivity: MicSensitivity): OpenedInput? {
-        if (glassesStreamFresh()) {
+        // 0.6.7: 영상(같이 보기) 중에는 0x59 스트림이 살아 있어도 안경 마이크로 바꾸지 않고 폰 마이크로 듣는다.
+        if (!videoMicBlocked() && glassesStreamFresh()) {
             // 듣기 시작 전에 쌓여 있던 낡은 패킷(인사·TTS 소리 등)은 버리고 지금부터의 소리만 받는다.
             clearGlassesPackets()
             val g = GlassesPcmInput()
@@ -1041,9 +1057,15 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         if (!GlassesLink.isConnected()) return
         // 0.6.3: '같이 보자' 영상 연결(피어 검색·P2P 재설정·핫스폿 시도) 중에는 안경 마이크 명령(0x41 02 01 07)을 보류한다.
         // 0.6.2 실기에서 영상 피어 검색 도중 이 명령이 끼어들어 안경이 영상 모드에서 빠지는 문제가 있었다.
-        if (GlassesLivePreview.isConnecting()) {
+        // 0.6.7: 연결뿐 아니라 영상이 켜져 있는 동안(스트리밍·사진 모드 포함)에는 0x41 07 을 절대 보내지 않는다 —
+        //  보내면 안경이 AI 대화 중(0x07)으로 돌아가 0x14/0x01 이 거절된다. 종료 뒤 다음 음성 입력·버튼 때 자연 복귀한다.
+        if (videoMicBlocked()) {
             mainHandler.removeCallbacks(glassesMicDeferredRunnable)
-            mainHandler.postDelayed(glassesMicDeferredRunnable, 1_500L)
+            val nowB = System.currentTimeMillis()
+            if (nowB - lastGlassesMicHoldLogAt >= 3_000L) {
+                lastGlassesMicHoldLogAt = nowB
+                appendDiary("[안경 마이크] 안경 마이크 스트림 시작(0x41 07) 보류 — 영상(같이 보기) 중 (videoBleHold=${GlassesLink.videoBleHold} · 같이 보기=${GlassesLivePreview.isActive})")
+            }
             return
         }
         val now = System.currentTimeMillis()
@@ -1098,6 +1120,16 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     /** GlassesLink가 0x59 페이로드(6바이트 프레임 헤더 제거 후 = N×40바이트 Opus 패킷)를 넘겨준다(ble 스레드). */
     private fun onGlassesAudioPayload(payload: ByteArray) {
         if (payload.isEmpty()) return
+        // 0.6.7: 영상(같이 보기) 중에는 안경 0x59 스트림을 무시한다 — 0x45 [07 01] 하트비트를 켜지 않고,
+        //  폰 마이크 듣기를 안경 마이크로 바꾸지도 않는다. (절전 대기 깨움은 videoBleHold=false·같이 보기 OFF 일 때만 기존대로 동작)
+        if (videoMicBlocked()) {
+            val nowB = System.currentTimeMillis()
+            if (nowB - lastVideoMicBlockLogAt >= 5_000L) {
+                lastVideoMicBlockLogAt = nowB
+                appendDiary("[안경 마이크] 0x59 스트림 무시 — 영상(같이 보기) 중 (videoBleHold=${GlassesLink.videoBleHold} · 같이 보기=${GlassesLivePreview.isActive})")
+            }
+            return
+        }
         val now = System.currentTimeMillis()
         glassesStreamLastAt = now
         // 0.6.5: 안경 마이크(0x59)가 살아 있는 동안만 0x45 [07 01] 3초 하트비트를 보낸다(라이브 하트비트와 별개).
@@ -3446,6 +3478,12 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         // ① 효과음 먼저 — 안경 Wi-Fi 연결 성공을 기다리지 않는다.
         GlassesChime.playShareStart()
         appendDiary("[같이 보기] 시작 — 효과음 재생 → 안경 영상 연결 시작")
+        // 0.6.7: 같이 보기 시작 — 안경 마이크(0x45 [07 01] 하트비트 · 0x59 듣기)를 끄고 폰 마이크 듣기로 전환한다.
+        //  해제 명령 0x41 [02 01 0B] 는 GlassesLivePreview 가 라이브 시작 직전에 보낸다.
+        GlassesLink.setMicHeartbeat(false, "같이 보기 시작")
+        if (glassesMicActive) {
+            appendDiary("[안경 마이크] 같이 보기 시작 — 안경 마이크 듣기 끄고 폰 마이크로 전환")
+        }
         // ②③④ 연결·스트림·프레임은 GlassesLivePreview가 맡는다(화면 상태는 "연결 중…").
         GlassesLivePreview.start(this)
         // 기존 대화 응답도 한마디. 끝나면 듣기로 돌아가고, 그때 (폰 마이크 대신) 안경 마이크도 한 번 켜 본다.

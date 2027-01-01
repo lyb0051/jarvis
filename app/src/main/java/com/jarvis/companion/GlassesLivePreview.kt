@@ -381,6 +381,16 @@ object GlassesLivePreview {
         GlassesLink.videoBleHold = true
         GlassesLink.resetWifiTemp()
         try {
+            // ---- 0.6.7 0단계: 안경 AI 대화 마이크(0x07) 해제 ----
+            // 0.6.6 실기(14:43:46~14:44:18): 안경이 AI 대화 중(currentWork=0x07 · 0x59 마이크 스트림)이면 0x41 09/14/15/06/01 이
+            //  전부 status=0x00(거부(작업 중))으로 막혔다. 공식 종료 명령 0x41 [02 01 0B](heycyan-ref HeyCyanBleMicrophone.STOP)를
+            //  먼저 보내 0x45 [07 01] 하트비트를 정지하고, 0x0B 응답(최대 1.5초) + 800ms 유휴로 펌웨어가 0x07 을 완전히 풀게 한다.
+            log("HeyCyan 0.6.7 시작 — 먼저 안경 AI 마이크(0x07) 해제: 0x41 [02 01 0B] + 0x45 [07 01] 정지 @${clockText(System.currentTimeMillis())}")
+            val releaseStatus = GlassesLink.stopAiMicForVideo("같이 보기 시작")
+            Thread.sleep(AI_MIC_RELEASE_IDLE_MS)
+            log("HeyCyan: 0x07 해제(0x41 0B) 결과 확인 — 응답 ${if (releaseStatus < 0) "없음" else "status=0x${"%02X".format(releaseStatus)}(${GlassesLink.controlStatusText(releaseStatus)})"} · ${AI_MIC_RELEASE_IDLE_MS}ms 유휴 완료 → 0x41 09 → 0x14 01 순서 시작")
+            if (cancelled(gen)) return "취소됨"
+
             // ---- 0.6.6 0단계: 직전 세션의 0x04 전송 모드가 남아 있을 가능성만 대비한 짧은 유휴 정리 ----
             //  · 라이브 시작(0x14) 전에는 0x41 06(화질)·0x41 01(사진 촬영)을 절대 보내지 않는다 — 안경 카메라가 유휴여야 한다.
             //  · 0x41 09 가 FF FF 여도 오류로 중단하지 않는다.
@@ -557,31 +567,66 @@ object GlassesLivePreview {
             } else "응답 없음"
             log("0xFD 사진: 사진 품질(0x41 06 Quick) 결과 — $qReply · 무시하고 0x41 01 촬영 단독 진행")
         }
-        val shutterAt = System.currentTimeMillis()
-        val seqBeforeShutter = GlassesLink.controlReplySeq
-        if (!GlassesLink.sendHeyCyanControl(byteArrayOf(0x02, 0x01, 0x01), "새 사진 촬영(0x41 01)", videoCommand = true)) return null
-        lastBleCaptureAt = shutterAt
-        lastBleCaptureReady = false
-        var replyLogged = false
-        val readyDeadline = shutterAt + 5_000L
-        while (System.currentTimeMillis() < readyDeadline && !cancelled(gen)) {
-            if (GlassesLink.photoReadyAt >= shutterAt) break
-            if (!replyLogged && GlassesLink.controlReplySeq > seqBeforeShutter && GlassesLink.lastControlMode == 0x01) {
-                replyLogged = true
-                val st = GlassesLink.lastControlStatus
-                val work = GlassesLink.lastControlCurrentWork
-                if (st == 0x01) {
-                    log("0xFD 사진: 촬영 수락(status=0x01) — 0x73 0x02(사진 찍힘) 기다리는 중")
-                } else if (st == 0x00) {
-                    // 0.6.5 버그 수정: status=0x00 & currentWork=0x06(카메라)은 '거부'가 아니라 '지금 찍는 중'이다.
-                    //  0.6.5 는 여기서 바로 0xFD 를 생략해 버렸지만, 실기에서는 2.02초 뒤 0x73 0x02 가 도착했다.
-                    log("0xFD 사진: 촬영 응답 status=0x00 · ${GlassesLink.currentWorkText(work)} — 작업 중. 0xFD 시도 생략하지 않고 0x73 0x02(사진 찍힘)를 5초 끝까지 기다림")
-                } else {
-                    log("0xFD 사진: 촬영 응답 status=0x${"%02X".format(st)}(${GlassesLink.controlStatusText(st)}) · ${GlassesLink.currentWorkText(work)} — 0x73 0x02 대기 계속")
+        var shutterAt = 0L
+        var aiMicRetried = false
+        var shutterTries = 0
+        var lastShutterAt = 0L
+        while (shutterTries < 2 && !cancelled(gen)) {
+            shutterTries++
+            lastShutterAt = System.currentTimeMillis()
+            val seqBeforeShutter = GlassesLink.controlReplySeq
+            if (!GlassesLink.sendHeyCyanControl(
+                    byteArrayOf(0x02, 0x01, 0x01),
+                    if (shutterTries == 1) "새 사진 촬영(0x41 01)" else "새 사진 촬영(0x41 01) 재시도",
+                    videoCommand = true
+                )
+            ) return null
+            lastBleCaptureAt = lastShutterAt
+            lastBleCaptureReady = false
+            var replyLogged = false
+            var busyAi07 = false
+            val readyDeadline = lastShutterAt + 5_000L
+            while (System.currentTimeMillis() < readyDeadline && !cancelled(gen)) {
+                if (GlassesLink.photoReadyAt >= lastShutterAt) break
+                if (!replyLogged && GlassesLink.controlReplySeq > seqBeforeShutter && GlassesLink.lastControlMode == 0x01) {
+                    replyLogged = true
+                    val st = GlassesLink.lastControlStatus
+                    val work = GlassesLink.lastControlCurrentWork
+                    if (st == 0x01) {
+                        log("0xFD 사진: 촬영 수락(status=0x01) — 0x73 0x02(사진 찍힘) 기다리는 중")
+                    } else if (st == 0x00 && work == 0x07) {
+                        // 0.6.7: AI 대화 중(0x07)이라 촬영이 거절됐다 — 5초를 기다려도 0x73 0x02 가 오지 않는다. 0x41 0B 로 해제하고 1회만 재시도.
+                        busyAi07 = true
+                        log("0xFD 사진: 촬영 응답 status=0x00 · ${GlassesLink.currentWorkText(work)} — 0x73 0x02 대기 대신 0x07 해제(0x41 0B) 뒤 1회만 재시도")
+                        break
+                    } else if (st == 0x00) {
+                        // 0.6.5 버그 수정: status=0x00 & currentWork=0x06(카메라)은 '거부'가 아니라 '지금 찍는 중'이다.
+                        //  0.6.5 는 여기서 바로 0xFD 를 생략해 버렸지만, 실기에서는 2.02초 뒤 0x73 0x02 가 도착했다.
+                        log("0xFD 사진: 촬영 응답 status=0x00 · ${GlassesLink.currentWorkText(work)} — 작업 중. 0xFD 시도 생략하지 않고 0x73 0x02(사진 찍힘)를 5초 끝까지 기다림")
+                    } else {
+                        log("0xFD 사진: 촬영 응답 status=0x${"%02X".format(st)}(${GlassesLink.controlStatusText(st)}) · ${GlassesLink.currentWorkText(work)} — 0x73 0x02 대기 계속")
+                    }
                 }
+                Thread.sleep(100L)
             }
-            Thread.sleep(100L)
+            if (cancelled(gen)) return null
+            if (busyAi07) {
+                if (aiMicRetried) {
+                    log("0xFD 사진: 촬영이 다시 currentWork=0x07 로 거절됨 — 재시도 없음")
+                    return null
+                }
+                aiMicRetried = true
+                GlassesLink.stopAiMicForVideo("currentWork=0x07 재해제 · 0x41 01")
+                for (i in 0 until (AI_MIC_BUSY_RETRY_IDLE_MS / 100L).toInt()) {
+                    if (cancelled(gen)) break
+                    Thread.sleep(100L)
+                }
+                if (cancelled(gen)) return null
+                continue
+            }
+            break
         }
+        shutterAt = lastShutterAt
         if (cancelled(gen)) return null
         if (GlassesLink.photoReadyAt < shutterAt) {
             log("0xFD 사진: 사진 찍힘 알림(0x73 0x02)이 5초 안에 없음 — 0xFD 시도 생략")
@@ -1019,8 +1064,11 @@ object GlassesLivePreview {
         hotspot: Boolean
     ): LiveStartResult {
         var attempt = 0
+        // 0.6.7: currentWork=0x07(AI 대화 중) 때문에 작업 중 응답이 오면 0x41 0B 로 한 번 더 해제하고 1회만 재시도한다.
+        var aiMicRetried = false
+        var maxAttempts = 2
         var last = LiveStartResult(START_TIMEOUT, -1, -1, 0L, "", "", "")
-        while (attempt < 2 && !cancelled(gen)) {
+        while (attempt < maxAttempts && !cancelled(gen)) {
             attempt++
             val sentAt = System.currentTimeMillis()
             heycyanLiveStarted = true
@@ -1128,7 +1176,20 @@ object GlassesLivePreview {
             last = LiveStartResult(kind, st, work, replyAt, gotIp, gotSsid, gotPass)
 
             if (kind == START_LOW_BATTERY || kind == START_TEMP || kind == START_SEND_FAIL) return last
-            if (hotspot) return last // 14 02 는 1회만 시도
+
+            // 0.6.7: 응답이 currentWork=0x07(AI 대화 중)이면 0x41 0B 를 한 번 더 보내 해제하고 1.2초 뒤 해당 명령을 1회만 재시도한다.
+            if (kind == START_BUSY && work == 0x07 && !aiMicRetried) {
+                aiMicRetried = true
+                log("HeyCyan: ${if (hotspot) "0x14 02" else "0x14 01"} 응답이 ${GlassesLink.currentWorkText(work)} — 0x07 해제(0x41 0B)를 한 번 더 보내고 ${AI_MIC_BUSY_RETRY_IDLE_MS}ms 뒤 해당 명령을 1회만 재시도")
+                GlassesLink.stopAiMicForVideo("currentWork=0x07 재해제")
+                for (i in 0 until (AI_MIC_BUSY_RETRY_IDLE_MS / 100L).toInt()) {
+                    if (cancelled(gen)) break
+                    Thread.sleep(100L)
+                }
+                maxAttempts = attempt + 1
+                continue
+            }
+            if (hotspot) return last // 14 02 는 1회만 시도 (0x07 재해제 재시도는 위에서 1회만)
 
             if (attempt == 1) {
                 when (kind) {
@@ -2518,4 +2579,8 @@ object GlassesLivePreview {
     /** 0.6.5: BLE 0xFD 사진 모드 — 촬영 간격·최대 유지 시간·안전 상한. */
     private const val BLE_PHOTO_INTERVAL_MS = 6_000L
     private const val BLE_PHOTO_MAX_MS = 8 * 60_000L
+    /** 0.6.7: 시작 전 AI 마이크(0x07) 해제 0x41 0B 뒤 펌웨어가 상태를 완전히 풀 유휴 시간. */
+    private const val AI_MIC_RELEASE_IDLE_MS = 800L
+    /** 0.6.7: currentWork=0x07 재해제(0x41 0B) 뒤 같은 명령을 1회만 재시도하기 전 대기. */
+    private const val AI_MIC_BUSY_RETRY_IDLE_MS = 1_200L
 }
